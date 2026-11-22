@@ -1,0 +1,232 @@
+{
+  "version": 1,
+  "baseline": {
+    "registries": [
+      "registry.npmjs.org",
+      "registry.yarnpkg.com",
+      "repo.yarnpkg.com",
+      "nodejs.org",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "proxy.golang.org",
+      "sum.golang.org"
+    ],
+    "cache_write_paths": [
+      "~/.npm",
+      "~/Library/pnpm",
+      "~/Library/Caches/Yarn",
+      "~/Library/Caches/pnpm",
+      "~/Library/Caches/go-build",
+      "~/Library/Caches/ms-playwright",
+      "~/Library/Caches/Cypress",
+      "~/.cache",
+      "~/go/pkg/mod",
+      "~/.bun/install/cache"
+    ],
+    "extra_deny_read": [
+      "~/orca"
+    ],
+    "deny_paths": [
+      "~/Library/Application Support/orca"
+    ],
+    "deny_env_vars": [
+      "ORCA_AGENT_HOOK_TOKEN"
+    ],
+    "unsandboxed_ask_tools": [
+      "docker"
+    ],
+    "investigate_dir": "~/investigations",
+    "investigate_claudeai_connectors": true,
+    "default_shared_mcp_allow": [
+      "playwright",
+      "khq",
+      "mobile",
+      "metro-mcp"
+    ]
+  },
+  "shared_mcp_servers": {
+    "playwright": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--user-data-dir",
+        "{home}/.company-env/{company}/playwright-profile"
+      ]
+    },
+    "khq": {
+      "type": "http",
+      "url": "https://mcp.khq.example/mcp"
+    },
+    "mobile": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "claude-in-mobile@latest"
+      ]
+    },
+    "metro-mcp": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "metro-mcp",
+        "--port",
+        "8761"
+      ]
+    },
+    "linear": {
+      "type": "http",
+      "url": "https://mcp.linear.app/mcp"
+    }
+  },
+  "companies": [
+    {
+      "id": "acme",
+      "roots": [
+        "~/work/acme"
+      ],
+      "extra_folders": [
+        "~/orca/workspaces/acme-api"
+      ],
+      "git": [
+        {
+          "kind": "github",
+          "host": "github.com",
+          "orgs": [
+            "acme-inc"
+          ],
+          "token_file": "gh-token"
+        }
+      ],
+      "memory": {
+        "name": "acme-memory",
+        "url": "https://memory.acme.example/mcp",
+        "token_file": "memory-token"
+      },
+      "allowed_hosts": [
+        "api.vercel.com",
+        "api.cloudflare.com",
+        "sentry.io"
+      ],
+      "denied_tools": [
+        "kubectl",
+        "aws",
+        "helm",
+        "tofu",
+        "terraform"
+      ],
+      "claudeai_connectors": false,
+      "chrome": false,
+      "plugins_disable": [],
+      "shared_mcp_args": {
+        "playwright": [
+          "--allowed-origins",
+          "https://staging.acme.example;http://localhost:3000"
+        ]
+      },
+      "shared_mcp_allow": [
+        "playwright",
+        "khq",
+        "mobile",
+        "metro-mcp",
+        "linear"
+      ]
+    },
+    {
+      "id": "globex",
+      "roots": [
+        "~/work/acme/globex"
+      ],
+      "git": [
+        {
+          "kind": "gitlab",
+          "host": "gitlab.com",
+          "orgs": [
+            "globex-group"
+          ],
+          "token_file": "gitlab-token"
+        }
+      ],
+      "memory": {
+        "name": "globex-memory",
+        "url": "https://memory.globex.example/mcp",
+        "token_file": "memory-token"
+      },
+      "allowed_hosts": [
+        "registry.opentofu.org"
+      ],
+      "denied_tools": [
+        "kubectl",
+        "aws",
+        "helm",
+        "tofu",
+        "terraform"
+      ],
+      "claudeai_connectors": false,
+      "chrome": false
+    },
+    {
+      "id": "initech",
+      "roots": [
+        "~/work/initech"
+      ],
+      "git": [
+        {
+          "kind": "bitbucket",
+          "host": "bitbucket.org",
+          "orgs": [
+            "initech"
+          ],
+          "token_file": "bitbucket-token"
+        }
+      ],
+      "memory": {
+        "name": "initech-memory",
+        "url": "https://memory.initech.example/mcp",
+        "token_file": "memory-token"
+      },
+      "allowed_hosts": [
+        "download.cypress.io"
+      ],
+      "denied_tools": [
+        "kubectl",
+        "aws",
+        "helm",
+        "tofu",
+        "terraform"
+      ],
+      "shared_mcp_allow": [
+        "playwright",
+        "khq",
+        "mobile",
+        "metro-mcp",
+        "linear"
+      ]
+    },
+    {
+      "id": "personal",
+      "roots": [
+        "~/work/personal"
+      ],
+      "git": [
+        {
+          "kind": "github",
+          "host": "github.com",
+          "orgs": [
+            "my-github-user"
+          ],
+          "token_file": "gh-token"
+        }
+      ],
+      "allowed_hosts": [
+        "crates.io",
+        "index.crates.io",
+        "static.crates.io"
+      ],
+      "denied_tools": []
+    }
+  ]
+}

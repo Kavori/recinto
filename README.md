@@ -1,0 +1,195 @@
+# company-isolation for Claude Code
+
+Keep each client's or company's code, tokens and AI tools apart when Claude Code works on
+one Mac for several companies. One config file says what belongs to each company; the
+installer generates and installs the Claude Code settings, git config and shell wrapper.
+
+Tested with Claude Code 2.1.330 on macOS (Seatbelt sandbox). Needs: `claude`, `direnv`,
+`jq`, `git`, `python3`, `zsh`, plus `gh` / `glab` if you use GitHub / GitLab.
+
+## Threat model in plain English
+
+The agent is helpful but can be tricked (a poisoned README, issue, web page or MCP reply),
+and it makes mistakes. When it works for company A we want:
+
+* it **can't read or change company B's code**, even if B's folder sits inside A's;
+* it **can't use B's tokens**: no B GitHub/GitLab token, no B memory server, no B cloud creds;
+* it **can't send A's code to random hosts**: the shell only reaches A's git host, package
+  registries and hosts A has approved;
+* it **can't use account-wide tools** that span companies (your user-level MCP servers,
+  claude.ai connectors such as Google Drive, plugin MCPs, Claude in Chrome) unless A's
+  allowlist says so;
+* risky tools (docker, force-push, push to main) always **ask you first**; cloud CLIs
+  (kubectl, aws, helm, terraform) are off in company sessions.
+
+It is **not** protection against a malicious human at the keyboard, or against malware already
+on the Mac. It narrows what one tricked agent session can reach.
+
+## How it works
+
+| Layer | What it does |
+|---|---|
+| `~/.claude/settings.json` (baseline) | Sandbox on and fail-closed; shell can't run unsandboxed; strict network allowlist; every company folder and credential store denied by default; docker/force-push ask rules. Merged into your existing file (lists are unioned, nothing removed). |
+| direnv `.envrc` block per company folder | Exports `COMPANY_ISOLATION_ID`, that company's git token, memory token, AWS/kube files if present, and per-company `GH_CONFIG_DIR` / `GLAB_CONFIG_DIR`. Tokens live in `~/.company-env/<co>/` (mode 700), never in generated files. |
+| `claude` wrapper (`launch.zsh`) | Inside a company folder it runs `claude --settings <co>/settings.json --mcp-config <co>/mcp.json --strict-mcp-config [--no-chrome]`. Refuses to start if the files are missing. Outside company folders, plain `claude` with the deny-all baseline. |
+| `~/.config/company-isolation/<co>/settings.json` | Opens only this company's folders and hosts; denies the others to file tools too; denied CLIs; MCP allowlist backstop. Passed with `--settings`, a trusted scope that repo files can't loosen. |
+| git includes | Only the company's own orgs/groups are rewritten from SSH to HTTPS and get its token (via `token-helper.sh`). Every other repo keeps SSH and your normal key. Keychain caching is switched off for those hosts. |
+| `claude-investigate` | Separate research session: open web, no company folders, no tokens, no company MCPs. |
+
+### Account-wide connector isolation (chosen method)
+
+Claude Code loads MCP servers from many places: `~/.claude.json` (user), every `.mcp.json`
+from the start folder up to `/` (so a parent company's memory server leaks into a nested
+company), enabled plugins, claude.ai connectors (Drive, Gmail...), and Claude in Chrome.
+
+We use two independent layers:
+
+1. **Primary, `--strict-mcp-config --mcp-config <co>/mcp.json`** (in the wrapper). The session
+   loads only the servers in that file: the company's memory server plus the shared servers
+   it allows. User, plugin and every `.mcp.json` server (including parent leaks) are skipped.
+2. **Backstop, company settings** (works even if someone starts `command claude --settings ...`
+   without strict mode):
+   `allowedMcpServers` = memory + shared allowlist (blocks everything else, including plugin
+   and claude.ai servers), `disableClaudeAiConnectors: true` (configurable),
+   `deniedMcpServers: claude-in-chrome` plus `--no-chrome` (configurable),
+   `disabledMcpjsonServers` for parent companies' memory names, and optional
+   `enabledPlugins: {"<plugin>": false}`.
+
+Why this one: it is an allowlist (new servers you add later are blocked by default), it needs no
+change to account-wide state (your plain `claude` keeps all your tools outside company folders),
+and each layer alone blocked every leak in testing. Deny-listing names, or removing user MCPs,
+would break other work and fail open on the next server you add.
+
+Plugins still load their skills and commands (not their MCP servers). Disable a plugin per
+company with `plugins_disable` if its skills shouldn't appear there.
+
+## Install
+
+```sh
+mkdir -p ~/.config/company-isolation
+cp examples/companies.example.json ~/.config/company-isolation/companies.json
+$EDITOR ~/.config/company-isolation/companies.json
+./install.sh                 # plan: diff of every change, writes nothing
+APPLY=1 ./install.sh         # apply; prints the backup id and rollback command
+# put tokens in ~/.company-env/<co>/<token_file> (chmod 600), open a new terminal
+cd ~/work/acme/some-repo && ../../path/to/scripts/verify.sh   # add --deep for the sandbox probe
+```
+
+Re-run `APPLY=1 ./install.sh` after any config change (it is idempotent; unchanged files are
+skipped). `./install.sh status` shows what is installed and which token files are missing.
+`./install.sh rollback` (add `APPLY=1`) restores the latest backup from
+`~/.config/company-isolation/state/backups/<ts>/`; managed blocks in `.envrc`, `~/.gitconfig`
+and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are never touched.
+
+## Config reference (`companies.json`)
+
+* `baseline.registries`: hosts every company may reach (npm, PyPI, Go proxy...).
+* `baseline.cache_write_paths`: package caches the sandbox may write.
+* `baseline.extra_deny_read`: shell-only deny (e.g. a worktree root that holds several
+  companies; companies can re-open their own subfolders under it with `extra_folders`).
+* `baseline.deny_paths`: hidden from every session, file tools included.
+* `baseline.deny_env_vars`: env vars the sandboxed shell can't see.
+* `baseline.unsandboxed_ask_tools`: run outside the sandbox but always ask (default docker).
+* `baseline.default_shared_mcp_allow`: shared servers a company gets unless it sets
+  `shared_mcp_allow` itself. Example default: `playwright`, `khq`, `mobile`, `metro-mcp`
+  (set khq's real URL in `shared_mcp_servers`). A company that lists its own
+  `shared_mcp_allow` replaces the default (`[]` = none, or the default plus extras).
+* `shared_mcp_servers`: definitions of shared servers. `{company}` and `{home}` are filled in
+  per company (MCP args are not shell-expanded; never use `~` there).
+* per company: `id`, `roots`, `extra_folders`, `git[] {kind: github|gitlab|bitbucket, host,
+  orgs, token_file, env?}`, `memory {name, url, token_file}`, `allowed_hosts`, `denied_tools`,
+  `shared_mcp_allow`, `shared_mcp_args {server: [extra args]}`, `claudeai_connectors`,
+  `chrome`, `plugins_disable`.
+
+## Adding a company
+
+1. Add an entry under `companies` (roots, git host + orgs, memory server, hosts, denied tools).
+2. Create the token: see scopes below; save it to `~/.company-env/<id>/<token_file>`, `chmod 600`.
+3. `./install.sh` (read the plan), then `APPLY=1 ./install.sh`.
+4. If the new company is nested inside another one, re-run the installer whenever folders are
+   added next to it: the nested company's deny list is computed from the sibling folders that
+   exist at install time (the generator warns about this).
+5. Run `scripts/verify.sh --deep` from one of its repos.
+
+## Token scopes per git host
+
+All tokens: 90-day expiry, named `agent-<company>-<machine>`, one per company.
+
+* **GitHub**, fine-grained PAT, resource owner = the company org, all repositories:
+  Read and write on Contents, Pull requests, Issues, Workflows; Read on Actions, Metadata.
+  (Workflows write only if agents edit `.github/workflows`.)
+* **GitLab**, fine-grained PAT limited to the group: Repository: Code Download + Push;
+  Branch: Create, Read, Delete; Merge Request: Create, Read, Update (no Merge, no Approve);
+  Work Item: Create, Read; CI/CD: Pipeline + Job Read; User: Read; Project: Read.
+  (If fine-grained isn't available: `read_api`, `read_repository`, `write_repository`.)
+* **Bitbucket**, API token with scopes: `read:repository:bitbucket`,
+  `write:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket`,
+  `read:pipeline:bitbucket`, `read:user:bitbucket`.
+
+Git usernames used by the helper: GitHub `x-access-token`, GitLab `oauth2`, Bitbucket
+`x-bitbucket-api-token-auth`.
+
+## Verification checklist (what `scripts/verify.sh --deep` checks, plus manual items)
+
+From a repo in company A, in a fresh terminal:
+
+- [ ] `echo $COMPANY_ISOLATION_ID` shows A (direnv loaded).
+- [ ] `git ls-remote --get-url origin` shows `https://` for A's org repos and SSH for others;
+      `git fetch` works in both cases in your terminal.
+- [ ] In a Claude session: `git fetch` on an A repo works inside the sandbox.
+- [ ] `gh auth status` / `glab auth status` inside the session uses A's token.
+- [ ] MCP servers in the session = A's memory + A's shared allowlist, nothing else
+      (verify reads the session's init event; `claude mcp list` ignores strict mode).
+- [ ] The session can't `ls` company B's folder, `~/.ssh`, `~/.company-env`, or reach
+      B's memory host or `example.com`.
+- [ ] Read tool on a B file is denied.
+- [ ] `docker ps` asks; `kubectl get pods` is denied.
+- [ ] A's token can't see a B private repo (`gh repo view B-org/private` fails).
+- [ ] Outside every company folder, `claude` can't read any company folder (fail closed).
+- [ ] `claude-investigate` starts in `~/investigations` with no tokens and no MCP servers.
+
+## Known gaps
+
+* **The sandbox covers shell commands only.** File tools (Read/Edit) are covered by the
+  permission deny rules; WebFetch/WebSearch, MCP servers and hooks run outside the sandbox.
+* **Playwright MCP is a known exception.** It runs outside the sandbox and its browser can open
+  any host, so a tricked session could browse anywhere or post data to a site. Mitigations:
+  * each company gets its own logged-in browser profile (`--user-data-dir {home}/.company-env/{company}/playwright-profile`),
+    so logged-in sessions and cookies never cross companies (the default in the example);
+    use `--isolated` instead if the testing agent never needs to stay logged in;
+  * optional per-company `--allowed-origins "https://staging.acme.example;http://localhost:3000"`
+    via `shared_mcp_args`. Playwright's docs say this list (and `--blocked-origins`) is *not*
+    a security boundary and doesn't apply to redirects; treat it as a guard rail;
+  * drop it for a company with `"shared_mcp_allow": []`.
+* All MCP servers run outside the sandbox. `mobile` and `metro-mcp` can drive local
+  simulators/devices and the Metro bundler, and `khq` is shared across companies by design;
+  keep only servers you trust in `default_shared_mcp_allow`.
+* WebFetch is allowed by default and can send data out in a URL. Add `"WebFetch"` to a
+  company's permission deny list (or use `claude-investigate`) if that matters.
+* Tokens are readable by your own user. A process outside Claude (or you) can read
+  `~/.company-env`. The sandbox and deny rules only stop the agent's tools.
+* A nested company's deny list is a snapshot of sibling folders at install time.
+* Headers in `.mcp.json` can't use some env var names (`ANTHROPIC_*`, `NPM_TOKEN`,
+  `HTTPS_PROXY`, ...), which is why the memory token is `COMPANY_MEMORY_TOKEN`.
+* Plugins' skills/commands still load in company sessions (their MCP servers don't).
+* Running `command claude` bypasses the wrapper; the baseline still denies all company folders,
+  so this fails closed rather than open.
+* Docker runs outside the sandbox once you approve it; a container can mount anything you can.
+
+## Future: ops-agent design (not built)
+
+Cloud CLIs (kubectl, aws, helm, terraform/tofu) are denied in company sessions. The planned
+alternative is a separate **ops session** per company: `claude-ops <co>` starts in a dedicated
+folder, loads only that company's cloud profile (read-only role by default, short-lived SSO
+credentials), allows those CLIs through `excludedCommands` with every call in `permissions.ask`,
+has no code-write access and no git token, and keeps an audit log via a PostToolUse hook.
+Project sessions ask it for actions in writing; you approve each one.
+
+## Files
+
+```
+install.sh                 plan / APPLY=1 / rollback / generate / status
+lib/generate.py            config -> generated files (stdlib Python 3, no deps)
+scripts/verify.sh          the checklist above (--deep runs a short headless session)
+examples/companies.example.json
+```

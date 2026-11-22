@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Company isolation generator for Claude Code.
+
+Reads companies.json and writes every generated file into an output folder that
+mirrors $HOME (e.g. OUT/.config/company-isolation/acme/settings.json).
+It never reads or writes tokens. install.sh copies the output into place.
+
+Usage:
+  generate.py CONFIG OUT [--home HOME] [--user-settings PATH] [--scan]
+    --user-settings  existing ~/.claude/settings.json to merge the baseline into
+    --scan           list sibling folders of parent companies on this machine
+                     (so nested companies can deny their parent's other children)
+"""
+import argparse, json, os, re, sys
+
+APP = ".config/company-isolation"          # relative to $HOME
+ENV_DIR = "~/.company-env"                  # per-company secrets live here (never generated)
+BEGIN = "# >>> company-isolation (managed, do not edit) >>>"
+END = "# <<< company-isolation <<<"
+
+KIND = {
+    "github":    {"user": "x-access-token", "env": "GH_TOKEN",
+                  "hosts": lambda h: [h, "api." + h, "codeload." + h] if h == "github.com" else [h],
+                  "cli_dir": ("GH_CONFIG_DIR", "gh")},
+    "gitlab":    {"user": "oauth2", "env": "GITLAB_TOKEN", "hosts": lambda h: [h],
+                  "cli_dir": ("GLAB_CONFIG_DIR", "glab")},
+    "bitbucket": {"user": "x-bitbucket-api-token-auth", "env": "BITBUCKET_TOKEN",
+                  "hosts": lambda h: [h, "api." + h], "cli_dir": None},
+}
+CRED_DENY = ["~/.ssh", "~/.aws", "~/.kube", ENV_DIR, "~/.config/gh", "~/.config/glab-cli",
+             "~/Library/Application Support/glab-cli", "~/.docker/config.json", "~/.terraform.d",
+             "~/.netrc", "~/.git-credentials", "~/Library/Keychains"]
+MEMORY_ENV = "COMPANY_MEMORY_TOKEN"
+HOME = os.path.expanduser("~")
+
+
+def norm(p):
+    p = p.rstrip("/")
+    if not (p.startswith("~/") or p.startswith("/")):
+        sys.exit(f"path must start with ~/ or /: {p}")
+    return p
+
+
+def expand(p, home):
+    return home + p[1:] if p.startswith("~") else p
+
+
+def is_under(child, parent):
+    return child == parent or child.startswith(parent + "/")
+
+
+def host_of(url):
+    m = re.match(r"^[a-z]+://([^/:]+)", url)
+    return m.group(1) if m else None
+
+
+def load(path):
+    cfg = json.load(open(path))
+    if cfg.get("version") != 1:
+        sys.exit("companies.json: version must be 1")
+    ids = set()
+    for c in cfg["companies"]:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", c["id"]):
+            sys.exit(f"bad company id {c['id']!r}: lowercase letters, digits, dashes")
+        if c["id"] in ids:
+            sys.exit(f"duplicate company id {c['id']}")
+        ids.add(c["id"])
+        c["roots"] = [norm(p) for p in c["roots"]]
+        c["extra_folders"] = [norm(p) for p in c.get("extra_folders", [])]
+        c.setdefault("git", [])
+        c.setdefault("allowed_hosts", [])
+        c.setdefault("denied_tools", [])
+        # default shared allowlist (e.g. playwright) unless the company sets its own list
+        c.setdefault("shared_mcp_allow", list(cfg.get("baseline", {}).get("default_shared_mcp_allow", [])))
+        c.setdefault("shared_mcp_args", {})
+        c.setdefault("claudeai_connectors", False)
+        c.setdefault("chrome", False)
+        c.setdefault("plugins_disable", [])
+        for g in c["git"]:
+            if g["kind"] not in KIND:
+                sys.exit(f"{c['id']}: git kind must be one of {list(KIND)}")
+            g.setdefault("env", KIND[g["kind"]]["env"])
+            if not g.get("orgs"):
+                sys.exit(f"{c['id']}: git entry for {g['host']} needs at least one org/group")
+        for s in c["shared_mcp_allow"]:
+            if s not in cfg.get("shared_mcp_servers", {}):
+                sys.exit(f"{c['id']}: shared_mcp_allow '{s}' not defined in shared_mcp_servers")
+        for s in c["shared_mcp_args"]:
+            if s not in c["shared_mcp_allow"]:
+                sys.exit(f"{c['id']}: shared_mcp_args for '{s}' but it is not in shared_mcp_allow")
+    cfg.setdefault("baseline", {})
+    return cfg
+
+
+def all_paths(c):
+    return c["roots"] + c["extra_folders"]
+
+
+def parents_of(c, cfg):
+    """Companies whose folders contain one of c's roots (nested layout)."""
+    out = []
+    for o in cfg["companies"]:
+        if o is c:
+            continue
+        if any(is_under(r, p) for r in c["roots"] for p in all_paths(o)):
+            out.append(o)
+    return out
+
+
+def children_paths(c, cfg):
+    """Folders of other companies that sit inside c's folders."""
+    out = []
+    for o in cfg["companies"]:
+        if o is c:
+            continue
+        for p in all_paths(o):
+            if any(is_under(p, mine) and p != mine for mine in all_paths(c)):
+                out.append(p)
+    return out
+
+
+def sibling_denies(c, cfg, home, scan):
+    """For a nested company: paths inside a parent's folders that are not ours.
+    Permission deny rules can't carve exceptions, so we list the parent's other entries."""
+    out, warn = [], []
+    for par in parents_of(c, cfg):
+        for proot in all_paths(par):
+            for mine in c["roots"]:
+                if not is_under(mine, proot) or mine == proot:
+                    continue
+                cur = proot
+                for part in mine[len(proot) + 1:].split("/"):
+                    if not scan:
+                        warn.append(f"{c['id']}: run with --scan on the real machine to deny siblings in {cur}")
+                        break
+                    d = expand(cur, home)
+                    try:
+                        names = sorted(os.listdir(d))
+                    except OSError:
+                        warn.append(f"{c['id']}: cannot list {cur}; siblings not denied")
+                        break
+                    for n in names:
+                        if n != part and n != ".envrc":   # .envrc holds no secrets; written by us
+                            full = os.path.join(d, n)
+                            out.append(f"{cur}/{n}" + ("" if os.path.isfile(full) else "/"))
+                    cur = f"{cur}/{part}"
+    return out, warn
+
+
+def company_env_block(c):
+    co = c["id"]
+    lines = [BEGIN,
+             f'export COMPANY_ISOLATION_ID="{co}"',
+             f'E="$HOME/{ENV_DIR[2:]}/{co}"',
+             '[ -f "$E/aws-config" ] && export AWS_CONFIG_FILE="$E/aws-config"',
+             '[ -f "$E/aws-credentials" ] && export AWS_SHARED_CREDENTIALS_FILE="$E/aws-credentials"',
+             '[ -f "$E/kubeconfig" ] && export KUBECONFIG="$E/kubeconfig"']
+    seen = set()
+    for g in c["git"]:
+        if g["env"] in seen:
+            continue
+        seen.add(g["env"])
+        lines.append(f'[ -f "$E/{g["token_file"]}" ] && export {g["env"]}="$(cat "$E/{g["token_file"]}")"')
+        cd = KIND[g["kind"]]["cli_dir"]
+        if cd:
+            lines.append(f'export {cd[0]}="$HOME/.cache/company-isolation/{co}/{cd[1]}"')
+    if c.get("memory", {}).get("token_file"):
+        lines.append(f'[ -f "$E/{c["memory"]["token_file"]}" ] && export {MEMORY_ENV}="$(cat "$E/{c["memory"]["token_file"]}")"')
+    lines.append("unset E")
+    lines.append(END)
+    return "\n".join(lines) + "\n"
+
+
+def company_mcp(c, cfg):
+    servers = {}
+    m = c.get("memory")
+    if m:
+        s = {"type": m.get("type", "http"), "url": m["url"]}
+        if m.get("headers"):
+            s["headers"] = m["headers"]
+        elif m.get("token_file"):
+            s["headers"] = {"Authorization": "Bearer ${%s}" % MEMORY_ENV}
+        servers[m["name"]] = s
+    for name in c["shared_mcp_allow"]:
+        servers[name] = shared_for(c, name, cfg)
+    return {"mcpServers": servers}
+
+
+def shared_for(c, name, cfg):
+    """Shared server definition for one company: {company} and {home} are filled in (MCP args
+    are not shell-expanded, so never use ~ there) and
+    the company's extra args (shared_mcp_args) are appended, e.g. playwright --allowed-origins."""
+    def fill(v):
+        if isinstance(v, str):
+            return v.replace("{company}", c["id"]).replace("{home}", HOME)
+        if isinstance(v, list):
+            return [fill(x) for x in v]
+        if isinstance(v, dict):
+            return {k: fill(x) for k, x in v.items()}
+        return v
+    srv = fill(json.loads(json.dumps(cfg["shared_mcp_servers"][name])))
+    extra = c["shared_mcp_args"].get(name, [])
+    if extra:
+        if "args" not in srv:
+            sys.exit(f"{c['id']}: shared_mcp_args for {name} needs a stdio server with args")
+        srv["args"] = srv["args"] + fill(extra)
+    return srv
+
+
+def company_settings(c, cfg, home, scan):
+    co = c["id"]
+    hosts = set(c["allowed_hosts"])
+    for g in c["git"]:
+        hosts.update(KIND[g["kind"]]["hosts"](g["host"]))
+    mcp = company_mcp(c, cfg)
+    if c.get("memory") and host_of(c["memory"]["url"]):
+        hosts.add(host_of(c["memory"]["url"]))   # MCP itself runs outside the sandbox; this is for curl/debugging
+    others = []
+    parent_ids = {p["id"] for p in parents_of(c, cfg)}
+    for o in cfg["companies"]:
+        if o is c or o["id"] in parent_ids:
+            continue
+        others += all_paths(o)
+    sib, warn = sibling_denies(c, cfg, home, scan)
+    child = children_paths(c, cfg)
+    # don't deny a path that contains (or is) one of ours
+    deny_paths = sorted({p for p in others + sib + child
+                         if not any(is_under(mine, p.rstrip("/")) for mine in all_paths(c))})
+    perms_deny = []
+    for p in deny_paths:
+        # sibling entries come tagged: "dir/" or "file"; config paths are folders
+        if p in sib and not p.endswith("/"):
+            pat = p
+        else:
+            pat = p.rstrip("/") + "/**"
+        perms_deny += [f"Read({pat})", f"Edit({pat})"]
+    perms_deny += [f"Bash({t} *)" for t in c["denied_tools"]]
+    fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c)}
+    if child:
+        fs["denyRead"] = sorted(child)
+    s = {
+        "$schema": "https://json.schemastore.org/claude-code-settings.json",
+        "sandbox": {
+            "enabled": True,
+            "filesystem": fs,
+            "network": {"allowedDomains": sorted(hosts)},
+        },
+        "permissions": {"deny": perms_deny},
+        # MCP policy backstop (the wrapper's --strict-mcp-config is the primary control)
+        "allowedMcpServers": [{"serverName": n} for n in mcp["mcpServers"]],
+    }
+    if not c["claudeai_connectors"]:
+        s["disableClaudeAiConnectors"] = True
+    if not c["chrome"]:
+        s["deniedMcpServers"] = [{"serverName": "claude-in-chrome"}]
+    leaks = [p["memory"]["name"] for p in parents_of(c, cfg) if p.get("memory")]
+    if leaks:
+        s["disabledMcpjsonServers"] = leaks
+    if c["plugins_disable"]:
+        s["enabledPlugins"] = {p: False for p in c["plugins_disable"]}
+    return s, warn
+
+
+def baseline(cfg):
+    b = cfg["baseline"]
+    company_paths = sorted({p for c in cfg["companies"] for p in all_paths(c)})
+    ask_tools = b.get("unsandboxed_ask_tools", ["docker"])
+    deny_read = CRED_DENY + b.get("extra_deny_read", []) + company_paths
+    perms_deny = []
+    for p in CRED_DENY:
+        suffix = "" if p.endswith((".json", ".netrc", ".git-credentials")) else "/**"
+        perms_deny.append(f"Read({p}{suffix})")
+        perms_deny.append(f"Edit({p}{suffix})")
+    for p in b.get("deny_paths", []):          # hidden from every session, file tools included
+        deny_read.append(p)
+        perms_deny += [f"Read({p}/**)", f"Edit({p}/**)"]
+    # the agent must not rewrite its own guard rails
+    perms_deny += ["Edit(~/.gitconfig)", "Edit(~/.config/git/**)", "Edit(~/.zshrc)",
+                   "Edit(~/.claude/settings.json)", f"Edit(~/{APP}/**)", "Edit(**/.envrc)"]
+    return {
+        "sandbox": {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "allowUnsandboxedCommands": False,
+            "autoAllowBashIfSandboxed": True,
+            "excludedCommands": [f"{t} *" for t in ask_tools],
+            "filesystem": {
+                "denyRead": deny_read,
+                "allowWrite": b.get("cache_write_paths", []),
+                "denyWrite": [ENV_DIR],
+            },
+            "credentials": {"envVars": [{"name": v, "mode": "deny"} for v in
+                                        [MEMORY_ENV] + b.get("deny_env_vars", [])]},
+            "network": {
+                "strictAllowlist": True,
+                "allowLocalBinding": True,
+                "allowedDomains": b.get("registries", []),
+                # Go CLIs (gh, glab, terraform) verify TLS through trustd on macOS
+                "allowMachLookup": ["com.apple.trustd.agent"],
+            },
+        },
+        "permissions": {
+            "deny": perms_deny,
+            "ask": ["Bash(git push --force*)", "Bash(git push -f*)", "Bash(git push * --force*)",
+                    "Bash(git push * -f*)", "Bash(git push * main)", "Bash(git push * master)"]
+                   + [f"Bash({t} *)" for t in ask_tools],
+        },
+    }
+
+
+def merge(base, add):
+    """Deep merge: objects recurse, lists union (order kept), scalars from `add`."""
+    if isinstance(base, dict) and isinstance(add, dict):
+        out = dict(base)
+        for k, v in add.items():
+            out[k] = merge(base[k], v) if k in base else v
+        return out
+    if isinstance(base, list) and isinstance(add, list):
+        out = list(base)
+        for v in add:
+            if v not in out:
+                out.append(v)
+        return out
+    return add
+
+
+def investigate(cfg):
+    b = cfg["baseline"]
+    paths = sorted({p for c in cfg["companies"] for p in all_paths(c)} | set(b.get("extra_deny_read", [])))
+    deny = []
+    for p in paths:
+        deny += [f"Read({p}/**)", f"Edit({p}/**)"]
+    s = {"$schema": "https://json.schemastore.org/claude-code-settings.json",
+         "sandbox": {"enabled": True},
+         "permissions": {"allow": ["WebFetch(domain:*)"], "deny": deny}}
+    if not b.get("investigate_claudeai_connectors", True):
+        s["disableClaudeAiConnectors"] = True
+    return s
+
+
+def gitconfigs(cfg):
+    files, includes = {}, []
+    for c in cfg["companies"]:
+        if not c["git"]:
+            continue
+        body = [f"# {c['id']}: only the orgs/groups below use HTTPS + the company token.",
+                "# Every other repo keeps its SSH remote and your normal key."]
+        hosts_done = set()
+        for g in c["git"]:
+            h, user, env = g["host"], KIND[g["kind"]]["user"], g["env"]
+            if h not in hosts_done:
+                hosts_done.add(h)
+                body += [f'[credential "https://{h}"]',
+                         "\t# empty value resets earlier helpers (e.g. osxkeychain): tokens are never cached",
+                         "\thelper ="]
+            for org in g["orgs"]:
+                body += [f'[url "https://{h}/{org}/"]',
+                         f"\tinsteadOf = git@{h}:{org}/",
+                         f"\tinsteadOf = ssh://git@{h}/{org}/",
+                         f'[credential "https://{h}/{org}/"]',
+                         f"\thelper = !~/.config/git/company/token-helper.sh {env} {user}"]
+        files[c["id"]] = "\n".join(body) + "\n"
+        for p in all_paths(c):
+            includes.append((p, c["id"]))
+    includes.sort(key=lambda x: (x[0].count("/"), x[0]))   # parents first, nested later (later wins)
+    inc = [BEGIN]
+    for p, co in includes:
+        inc += [f'[includeIf "gitdir:{p}/"]', f"\tpath = ~/.config/git/company/{co}.gitconfig"]
+    inc.append(END)
+    return files, "\n".join(inc) + "\n"
+
+
+TOKEN_HELPER = r'''#!/bin/sh
+# git credential helper: prints the token direnv loaded for this company folder.
+# Usage (gitconfig): helper = !~/.config/git/company/token-helper.sh <ENV_VAR> <username>
+# Answers "get" only; ignores store/erase so nothing is written to disk or Keychain.
+var="$1"; user="$2"; action="$3"
+[ "$action" = "get" ] || exit 0
+case "$var" in *[!A-Za-z0-9_]*|"") exit 0 ;; esac
+eval "tok=\${$var:-}"
+[ -n "$tok" ] || exit 0
+printf 'username=%s\npassword=%s\n' "$user" "$tok"
+'''
+
+LAUNCH = r'''# company-isolation launcher (generated; sourced from ~/.zshrc)
+# direnv exports COMPANY_ISOLATION_ID inside a company folder. The wrapper then starts
+# Claude Code with that company's settings (--settings, a trusted scope) and ONLY that
+# company's MCP servers (--strict-mcp-config): user-level MCPs in ~/.claude.json, plugin
+# MCPs and every .mcp.json (including parent folders) are skipped.
+_ci_dir="$HOME/.config/company-isolation"
+
+claude() {
+  local co="${COMPANY_ISOLATION_ID:-}"
+  if [[ -z "$co" ]]; then
+    command claude "$@"; return
+  fi
+  local d="$_ci_dir/$co"
+  if [[ ! -r "$d/settings.json" || ! -r "$d/mcp.json" ]]; then
+    print -u2 "company-isolation: missing $d/settings.json or mcp.json; refusing to start (run install.sh)"
+    return 1
+  fi
+  # --mcp-config takes several files, so it must be followed by another flag (never by "$@",
+  # or a prompt like `claude "fix it"` would be read as a config file name).
+  local -a extra=(--settings "$d/settings.json" --mcp-config "$d/mcp.json" --strict-mcp-config)
+  [[ -e "$d/no-chrome" ]] && extra+=(--no-chrome)
+  command claude "${extra[@]}" "$@"
+}
+
+# Unrestricted-network research session: no company code, tokens or company MCPs.
+claude-investigate() {
+  local dir="__INVESTIGATE_DIR__"
+  mkdir -p "$dir"
+  # `env` runs the real claude binary (not this wrapper) without any company secrets
+  ( cd "$dir" || exit 1
+    env -u GH_TOKEN -u GITLAB_TOKEN -u BITBUCKET_TOKEN -u COMPANY_MEMORY_TOKEN \
+        -u AWS_PROFILE -u AWS_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE -u KUBECONFIG \
+        -u COMPANY_ISOLATION_ID -u GH_CONFIG_DIR -u GLAB_CONFIG_DIR \
+      claude --settings "$_ci_dir/investigate-settings.json" \
+        --mcp-config "$_ci_dir/investigate-mcp.json" --strict-mcp-config "$@" )
+}
+'''
+
+
+def write(out, rel, content, mode=0o644):
+    p = os.path.join(out, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        f.write(content if isinstance(content, str) else json.dumps(content, indent=2) + "\n")
+    os.chmod(p, mode)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("config"); ap.add_argument("out")
+    ap.add_argument("--home", default=os.path.expanduser("~"))
+    ap.add_argument("--user-settings")
+    ap.add_argument("--scan", action="store_true")
+    a = ap.parse_args()
+    cfg = load(a.config)
+    out, home = a.out, a.home
+    global HOME
+    HOME = home
+    warnings = []
+    manifest = {"companies": {}, "zshrc_block": True}
+
+    base = baseline(cfg)
+    write(out, f"{APP}/baseline-fragment.json", base)
+    cur = {}
+    if a.user_settings and os.path.exists(a.user_settings):
+        cur = json.load(open(a.user_settings))
+    write(out, ".claude/settings.json", merge(cur, base))
+
+    for c in cfg["companies"]:
+        co = c["id"]
+        s, w = company_settings(c, cfg, home, a.scan)
+        warnings += w
+        write(out, f"{APP}/{co}/settings.json", s)
+        write(out, f"{APP}/{co}/mcp.json", company_mcp(c, cfg), 0o600)
+        if not c["chrome"]:
+            write(out, f"{APP}/{co}/no-chrome", "")
+        write(out, f"{APP}/{co}/envrc-block", company_env_block(c))
+        manifest["companies"][co] = {"envrc_dirs": all_paths(c),
+                                     "token_files": sorted({g["token_file"] for g in c["git"]}
+                                                           | ({c["memory"]["token_file"]} if c.get("memory", {}).get("token_file") else set())),
+                                     "cli_dirs": [f"~/.cache/company-isolation/{co}/{KIND[g['kind']]['cli_dir'][1]}"
+                                                  for g in c["git"] if KIND[g["kind"]]["cli_dir"]],
+                                     "needs": sorted({ {"github": "gh", "gitlab": "glab"}.get(g["kind"], "git") for g in c["git"]})}
+
+    write(out, f"{APP}/investigate-settings.json", investigate(cfg))
+    write(out, f"{APP}/investigate-mcp.json", {"mcpServers": cfg.get("investigate_mcp_servers", {})})
+    write(out, f"{APP}/launch.zsh",
+          LAUNCH.replace("__INVESTIGATE_DIR__", cfg["baseline"].get("investigate_dir", "~/investigations").replace("~", "$HOME", 1)))
+    gfiles, inc = gitconfigs(cfg)
+    for co, body in gfiles.items():
+        write(out, f".config/git/company/{co}.gitconfig", body)
+    write(out, ".config/git/company/token-helper.sh", TOKEN_HELPER, 0o755)
+    write(out, f"{APP}/gitconfig-block", inc)
+    write(out, f"{APP}/zshrc-block",
+          f"{BEGIN}\n[ -f \"$HOME/{APP}/launch.zsh\" ] && source \"$HOME/{APP}/launch.zsh\"\n{END}\n")
+    write(out, f"{APP}/manifest.json", manifest)
+    for w in sorted(set(warnings)):
+        print("WARN:", w, file=sys.stderr)
+    print(f"generated into {out}")
+
+
+if __name__ == "__main__":
+    main()
