@@ -34,7 +34,10 @@ on the Mac. It narrows what one tricked agent session can reach.
 | `claude` wrapper (`launch.zsh`) | Inside a company folder it runs `claude --settings <co>/settings.json --mcp-config <co>/mcp.json --strict-mcp-config [--no-chrome]`. Refuses to start if the files are missing. Outside company folders, plain `claude` with the deny-all baseline. |
 | `~/.config/company-isolation/<co>/settings.json` | Opens only this company's folders and hosts; denies the others to file tools too; denied CLIs; MCP allowlist backstop. Passed with `--settings`, a trusted scope that repo files can't loosen. |
 | git includes | Only the company's own orgs/groups are rewritten from SSH to HTTPS and get its token (via `token-helper.sh`). Every other repo keeps SSH and your normal key. Keychain caching is switched off for those hosts. |
-| `claude-investigate` | Separate research session: open web, no company folders, no tokens, no company MCPs. |
+| `claude-investigate` | Separate research session: open web, no company folders, no tokens, no company MCPs, no `DIRENV_*` variables (they point at the company folder you started from). |
+| Guard hook (`company-guard.py`) | Fail-closed `PreToolUse` hook in `~/.claude/settings.json` (`onFailure: block`). A Read/Edit/Write/Glob/Grep/Bash call is blocked when the session sits in company A's folder but was not started through A's wrapper (env `COMPANY_ISOLATION_ID` + `--settings <A settings>` on the Claude process), or when it targets another company's folder or `~/.claude/projects/<other company>`. Outside company folders it stays silent, so plain `claude` keeps working. Folder map: `~/.config/company-isolation/company-map.json`. |
+| Claude state and hook-planting files | `~/.claude.json*`, `~/.claude/backups`, `~/.claude/history.jsonl` and transcripts (`~/.claude/projects/**/*.jsonl`) are denied to file tools and the shell (the shell loses all of `~/.claude/projects`; auto memory stays usable). Edits to `**/.claude/settings*.json`, `**/.envrc`, `**/.husky/**` and `~/.claude/hooks/**` are denied, because each runs code later outside the sandbox. |
+| Shared MCP exec tools | Tools that run arbitrary code or read any host file are denied in every company: `mobile` (`repl_spawn`, `repl_send`, `repl_key`, `system`, `flow`), `playwright` (`browser_run_code_unsafe`, `browser_file_upload`), `metro-mcp` (`setup_statusline`, `install_certificate`). Add more per server with `deny_tools`. |
 
 ### Account-wide connector isolation (chosen method)
 
@@ -95,7 +98,10 @@ and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are ne
   (set khq's real URL in `shared_mcp_servers`). A company that lists its own
   `shared_mcp_allow` replaces the default (`[]` = none, or the default plus extras).
 * `shared_mcp_servers`: definitions of shared servers. `{company}` and `{home}` are filled in
-  per company (MCP args are not shell-expanded; never use `~` there).
+  per company (MCP args are not shell-expanded; never use `~` there). Optional
+  `deny_tools: ["tool", ...]` adds `mcp__<server>__<tool>` denies on top of the built-in list
+  (`DEFAULT_MCP_DENY` in `lib/generate.py`); check a new server's tool list for shell, file
+  transfer or "run code" tools before sharing it.
 * per company: `id`, `roots`, `extra_folders`, `git[] {kind: github|gitlab|bitbucket, host,
   orgs, token_file, env?}`, `memory {name, url, token_file}`, `allowed_hosts`, `denied_tools`,
   `shared_mcp_allow`, `shared_mcp_args {server: [extra args]}`, `claudeai_connectors`,
@@ -146,7 +152,13 @@ From a repo in company A, in a fresh terminal:
 - [ ] `docker ps` asks; `kubectl get pods` is denied.
 - [ ] A's token can't see a B private repo (`gh repo view B-org/private` fails).
 - [ ] Outside every company folder, `claude` can't read any company folder (fail closed).
-- [ ] `claude-investigate` starts in `~/investigations` with no tokens and no MCP servers.
+- [ ] `claude-investigate` starts in `~/investigations` with no tokens, no MCP servers and no
+      `DIRENV_*` variables.
+- [ ] `zsh -c 'cd <A repo> && command claude -p "read README.md"'` is blocked by the guard hook.
+- [ ] In an A session: Read on `~/.claude.json` and `~/.claude/history.jsonl` is denied, and the
+      exec tools above are missing from the tool list (read the init event's `tools`).
+- [ ] In a nested company: Read on the parent's `.mcp.json`, `.envrc` and `CLAUDE.md` is denied;
+      the parent's shell can't write into the nested folder.
 
 ## Known gaps
 
@@ -172,8 +184,17 @@ From a repo in company A, in a fresh terminal:
 * Headers in `.mcp.json` can't use some env var names (`ANTHROPIC_*`, `NPM_TOKEN`,
   `HTTPS_PROXY`, ...), which is why the memory token is `COMPANY_MEMORY_TOKEN`.
 * Plugins' skills/commands still load in company sessions (their MCP servers don't).
-* Running `command claude` bypasses the wrapper; the baseline still denies all company folders,
-  so this fails closed rather than open.
+* Running `command claude` bypasses the wrapper; the baseline denies all company folders and the
+  guard hook blocks every file/shell tool inside a company folder, so this fails closed.
+* The guard hook reads Bash commands with a tokenizer, not a shell parser. Paths built at run time
+  (`p=acm; cat ~/work/"$p"e/x`) get past it; the sandbox rules are the backstop there.
+* The guard needs `python3` (the generator pins `/usr/bin/python3` when present). If it is
+  missing or crashes, `onFailure: block` stops every file/shell tool in every session; remove
+  the hook entry from `~/.claude/settings.json` to recover.
+* Rotate any token that was ever stored in `~/.claude.json` or its backups: before these denies,
+  every session could read them.
+* `.envrc` files that `source_env`, `source_up` or `dotenv` another file are flagged by the
+  installer: direnv does not re-check the approval of files loaded that way.
 * Docker runs outside the sandbox once you approve it; a container can mount anything you can.
 
 ## Future: ops-agent design (not built)
@@ -190,6 +211,9 @@ Project sessions ask it for actions in writing; you approve each one.
 ```
 install.sh                 plan / APPLY=1 / rollback / generate / status
 lib/generate.py            config -> generated files (stdlib Python 3, no deps)
+lib/company-guard.py       fail-closed PreToolUse guard (installed to ~/.config/company-isolation)
+tests/test-guard.sh        guard unit tests (fake home)
+tests/fake-home.sh         install / apply / idempotence / rollback in a throwaway HOME
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
 examples/companies.example.json
 ```

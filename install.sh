@@ -90,6 +90,12 @@ plan_list() {  # plan_list OUT LISTFILE
       d="${d/#\~/$HOME}"
       if [ ! -d "$d" ]; then warn "$co: folder $d does not exist; skipping its .envrc"; continue; fi
       n=$((n+1))
+      # direnv only checks the approval of the .envrc it loads, not files pulled in with
+      # source_env/source_up/dotenv, so an agent could edit those without a new `direnv allow`.
+      if [ -f "$d/.envrc" ] && awk -v b="$BEGIN" -v e="$END" '$0==b{skip=1;next} skip&&$0==e{skip=0;next} !skip' "$d/.envrc" \
+          | grep -Eq '^[[:space:]]*(source_env|source_env_if_exists|source_up|source_up_if_exists|dotenv|dotenv_if_exists|source|\.)[[:space:]]'; then
+        warn "$d/.envrc loads another file (source_env/source_up/dotenv/source): replace it with explicit exports"
+      fi
       with_block "$d/.envrc" "$out/.config/company-isolation/$co/envrc-block" > "$out/.blocks/envrc.$n"
       printf '%s\t%s\t%s\n' "$d/.envrc" "$out/.blocks/envrc.$n" 644 >> "$list"
     done
@@ -127,11 +133,12 @@ cmd_install() {
   [ "$changed" -gt 0 ] || { say "already up to date"; }
   local ts; ts="$(date +%Y%m%d-%H%M%S)"
   local bdir="$STATE/$ts"
-  mkdir -p "$bdir/files"; chmod 700 "$APPDIR/state" "$STATE" "$bdir"
   local i=0
   while IFS="$(printf '\t')" read -r target new mode; do
     if [ -f "$target" ] && cmp -s "$target" "$new"; then continue; fi
     i=$((i+1))
+    # backup folder only when something changes (an empty one would break `rollback`)
+    [ -d "$bdir/files" ] || { mkdir -p "$bdir/files"; chmod 700 "$APPDIR/state" "$STATE" "$bdir"; }
     if [ -f "$target" ]; then
       cp -p "$target" "$bdir/files/$i"
       printf '%s\t%s\n' "$target" "$i" >> "$bdir/manifest.tsv"
@@ -153,8 +160,10 @@ cmd_install() {
   if command -v direnv >/dev/null 2>&1; then
     grep '/\.envrc	' "$list" | cut -f1 | while read -r e; do direnv allow "$e" >/dev/null 2>&1 || warn "direnv allow failed: $e"; done
   fi
-  say "applied ($i file(s)). Backup: $bdir"
-  say "rollback: $0 rollback $ts"
+  if [ "$i" -gt 0 ]; then
+    say "applied ($i file(s)). Backup: $bdir"
+    say "rollback: APPLY=1 $0 rollback $ts"
+  fi
   say "open a new terminal (or: exec zsh), cd into a company folder and run: scripts/verify.sh"
 }
 

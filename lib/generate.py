@@ -11,7 +11,7 @@ Usage:
     --scan           list sibling folders of parent companies on this machine
                      (so nested companies can deny their parent's other children)
 """
-import argparse, json, os, re, sys
+import argparse, json, os, re, shutil, sys
 
 APP = ".config/company-isolation"          # relative to $HOME
 ENV_DIR = "~/.company-env"                  # per-company secrets live here (never generated)
@@ -31,6 +31,29 @@ CRED_DENY = ["~/.ssh", "~/.aws", "~/.kube", ENV_DIR, "~/.config/gh", "~/.config/
              "~/Library/Application Support/glab-cli", "~/.docker/config.json", "~/.terraform.d",
              "~/.netrc", "~/.git-credentials", "~/Library/Keychains"]
 MEMORY_ENV = "COMPANY_MEMORY_TOKEN"
+# Claude Code's own state: MCP configs with literal headers (~/.claude.json and its backups),
+# every transcript (~/.claude/projects/*/*.jsonl) and the prompt history. Readable by any session
+# unless denied. Auto memory (~/.claude/projects/*/memory) stays usable for file tools; the
+# shell gets the whole folder denied and the guard hook blocks other companies' project folders.
+CLAUDE_STATE_DENY_READ = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backups",
+                          "~/.claude/projects", "~/.claude/history.jsonl"]
+CLAUDE_STATE_PERMS = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backups/**",
+                      "~/.claude/history.jsonl", "~/.claude/projects/**/*.jsonl"]
+# Files whose change runs code later, outside the sandbox (hooks, direnv, git hooks).
+GUARD_EDIT_DENY = ["//**/.claude/settings*.json", "//**/.envrc", "//**/.husky/**",
+                   "~/.claude/hooks/**", "~/.claude/settings.json"]
+# Tools of shared MCP servers that run arbitrary code or read any host file. MCP servers run
+# outside the sandbox, so these would bypass every filesystem rule. Extend per server with
+# "deny_tools" in shared_mcp_servers.
+DEFAULT_MCP_DENY = {
+    "mobile": ["repl_spawn", "repl_send", "repl_key", "system", "flow"],
+    "playwright": ["browser_run_code_unsafe", "browser_file_upload"],
+    "metro-mcp": ["setup_statusline", "install_certificate"],
+}
+# Parent-folder files a nested company must never read (the parent's MCP tokens, env, notes).
+PARENT_PRIVATE_FILES = [".mcp.json", ".envrc", "CLAUDE.md"]
+GUARD = f"~/{APP}/company-guard.py"
+GUARD_MAP = f"~/{APP}/company-map.json"
 HOME = os.path.expanduser("~")
 
 
@@ -140,7 +163,7 @@ def sibling_denies(c, cfg, home, scan):
                         warn.append(f"{c['id']}: cannot list {cur}; siblings not denied")
                         break
                     for n in names:
-                        if n != part and n != ".envrc":   # .envrc holds no secrets; written by us
+                        if n != part:
                             full = os.path.join(d, n)
                             out.append(f"{cur}/{n}" + ("" if os.path.isfile(full) else "/"))
                     cur = f"{cur}/{part}"
@@ -199,6 +222,7 @@ def shared_for(c, name, cfg):
             return {k: fill(x) for k, x in v.items()}
         return v
     srv = fill(json.loads(json.dumps(cfg["shared_mcp_servers"][name])))
+    srv.pop("deny_tools", None)
     extra = c["shared_mcp_args"].get(name, [])
     if extra:
         if "args" not in srv:
@@ -222,6 +246,11 @@ def company_settings(c, cfg, home, scan):
             continue
         others += all_paths(o)
     sib, warn = sibling_denies(c, cfg, home, scan)
+    # nested company: the parent's own top-level files, even without --scan
+    for par in parents_of(c, cfg):
+        for proot in all_paths(par):
+            if any(is_under(mine, proot) and mine != proot for mine in c["roots"]):
+                sib += [f"{proot}/{f}" for f in PARENT_PRIVATE_FILES if f"{proot}/{f}" not in sib]
     child = children_paths(c, cfg)
     # don't deny a path that contains (or is) one of ours
     deny_paths = sorted({p for p in others + sib + child
@@ -235,9 +264,12 @@ def company_settings(c, cfg, home, scan):
             pat = p.rstrip("/") + "/**"
         perms_deny += [f"Read({pat})", f"Edit({pat})"]
     perms_deny += [f"Bash({t} *)" for t in c["denied_tools"]]
+    perms_deny += mcp_denies(c, cfg)
     fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c)}
     if child:
+        # a parent company's shell can neither read nor write the nested companies
         fs["denyRead"] = sorted(child)
+        fs["denyWrite"] = sorted(child)
     s = {
         "$schema": "https://json.schemastore.org/claude-code-settings.json",
         "sandbox": {
@@ -261,11 +293,42 @@ def company_settings(c, cfg, home, scan):
     return s, warn
 
 
+def mcp_denies(c, cfg):
+    out = []
+    for name in c["shared_mcp_allow"]:
+        tools = list(DEFAULT_MCP_DENY.get(name, []))
+        for t in cfg["shared_mcp_servers"][name].get("deny_tools", []):
+            if t not in tools:
+                tools.append(t)
+        out += [f"mcp__{name}__{t}" for t in tools]
+    return out
+
+
+def python_path():
+    for p in ("/usr/bin/python3", shutil.which("python3")):
+        if p and os.path.exists(p):
+            return p
+    return "python3"
+
+
+def guard_hook():
+    cmd = ('COMPANY_ISOLATION_MAP="$HOME/%s" "%s" "$HOME/%s"'
+           % (GUARD_MAP[2:], python_path(), GUARD[2:]))
+    return {"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|Bash",
+            "hooks": [{"type": "command", "command": cmd, "timeout": 15, "onFailure": "block"}]}
+
+
+def company_map(cfg, home):
+    return {"companies": {c["id"]: {"roots": [expand(p, home) for p in all_paths(c)],
+                                    "settings": f"{home}/{APP}/{c['id']}/settings.json"}
+                          for c in cfg["companies"]}}
+
+
 def baseline(cfg):
     b = cfg["baseline"]
     company_paths = sorted({p for c in cfg["companies"] for p in all_paths(c)})
     ask_tools = b.get("unsandboxed_ask_tools", ["docker"])
-    deny_read = CRED_DENY + b.get("extra_deny_read", []) + company_paths
+    deny_read = CRED_DENY + CLAUDE_STATE_DENY_READ + b.get("extra_deny_read", []) + company_paths
     perms_deny = []
     for p in CRED_DENY:
         suffix = "" if p.endswith((".json", ".netrc", ".git-credentials")) else "/**"
@@ -274,9 +337,11 @@ def baseline(cfg):
     for p in b.get("deny_paths", []):          # hidden from every session, file tools included
         deny_read.append(p)
         perms_deny += [f"Read({p}/**)", f"Edit({p}/**)"]
-    # the agent must not rewrite its own guard rails
+    for p in CLAUDE_STATE_PERMS:
+        perms_deny += [f"Read({p})", f"Edit({p})"]
+    # the agent must not rewrite its own guard rails or plant code that runs later
     perms_deny += ["Edit(~/.gitconfig)", "Edit(~/.config/git/**)", "Edit(~/.zshrc)",
-                   "Edit(~/.claude/settings.json)", f"Edit(~/{APP}/**)", "Edit(**/.envrc)"]
+                   f"Edit(~/{APP}/**)"] + [f"Edit({p})" for p in GUARD_EDIT_DENY]
     return {
         "sandbox": {
             "enabled": True,
@@ -305,6 +370,9 @@ def baseline(cfg):
                     "Bash(git push * -f*)", "Bash(git push * main)", "Bash(git push * master)"]
                    + [f"Bash({t} *)" for t in ask_tools],
         },
+        # fail-closed guard: blocks company folders for any session that was not started
+        # through that company's wrapper (plain `claude`, `zsh -c`, IDE agents, ...)
+        "hooks": {"PreToolUse": [guard_hook()]},
     }
 
 
@@ -415,6 +483,7 @@ claude-investigate() {
     env -u GH_TOKEN -u GITLAB_TOKEN -u BITBUCKET_TOKEN -u COMPANY_MEMORY_TOKEN \
         -u AWS_PROFILE -u AWS_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE -u KUBECONFIG \
         -u COMPANY_ISOLATION_ID -u GH_CONFIG_DIR -u GLAB_CONFIG_DIR \
+        -u DIRENV_DIFF -u DIRENV_DIR -u DIRENV_FILE -u DIRENV_WATCHES \
       claude --settings "$_ci_dir/investigate-settings.json" \
         --mcp-config "$_ci_dir/investigate-mcp.json" --strict-mcp-config "$@" )
 }
@@ -448,7 +517,20 @@ def main():
     cur = {}
     if a.user_settings and os.path.exists(a.user_settings):
         cur = json.load(open(a.user_settings))
-    write(out, ".claude/settings.json", merge(cur, base))
+    pre = cur.get("hooks", {}).get("PreToolUse")
+    if isinstance(pre, list):   # replace an older guard entry instead of stacking two
+        cur["hooks"]["PreToolUse"] = [h for h in pre if "company-guard.py" not in json.dumps(h)]
+    merged = merge(cur, base)
+    # approving project .mcp.json servers account-wide would load a parent's memory server in
+    # a nested company folder; the wrapper's --strict-mcp-config makes it unnecessary
+    if merged.pop("enabledMcpjsonServers", None) is not None:
+        warnings.append("removed enabledMcpjsonServers from ~/.claude/settings.json")
+    if merged.get("enableAllProjectMcpServers"):
+        warnings.append("~/.claude/settings.json has enableAllProjectMcpServers=true; set it to false")
+    write(out, ".claude/settings.json", merged)
+    write(out, f"{APP}/company-map.json", company_map(cfg, home))
+    write(out, f"{APP}/company-guard.py",
+          open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "company-guard.py")).read())
 
     for c in cfg["companies"]:
         co = c["id"]
