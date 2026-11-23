@@ -233,8 +233,8 @@ What it changes, and nothing else:
 
 **Built-in Claude Code sandbox limits (same in every company, not set by these settings):**
 - No writes under `.claude/skills`, `.claude/agents` or `.claude/commands` in the project, and
-  `allowWrite` can't open them. A write-mode `crisol-sync` must run outside the session
-  (`crisol-sync --check` works). The same applies to `lessons.md` and other files kept under
+  `allowWrite` can't open them. A write-mode `crisol-sync` must run outside the sandbox: use the
+  `crisol-sync` helper (`--crisol-helpers`). The same applies to `lessons.md` and other files kept under
   `.claude/skills`.
 - `diff -`, `diff /dev/fd/0` and `diff <(...)` fail with "Operation not permitted" even with no rules.
   Use `git diff --no-index -- - FILE`, `cmp - FILE`, or write to `$TMPDIR` and diff two files.
@@ -249,6 +249,9 @@ What it changes, and nothing else:
 - Crisol `state.json` denies committed in a repository's `.claude/settings.json` also become
   sandbox denies, so `crisol-state` can't write. Remove them in the repository. Crisol's
   `guard-artifacts.sh` hook still blocks direct Edit/Write of `state.json`.
+
+- `--crisol-helpers`: installs `lib/crisol-sync.in` and `lib/branch-upstream.in` for every company; see below.
+  `--crisol-templates` and `--git-bin` (default `/usr/bin/git`) are written into each copy.
 
 - `--orca-helper`: installs `lib/orca-session.in` as `~/.claude/company-bin/<co>/orca-session` (mode 555)
   for every company; see below. `--helper-python` (default `/usr/bin/python3`) and `--orca-cli`
@@ -287,6 +290,39 @@ company's helper runs sandboxed and fails. An `ask` rule for the path and for th
 Claude ask before every run (ask beats allow, and "don't ask again" can't skip it). Sessions can't
 change the helper: `~/.claude/company-bin` is in the sandbox `denyWrite` and has an `Edit(...)` deny.
 Tests: `tests/test-session-fixes.sh` (fake Orca CLI).
+
+### Crisol sync and branch upstreams: `lib/crisol-sync.in`, `lib/branch-upstream.in`
+
+`--crisol-helpers` installs two narrow helpers for every company, set up like `orca-session`:
+`~/.claude/company-bin/<co>/crisol-sync` and `.../branch-upstream`, mode 555, only their exact
+paths in `sandbox.excludedCommands`, ask rules for the path and the bare name (Claude asks before
+every run, `bypassPermissions` too), denyWrite + Edit deny on `~/.claude/company-bin`. Both refuse a
+repository or worktree outside the session's own company (`CLAUDE_COMPANY`, realpath), and the
+company guard hook already blocks such paths in the command.
+
+`crisol-sync [REPO] [--write [--force]] [--json] [--source DIR]`
+- `--check` by default; writing needs `--write`; `--force` only with `--write`. Never commits, never runs git.
+- Runs the installed Crisol copy, `~/.claude/skills/crisol-bootstrap/templates/crisol-feat/bin/crisol-sync`
+  (`--crisol-templates`), with `python3 -I -B` and a fixed environment, never the repository's copy (a
+  session can change repository files; it reports whether the repository's copy matches). That
+  templates folder gets denyWrite + Edit deny in every company, and the helper refuses it when it is
+  a symlink or group/other writable.
+- `--source` must be inside the templates folder. Symlinked or hard-linked targets under
+  `.claude/skills/crisol-feat` and `.claude/agents` (and symlinks on the way there) are refused.
+- Needed because `.claude/skills` is a built-in sandbox write deny: write mode can't run in a session otherwise.
+
+`branch-upstream [--repo REPO] [--dry-run] BRANCH`
+- Sets only `branch.<b>.remote=origin` and `branch.<b>.merge=refs/heads/<b>`, with `git config --file`
+  on the repository's common config (from a worktree too), and prints before and after. `--dry-run`
+  writes nothing.
+- Refuses names that fail `git check-ref-format --branch`, `HEAD`, `@{...}`, branches that don't exist
+  locally, repositories without `origin`, any other remote, key or option. Checks that nothing else in
+  the config changed. git runs with no system or global config and never reads the repository's
+  config except through `--file`.
+- `.git/config` stays read-only for sessions; `hooksPath`, `fsmonitor`, `sshCommand` and credential
+  settings are never touched.
+
+Both detect a sandboxed run (`cd DIR && ...`, pipes, `;`) and say to run them alone by full path.
 
 ### Bitbucket pipelines: `lib/bb-pipelines`
 

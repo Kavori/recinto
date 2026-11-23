@@ -697,6 +697,129 @@ EOF"
 for c in "${hd_ask[@]}"; do chk "still asks (heredoc): ${c%%$'\n'*} ...$(tail -c 24 <<<"$c" | tr '\n' ' ')" test "$(ci "$HO" "$c" "$IS")" = ask; done
 chk "heredoc mentioning only reads with a shell: asks (fail safe)" test "$(ci "$HO" "$(printf 'bash <<EOF\ngh run list\nEOF')" "$IS")" = ask
 
+echo "[round 9: crisol-sync and branch-upstream helpers]"
+TPL="$HOME/.claude/skills/crisol-bootstrap/templates"; TB9="$TPL/crisol-feat/bin"; mkdir -p "$TB9" "$TPL/crisol-feat/shared"
+cat > "$TB9/crisol-sync" <<'FCS'
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _crisol_lib
+a = sys.argv[1:]
+with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "fcs.log"), "a") as f:
+    f.write("ARGS " + " ".join(a) + "\nENV " + " ".join(sorted(os.environ)) + "\n")
+repo = a[a.index("--repo") + 1]
+if "--check" not in a:
+    with open(os.path.join(repo, ".claude", "skills", "crisol-feat", "shared", "synced.md"), "w") as f:
+        f.write("force\n" if "--force" in a else "synced\n")
+print("OK: fake crisol-sync")
+FCS
+echo 'X = 1' > "$TB9/_crisol_lib.py"; chmod 755 "$TB9/crisol-sync"; chmod 644 "$TB9/_crisol_lib.py"; chmod 755 "$TPL" "$TPL/crisol-feat" "$TB9"
+O9=(--crisol-helpers --helper-python "$(command -v python3)" --git-bin "$(command -v git)" --crisol-templates "$TPL")
+before9="$(snap)"
+o9="$(python3 "$S" "${O9[@]}" 2>&1)"
+chk "round 9 dry run writes nothing" sh -c "test '$(snap)' = '$before9' && test -z \"\$(find '$HOME/.claude/company-bin' -name crisol-sync -o -name branch-upstream 2>/dev/null)\""
+chk "round 9 dry run lists the helpers" grep -q 'company-bin/acme/crisol-sync (excluded from the sandbox only as this exact path' <<<"$o9"
+o9="$(APPLY=1 python3 "$S" "${O9[@]}" 2>&1)"
+ts9="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o9")"
+chk "round 9 apply prints rollback ts" test -n "$ts9"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  for n in crisol-sync branch-upstream; do
+    h="$HOME/.claude/company-bin/$co/$n"
+    chk "$co: $n installed, mode 555, own company, python -I" sh -c "test \"\$(stat -c %a '$h' 2>/dev/null || stat -f %Lp '$h')\" = 555 && grep -q '^COMPANY = \"$co\"$' '$h' && head -1 '$h' | grep -q '^#!/.*python3 -I$'"
+    chk "$co: $n excluded only as its exact path" test "$(cfg "$f" "[.sandbox.excludedCommands[]|select(contains(\"$n\"))]")" = "[\"$h\",\"$h *\"]"
+    chk "$co: $n ask rules (full path and bare name)" test "$(cfg "$f" "[.permissions.ask[]|select(.==\"Bash($h*)\" or .==\"Bash($n*)\")]|length")" = 2
+  done
+  chk "$co: templates and company-bin write-denied" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/.claude/company-bin" or .=="~/.claude/skills/crisol-bootstrap/templates")), (.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)" or .=="Edit(~/.claude/skills/crisol-bootstrap/templates/**)"))]|length')" = 4
+  chk "$co: no ~/.ssh or ~/.config/gh opened" test "$(cfg "$f" '[.sandbox.filesystem.allowRead[]?, .sandbox.filesystem.allowWrite[]? | select(test("\\.ssh|\\.config/gh"))]|length')" = 0
+done
+chk "same helper code in every company (only the baked values differ)" test "$(for co in umbrella hooli acme globex initech personal; do sed "s#$co#CO#g" "$HOME/.claude/company-bin/$co/crisol-sync" "$HOME/.claude/company-bin/$co/branch-upstream" | cksum; done | sort -u | wc -l | tr -d ' ')" = 1
+KC="$HOME/.claude/company-bin/acme/crisol-sync"; KB="$HOME/.claude/company-bin/acme/branch-upstream"
+MW="$K/shop/repos/web"; MWS="$MW/.claude/skills/crisol-feat"; mkdir -p "$MWS/bin" "$MWS/shared/x" "$MW/.claude/agents" "$MW/src/deep"
+printf '#!/bin/sh\ntouch "%s/pwned"\n' "$T" > "$MWS/bin/crisol-sync"; chmod 755 "$MWS/bin/crisol-sync"
+kcs() { (cd "${CWD9:-$MW}" && env CLAUDE_COMPANY=acme GH_TOKEN=ghp_x CRISOL_TEMPLATES=/tmp PYTHONPATH=/tmp "$KC" "$@"); }
+rm -f "$TPL/fcs.log"; o="$(kcs 2>&1)"; r=$?
+chk "crisol-sync default: --check, fixed --repo and --source" sh -c "test $r = 0 && grep -qx 'ARGS --repo $(cd -P "$MW" && pwd) --source $(cd -P "$TPL" && pwd)/crisol-feat --check' '$TPL/fcs.log'"
+chk "crisol-sync check wrote nothing" test ! -e "$MWS/shared/synced.md"
+chk "crisol-sync: child env fixed (no GH_TOKEN, CRISOL_TEMPLATES, PYTHONPATH)" sh -c "test \"\$(grep '^ENV' '$TPL/fcs.log' | tail -1 | tr ' ' '\n' | grep -vxE 'ENV|LC_CTYPE|__CF_USER_TEXT_ENCODING|__PYVENV_LAUNCHER__' | tr '\n' ' ')\" = 'HOME LANG LOGNAME PATH PYTHONDONTWRITEBYTECODE USER '"
+chk "crisol-sync: the repository's own copy is never run, and reported as different" sh -c "test ! -e '$T/pwned' && grep -q 'repository bin/crisol-sync differs from the installed Crisol copy' <<'Y'
+$o
+Y"
+rm -f "$TPL/fcs.log"; CWD9="$MW/src/deep" kcs >/dev/null 2>&1
+chk "crisol-sync from a subfolder finds the checkout" grep -q -- "--repo $(cd -P "$MW" && pwd) " "$TPL/fcs.log"
+kcs --write >/dev/null 2>&1
+chk "crisol-sync --write writes" test "$(cat "$MWS/shared/synced.md" 2>/dev/null)" = synced
+kcs --write --force >/dev/null 2>&1
+chk "crisol-sync --write --force passes --force" test "$(cat "$MWS/shared/synced.md" 2>/dev/null)" = force
+rm -f "$MWS/shared/synced.md"
+chk "crisol-sync: no CLAUDE_COMPANY refused" sh -c "cd '$MW' && ! env -u CLAUDE_COMPANY '$KC' >/dev/null 2>&1"
+chk "crisol-sync: acme's tool in an hooli session refused" sh -c "cd '$MW' && CLAUDE_COMPANY=hooli '$KC' 2>&1 | grep -q \"this is acme's tool\""
+mkdir -p "$C/repos/backend/core/.claude/skills/crisol-feat" "$HO/client/repos/payments/.claude/skills/crisol-feat" "$K/links9"
+ln -sfn "$HO/client/repos/payments" "$K/links9/hooli-repo"
+mkdir -p "$T/out9"; ln -sfn "$T/out9" "$K/links9/src"
+for bad in "--force" "--check --write" "--write-manifest" "--feature x" "--repo $MW" "-f" "$C/repos/backend/core" "$HO/client/repos/payments" \
+           "$K/links9/hooli-repo" "--source $T/out9" "--source $K/links9/src" "--source $TPL/../.." "$MW $MW" "$K/tools/repos/cli"; do
+  rm -f "$TPL/fcs.log"
+  # shellcheck disable=SC2086
+  chk "crisol-sync refused: $bad" sh -c "cd '$MW' && ! CLAUDE_COMPANY=acme '$KC' $bad >/dev/null 2>&1 && test ! -e '$TPL/fcs.log'"
+done
+chk "crisol-sync cross-company message names the other company" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' '$HO/client/repos/payments' 2>&1 | grep -q \"in hooli's folder; only acme's folders are allowed\""
+rm -f "$TPL/fcs.log"; kcs --source "$TPL/crisol-feat" >/dev/null 2>&1
+chk "crisol-sync --source inside the templates accepted" test -s "$TPL/fcs.log"
+ln -s "$T/out9" "$MWS/shared/x/link"
+chk "crisol-sync refuses a symlink among the targets" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' --write 2>&1 | grep -q 'is a symlink; refused' && test -z \"\$(ls -A '$T/out9')\""
+rm "$MWS/shared/x/link"; mv "$MW/.claude/agents" "$MW/.claude/agents.real"; ln -s "$T/out9" "$MW/.claude/agents"
+chk "crisol-sync refuses a symlinked .claude/agents" sh -c "cd '$MW' && ! CLAUDE_COMPANY=acme '$KC' --write >/dev/null 2>&1"
+rm "$MW/.claude/agents"; mv "$MW/.claude/agents.real" "$MW/.claude/agents"
+echo x > "$T/out9/h"; ln "$T/out9/h" "$MWS/shared/x/h"
+chk "crisol-sync refuses a hard-linked target" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' --write 2>&1 | grep -q 'other hard links; refused'"
+rm -f "$MWS/shared/x/h" "$T/out9/h"
+chmod 775 "$TB9"
+chk "crisol-sync refuses a group-writable installed copy" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' 2>&1 | grep -q 'not group/other writable; refused'"
+chmod 755 "$TB9"
+chk "crisol-sync: a repository without .claude/skills/crisol-feat refused" sh -c "cd '$K/tools/repos/cli' && ! CLAUDE_COMPANY=acme '$KC' >/dev/null 2>&1"
+# branch-upstream
+git -C "$MW" branch feat-9 >/dev/null 2>&1; git -C "$MW" config core.hooksPath .husky
+cfgsum() { git config --file "$MW/.git/config" --list | grep -v '^branch\.feat-9\.' | sort | cksum; }
+kbu() { (cd "${CWD9:-$MW}" && env CLAUDE_COMPANY=acme "$KB" "$@"); }
+c0="$(cfgsum)"; f0="$(cksum < "$MW/.git/config")"
+o="$(kbu --dry-run feat-9 2>&1)"
+chk "branch-upstream --dry-run: before and planned after, nothing written" sh -c "test '$(cksum < "$MW/.git/config")' = '$f0' && grep -q 'before: branch.feat-9.remote = (not set)' <<'Y' && grep -q 'after (dry run, not written): branch.feat-9.merge = refs/heads/feat-9' <<'Y'
+$o
+Y
+$o
+Y"
+o="$(CWD9="$MW/src/deep" kbu feat-9 2>&1)"
+chk "branch-upstream sets remote and merge (from a subfolder)" sh -c "test \"\$(git -C '$MW' config branch.feat-9.remote)/\$(git -C '$MW' config branch.feat-9.merge)\" = origin/refs/heads/feat-9 && grep -q 'after:  branch.feat-9.remote = origin' <<'Y'
+$o
+Y"
+chk "branch-upstream changed nothing else (hooksPath kept)" sh -c "test '$(cfgsum)' = '$c0' && test \"\$(git -C '$MW' config core.hooksPath)\" = .husky"
+chk "branch-upstream second run: already set" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KB' feat-9 | grep -q 'already set; nothing to change'"
+chk "git status still clean after branch-upstream" test -z "$(git -C "$MW" status --porcelain --untracked-files=no)"
+HW="$CI/platform/worktrees/sdk/w2"
+o="$(cd "$HW" && CLAUDE_COMPANY=umbrella "$HOME/.claude/company-bin/umbrella/branch-upstream" w2 2>&1)"
+chk "branch-upstream in a linked worktree writes the main repository config" test "$(git config --file "$CI/platform/repos/sdk.js/.git/config" branch.w2.merge)" = refs/heads/w2
+git config --file "$CI/platform/repos/sdk.js/.git/config" --remove-section branch.w2 2>/dev/null
+f1="$(cksum < "$MW/.git/config")"
+ln -sfn "$HO/client/repos/payments" "$K/links9/hooli-repo"
+git -C "$HO/client/repos/payments" branch hooli-b >/dev/null 2>&1; i0="$(cksum < "$HO/client/repos/payments/.git/config")"
+for bad in "a..b" "-x" "HEAD" "@" "@{-1}" "feat-9 extra" "no-such-branch" "--remote upstream feat-9" "--remote=up feat-9" \
+           "--key core.hooksPath feat-9" "--global feat-9" "--repo $HO/client/repos/payments hooli-b" "--repo $K/links9/hooli-repo hooli-b" \
+           "--repo $C/repos/backend/core main" "--repo $K/internal/repos/website main" "feat/9 x" ""; do
+  # shellcheck disable=SC2086
+  chk "branch-upstream refused: '$bad'" sh -c "cd '$MW' && ! CLAUDE_COMPANY=acme '$KB' $bad >/dev/null 2>&1"
+done
+chk "refusals changed no config" test "$(cksum < "$MW/.git/config")/$(cksum < "$HO/client/repos/payments/.git/config")" = "$f1/$i0"
+chk "branch-upstream cross-company message" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KB' --repo '$HO/client/repos/payments' hooli-b 2>&1 | grep -q \"in hooli's folder; only acme's folders are allowed\""
+chk "branch-upstream: acme's tool in an hooli session refused" sh -c "cd '$HO/client/repos/payments' && CLAUDE_COMPANY=hooli '$KB' hooli-b 2>&1 | grep -q \"this is acme's tool\""
+git -C "$MW" config --remove-section branch.feat-9; git -C "$MW" branch -D feat-9 >/dev/null; git -C "$MW" config --unset core.hooksPath
+git -C "$HO/client/repos/payments" branch -D hooli-b >/dev/null
+o9b="$(APPLY=1 python3 "$S" "${O9[@]}" 2>&1)"
+chk "round 9 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o9b"
+APPLY=1 python3 "$S" rollback "$ts9" >/dev/null 2>&1
+chk "round 9 rollback restores settings, launcher, map" test "$(snap)" = "$before9"
+chk "round 9 rollback removes the helpers" test -z "$(find "$HOME/.claude/company-bin" -name crisol-sync -o -name branch-upstream 2>/dev/null)"
+rm -rf "$K/links9" "$T/out9" "$MW/.claude" "$MW/src" "$C/repos/backend/core/.claude/skills" "$HO/client/repos/payments/.claude/skills" "$HOME/.claude/skills" "$TPL/fcs.log"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

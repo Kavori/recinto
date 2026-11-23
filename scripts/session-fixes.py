@@ -92,6 +92,20 @@ What it does (each part is idempotent; a second run reports 0 changes):
      (CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR, GLAB_CONFIG_DIR), those exact lines are appended, and the
      file is re-allowed with `direnv allow`. Nothing is deleted. One that uses source_up is left alone;
      one committed in a repository (an upstream project's own .envrc) is only reported.
+  19. --crisol-helpers: installs crisol-sync.in and branch-upstream.in (next to this script or in ../lib)
+     as ~/.claude/company-bin/<co>/crisol-sync and .../branch-upstream for every company, mode 555,
+     set up like orca-session: sandbox.excludedCommands for each exact absolute path, ask rules for
+     the path and the bare name, denyWrite + Edit deny for ~/.claude/company-bin. Both refuse a
+     repository outside the session's own company (CLAUDE_COMPANY, realpath).
+     crisol-sync: --check by default, --write to write, --force only with --write; it runs the
+     installed Crisol copy (--crisol-templates, default ~/.claude/skills/crisol-bootstrap/templates,
+     which gets denyWrite + Edit deny in every company, since that code runs outside the sandbox),
+     never the repository's copy, never git; refuses symlinked or hard-linked targets and any
+     --source outside the templates folder. Writes under .claude/skills are a built-in sandbox deny,
+     so write mode can't run inside a session otherwise.
+     branch-upstream BRANCH [--repo REPO] [--dry-run]: sets only branch.<b>.remote=origin and
+     branch.<b>.merge=refs/heads/<b>, with git config --file on the repository's config (no other
+     key, remote or file), and prints before/after. .git/config stays read-only for sessions.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -159,8 +173,21 @@ GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only i
                       "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
 
 
-def helper_path(bin_root, co):
-    return os.path.join(bin_root, co, "orca-session")
+def helper_path(bin_root, co, name="orca-session"):
+    return os.path.join(bin_root, co, name)
+
+
+CRISOL_TOOLS = ("crisol-sync", "branch-upstream")
+
+
+def crisol_rules(bin_root, co, templates):
+    """(excludedCommands, ask, denyWrite, Edit deny) for a company's crisol-sync and branch-upstream."""
+    ex, ask = [], []
+    for n in CRISOL_TOOLS:
+        h = helper_path(bin_root, co, n)
+        ex += [h, h + " *"]
+        ask += [f"Bash({h}*)", f"Bash({n}*)"]
+    return ex, ask, [tilde(bin_root), tilde(templates)], [f"Edit({tilde(bin_root)}/**)", f"Edit({tilde(templates)}/**)"]
 
 
 def orca_rules(bin_root, co):
@@ -386,6 +413,9 @@ def main():
     ap.add_argument("--husky-scope", action="store_true", help=".husky deny on repository roots only (not node_modules)")
     ap.add_argument("--env-templates", action="store_true", help="explicit secret env denies; .env.example and templates editable")
     ap.add_argument("--nested-envrc", action="store_true", help="add the isolation exports to .envrc files that shadow the company one")
+    ap.add_argument("--crisol-helpers", action="store_true", help="install crisol-sync and branch-upstream for every company")
+    ap.add_argument("--crisol-templates", default=os.path.join(HOME, ".claude/skills/crisol-bootstrap/templates"))
+    ap.add_argument("--git-bin", default="/usr/bin/git")
     ap.add_argument("--orca-cli", default=ORCA_CLI)
     ap.add_argument("--helper-python", default="/usr/bin/python3")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
@@ -438,6 +468,17 @@ def main():
             die(f"--helper-python {a.helper_python} is not an executable absolute path")
         if not os.path.isabs(a.orca_cli):
             die("--orca-cli must be an absolute path")
+    crisol_src = {}
+    if a.crisol_helpers:
+        here = os.path.dirname(os.path.abspath(__file__))
+        for n in CRISOL_TOOLS:
+            crisol_src[n] = next((p for p in (os.path.join(here, n + ".in"), os.path.join(here, "..", "lib", n + ".in"))
+                                  if os.path.isfile(p)), None) or die(f"{n}.in not found next to this script or in ../lib")
+        if not (os.path.isabs(a.helper_python) and os.access(a.helper_python, os.X_OK)):
+            die(f"--helper-python {a.helper_python} is not an executable absolute path")
+        if not os.path.isabs(a.git_bin):
+            die("--git-bin must be an absolute path")
+        a.crisol_templates = os.path.abspath(exp(a.crisol_templates))
     cmap = load(a.map)
     comps = cmap.get("companies") or die("company map has no companies")
     sel = a.company or list(comps)
@@ -676,6 +717,19 @@ def main():
             if any(x.startswith("Bash(orca-session") or x.startswith(f"Bash({helper_path(a.bin_root, co)}")
                    for x in pm.get("allow", []) or []):
                 warn.append(f"{co}: allow rule for orca-session found; the ask rule still wins")
+        if a.crisol_helpers:
+            ex, ask_, dw_, ed = crisol_rules(a.bin_root, co, a.crisol_templates)
+            sb = ns.setdefault("sandbox", {})
+            sb["excludedCommands"] = addu(sb.get("excludedCommands"), ex)
+            fs = sb.setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), dw_)
+            pm = ns.setdefault("permissions", {})
+            pm["ask"] = addu(pm.get("ask"), ask_)
+            pm["deny"] = addu(pm.get("deny"), ed)
+            for n in CRISOL_TOOLS:
+                if any(x.startswith(f"Bash({n}") or x.startswith(f"Bash({helper_path(a.bin_root, co, n)}")
+                       for x in pm.get("allow", []) or []):
+                    warn.append(f"{co}: allow rule for {n} found; the ask rule still wins")
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
     # ---- gh config folders -------------------------------------------------------------------
@@ -795,6 +849,27 @@ def main():
             plan.stage(h, t, 0o555)
             helpers.append((co, h))
 
+    # ---- crisol-sync and branch-upstream helpers ----------------------------------------------
+    crisol_helpers = []
+    if a.crisol_helpers:
+        if not os.path.isfile(os.path.join(a.crisol_templates, "crisol-feat", "bin", "crisol-sync")):
+            warn.append(f"{tilde(a.crisol_templates)}/crisol-feat/bin/crisol-sync not found; crisol-sync will refuse to run")
+        if not os.path.exists(a.git_bin):
+            warn.append(f"git {a.git_bin} not found; branch-upstream will report that it cannot run it")
+        for co in sel:
+            if not os.path.isfile(exp(comps[co].get("settings", ""))):
+                continue
+            for n in CRISOL_TOOLS:
+                h = helper_path(a.bin_root, co, n)
+                t = open(crisol_src[n]).read()
+                for k, v in (("@PYTHON@", a.helper_python), ("@COMPANY@", co), ("@MAP@", os.path.abspath(a.map)),
+                             ("@TEMPLATES@", a.crisol_templates), ("@GIT@", a.git_bin), ("@SELF@", h)):
+                    if any(c in v for c in '"\\\n'):
+                        die(f"unsupported character in {k} value {v}")
+                    t = t.replace(k, v)
+                plan.stage(h, t, 0o555)
+                crisol_helpers.append((co, h))
+
     # ---- .envrc exports ------------------------------------------------------------------------
     envrcs = []
     if a.envrc_exports:
@@ -898,7 +973,7 @@ def main():
                     envrc_report.append(f"  {co}: {tilde(ef)} shadows the company .envrc; adds {', '.join(l.split('=', 1)[0][7:] for l in miss)}")
 
     # ---- launcher --------------------------------------------------------------------------
-    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.worktree_git:
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -923,7 +998,7 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
-            if (a.company_bin or a.orca_helper) and "company-bin/$co" not in t:
+            if (a.company_bin or a.orca_helper or a.crisol_helpers) and "company-bin/$co" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
@@ -1041,6 +1116,13 @@ def main():
         say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
     if not helpers:
         say("  not installed (no --orca-helper)")
+    say("[crisol-sync and branch-upstream helpers]")
+    for co, h in crisol_helpers:
+        say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
+    if crisol_helpers:
+        say(f"  {tilde(a.crisol_templates)}: denyWrite and Edit deny in every company (crisol-sync runs that code)")
+    else:
+        say("  not installed (no --crisol-helpers)")
     say("[SSH remotes]")
     for l in ssh_report or ["  none"]:
         say(l)
