@@ -50,6 +50,15 @@ What it does (each part is idempotent; a second run reports 0 changes):
      every company's sandbox (allowRead for that one file; write and Edit denied). The rest of the
      folder stays denied. The user-level Read(...) deny for the folder is left as it is, so the
      Read tool stays blocked there; Bash can read the file.
+  13. --orca-helper: installs orca-session (from orca-session.in next to this script or in ../lib) as
+     ~/.claude/company-bin/<co>/orca-session for every company. It lists Orca worktrees, creates one,
+     or opens a Claude session (brief as the opening prompt), only for repositories inside that
+     company's folders, through the Orca CLI with a clean environment; nothing else is passed on.
+     The company settings get: sandbox.excludedCommands for that exact absolute path (Claude Code runs
+     only that plain command outside the sandbox; compound commands, pipes, redirects, $(...), env
+     prefixes and the bare name stay sandboxed), an ask rule for it and for the bare name (Claude asks
+     every time), denyWrite + Edit deny for ~/.claude/company-bin. The Orca folder stays denied for
+     everything else; the helper reads the runtime file itself and never prints the auth token.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -101,6 +110,17 @@ GH_ANCHOR = '  command claude "${extra[@]}" "$@"\n'
 BIN_BLOCK = ("  # company tools (~/.claude/company-bin/<co>, read-only for sessions) first on PATH\n"
              "  [[ -d \"$HOME/.claude/company-bin/$co\" ]] && local -x PATH=\"$HOME/.claude/company-bin/$co:$PATH\"\n")
 ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
+ORCA_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
+
+
+def helper_path(bin_root, co):
+    return os.path.join(bin_root, co, "orca-session")
+
+
+def orca_rules(bin_root, co):
+    """(excludedCommands, ask, denyWrite, Edit deny) for a company's orca-session."""
+    h = helper_path(bin_root, co)
+    return [h, h + " *"], [f"Bash({h}*)", "Bash(orca-session*)"], [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"]
 HOSTS = {"github.com": ("GH_TOKEN", "x-access-token", "gh-token"),
          "gitlab.com": ("GITLAB_TOKEN", "oauth2", "gitlab-token"),
          "bitbucket.org": ("BITBUCKET_TOKEN", "x-bitbucket-api-token-auth", "bitbucket-token")}
@@ -288,6 +308,9 @@ def main():
     ap.add_argument("--envrc-exports", help='JSON {"<co>": [["VAR", "file in ~/.company-env/<co>"], ...]}')
     ap.add_argument("--orca-runtime-read", action="store_true", help="let company sessions read the Orca runtime file")
     ap.add_argument("--orca-file", default=ORCA_FILE)
+    ap.add_argument("--orca-helper", action="store_true", help="install orca-session for every company")
+    ap.add_argument("--orca-cli", default=ORCA_CLI)
+    ap.add_argument("--helper-python", default="/usr/bin/python3")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
         ap.add_argument(f"--no-{part}", action="store_true")
     a = ap.parse_args()
@@ -329,6 +352,15 @@ def main():
                  if os.path.isfile(p)), None)
     if not a.no_ci_hook and not hook:
         die("ci-guard.py not found next to this script or in ../lib")
+    helper_src = None
+    if a.orca_helper:
+        here = os.path.dirname(os.path.abspath(__file__))
+        helper_src = next((p for p in (os.path.join(here, "orca-session.in"), os.path.join(here, "..", "lib", "orca-session.in"))
+                           if os.path.isfile(p)), None) or die("orca-session.in not found next to this script or in ../lib")
+        if not (os.path.isabs(a.helper_python) and os.access(a.helper_python, os.X_OK)):
+            die(f"--helper-python {a.helper_python} is not an executable absolute path")
+        if not os.path.isabs(a.orca_cli):
+            die("--orca-cli must be an absolute path")
     cmap = load(a.map)
     comps = cmap.get("companies") or die("company map has no companies")
     sel = a.company or list(comps)
@@ -508,6 +540,18 @@ def main():
             fs["denyWrite"] = addu(fs.get("denyWrite"), [a.orca_file])
             pm = ns.setdefault("permissions", {})
             pm["deny"] = addu(pm.get("deny"), [f"Edit({a.orca_file})"])
+        if a.orca_helper:
+            ex, ask_, dw_, ed = orca_rules(a.bin_root, co)
+            sb = ns.setdefault("sandbox", {})
+            sb["excludedCommands"] = addu(sb.get("excludedCommands"), ex)
+            fs = sb.setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), dw_)
+            pm = ns.setdefault("permissions", {})
+            pm["ask"] = addu(pm.get("ask"), ask_)
+            pm["deny"] = addu(pm.get("deny"), ed)
+            if any(x.startswith("Bash(orca-session") or x.startswith(f"Bash({helper_path(a.bin_root, co)}")
+                   for x in pm.get("allow", []) or []):
+                warn.append(f"{co}: allow rule for orca-session found; the ask rule still wins")
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
     # ---- gh config folders -------------------------------------------------------------------
@@ -608,6 +652,25 @@ def main():
                         bins.setdefault(co, []).append(f)
                         plan.stage(os.path.join(a.bin_root, co, f), open(os.path.join(src, f)).read(), 0o755)
 
+    # ---- Orca helper -------------------------------------------------------------------------
+    helpers = []
+    if a.orca_helper:
+        src = open(helper_src).read()
+        if not os.path.exists(a.orca_cli):
+            warn.append(f"Orca CLI {a.orca_cli} not found; orca-session will report that it cannot run it")
+        for co in sel:
+            if not os.path.isfile(exp(comps[co].get("settings", ""))):
+                continue
+            h = helper_path(a.bin_root, co)
+            t = src
+            for k, v in (("@PYTHON@", a.helper_python), ("@COMPANY@", co), ("@MAP@", os.path.abspath(a.map)),
+                         ("@ORCA_CLI@", a.orca_cli), ("@ORCA_FILE@", exp(a.orca_file)), ("@SELF@", h)):
+                if any(c in v for c in '"\\\n'):
+                    die(f"unsupported character in {k} value {v}")
+                t = t.replace(k, v)
+            plan.stage(h, t, 0o555)
+            helpers.append((co, h))
+
     # ---- .envrc exports ------------------------------------------------------------------------
     envrcs = []
     if a.envrc_exports:
@@ -646,7 +709,7 @@ def main():
                 envrcs.append(ef)
 
     # ---- launcher --------------------------------------------------------------------------
-    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin:
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -667,7 +730,7 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
-            if a.company_bin and "company-bin/$co" not in t:
+            if (a.company_bin or a.orca_helper) and "company-bin/$co" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
@@ -733,6 +796,11 @@ def main():
             warn.append("user permissions deny Read() on the Orca folder; the Read tool stays blocked for the runtime file (Bash can read it)")
     else:
         say("  not opened (no --orca-runtime-read)")
+    say("[orca helper]")
+    for co, h in helpers:
+        say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
+    if not helpers:
+        say("  not installed (no --orca-helper)")
     say("[SSH remotes]")
     for l in ssh_report or ["  none"]:
         say(l)

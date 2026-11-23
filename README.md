@@ -248,6 +248,7 @@ docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-on
 docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
 lib/kubectl-ro.in          kubectl-ro wrapper template
 lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
+lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 examples/companies.example.json

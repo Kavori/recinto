@@ -1,0 +1,298 @@
+#!@PYTHON@ -I
+"""orca-session: Orca worktrees and Claude sessions for THIS company's repositories only.
+
+  orca-session list [REPO]                                     this company's Orca worktrees
+  orca-session create REPO NAME [--base REF] [--brief TEXT | --brief-file FILE]
+                                                               new worktree (with a Claude session
+                                                               when a brief is given)
+  orca-session open WORKTREE [--brief TEXT | --brief-file FILE]
+                                                               Claude session in an existing worktree
+
+REPO is the folder of a git repository registered in Orca, WORKTREE the folder of one of its
+worktrees; both must be inside this company's folders (symlinks are resolved first). A brief file
+must be a text file inside this company's folders. Nothing else is supported: no other Orca
+command, flag or company.
+
+Run it by its full path (@SELF@): only that exact command runs outside the sandbox (to reach the
+Orca runtime), and Claude asks before every run. The Orca auth token is never printed or passed on.
+"""
+import json, os, pwd, re, subprocess, sys
+
+COMPANY = "@COMPANY@"
+MAP = "@MAP@"
+ORCA_CLI = "@ORCA_CLI@"
+ORCA_FILE = "@ORCA_FILE@"
+SELF = "@SELF@"
+MAX_BRIEF = 64 * 1024
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+SECRETS = []
+
+
+def red(s):
+    s = s if isinstance(s, str) else str(s)
+    for t in SECRETS:
+        s = s.replace(t, "<redacted>")
+    return s
+
+
+def die(msg, code=2):
+    sys.stderr.write(red(f"orca-session: {msg}\n"))
+    sys.exit(code)
+
+
+def usage():
+    sys.stderr.write(__doc__.replace("@SELF@", SELF).split("\n", 1)[1])
+    sys.exit(2)
+
+
+def inside(p, root):
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def real_loose(p):
+    p, rest = os.path.abspath(p), []
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p, tail = os.path.dirname(p), os.path.basename(p)
+        rest.insert(0, tail)
+    return os.path.join(os.path.realpath(p), *rest)
+
+
+def load_roots():
+    try:
+        with open(MAP) as f:
+            comps = json.load(f)["companies"]
+    except (OSError, ValueError, KeyError):
+        die(f"cannot read the company map {MAP}")
+    if COMPANY not in comps:
+        die(f"{COMPANY} is not in the company map")
+    return [(co, os.path.realpath(os.path.expanduser(r))) for co, c in comps.items() for r in c.get("roots", [])]
+
+
+def owner(p, roots):
+    best = None
+    for co, r in roots:
+        if inside(p, r) and (best is None or len(r) > len(best[1])):
+            best = (co, r)
+    return best[0] if best else None
+
+
+def own(p, roots, what):
+    rp = real_loose(p)
+    o = owner(rp, roots)
+    if o != COMPANY:
+        die(f"{what} {rp} is {'in ' + o + chr(39) + 's folder' if o else 'outside every company folder'}; "
+            f"only {COMPANY}'s folders are allowed")
+    return rp
+
+
+def orca(args, timeout=180):
+    """run the Orca CLI with a fixed, clean environment; returns the parsed JSON result."""
+    pw = pwd.getpwuid(os.getuid())
+    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
+           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}
+    try:
+        r = subprocess.run([ORCA_CLI] + args + ["--json"], cwd="/", env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        die("Orca did not answer in time")
+    except OSError as e:
+        die(f"cannot run the Orca CLI ({e.strerror})")
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        msg = (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}").splitlines()
+        die("Orca: " + " ".join(msg[-3:])[:600], 1)
+    if not out.get("ok", r.returncode == 0):
+        err = out.get("error") or {}
+        die("Orca: " + (err.get("message") if isinstance(err, dict) else str(err) or f"exit {r.returncode}")[:600], 1)
+    return out.get("result") or {}
+
+
+def brief_text(opts, roots):
+    if "brief" in opts and "brief-file" in opts:
+        die("use --brief or --brief-file, not both")
+    if "brief-file" in opts:
+        f = own(opts["brief-file"], roots, "brief file")
+        if ".git" in f.split("/"):
+            die("brief file inside a .git folder refused")
+        if not os.path.isfile(f):
+            die(f"brief file {f} is not a regular file")
+        if os.path.getsize(f) > MAX_BRIEF:
+            die(f"brief file larger than {MAX_BRIEF} bytes")
+        try:
+            with open(f, encoding="utf-8") as fh:
+                t = fh.read()
+        except (OSError, UnicodeDecodeError):
+            die("brief file is not readable UTF-8 text")
+    else:
+        t = opts.get("brief")
+    if t is None:
+        return None
+    if "\x00" in t or len(t.encode()) > MAX_BRIEF:
+        die("brief refused (NUL byte or too long)")
+    if not t.strip():
+        die("empty brief")
+    return t
+
+
+def parse(argv, positional, flags):
+    pos, opts, i = [], {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--"):
+            k, eq, v = a[2:].partition("=")
+            if k not in flags:
+                die(f"option --{k} is not supported")
+            if k in opts:
+                die(f"--{k} given twice")
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    die(f"--{k} needs a value")
+                v = argv[i]
+            opts[k] = v
+        elif a.startswith("-"):
+            die(f"option {a} is not supported")
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) not in positional:
+        usage()
+    return pos, opts
+
+
+def repos_of(roots):
+    rs = orca(["repo", "list"]).get("repos") or []
+    mine = []
+    for r in rs:
+        p = r.get("path")
+        if isinstance(p, str) and r.get("kind") == "git" and owner(real_loose(p), roots) == COMPANY:
+            mine.append(r)
+    return mine
+
+
+def find_repo(arg, roots):
+    rp = own(arg, roots, "repository")
+    mine = repos_of(roots)
+    for r in mine:
+        if real_loose(r["path"]) == rp:
+            return r, rp
+    names = ", ".join(sorted(r["path"] for r in mine)) or "none"
+    die(f"{rp} is not a git repository registered in Orca. {COMPANY}'s Orca repositories: {names}")
+
+
+def own_worktrees(roots, repo_path=None):
+    args = ["worktree", "list", "--limit=500"] + ([f"--repo=path:{repo_path}"] if repo_path else [])
+    wts = orca(args).get("worktrees") or []
+    return [w for w in wts if isinstance(w.get("path"), str) and owner(real_loose(w["path"]), roots) == COMPANY]
+
+
+def show(obj):
+    keep = ("path", "branch", "displayName", "orcaSessionId", "terminalHandle", "terminal", "worktreeId", "outcome", "state")
+    found = {}
+
+    def walk(o, depth=0):
+        if depth > 4:
+            return
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k in keep and isinstance(v, (str, int, bool)) and k not in found:
+                    found[k] = v
+                elif isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+        elif isinstance(o, list):
+            for v in o[:5]:
+                walk(v, depth + 1)
+    walk(obj)
+    for k, v in found.items():
+        print(red(f"{k}: {v}"))
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+    if os.environ.get("CLAUDE_COMPANY") != COMPANY:
+        die(f"this is {COMPANY}'s tool; the session's CLAUDE_COMPANY is "
+            f"{os.environ.get('CLAUDE_COMPANY') or 'not set'}")
+    try:
+        with open(ORCA_FILE) as f:
+            rt = json.load(f)
+        if isinstance(rt.get("authToken"), str) and rt["authToken"]:
+            SECRETS.append(rt["authToken"])
+    except (OSError, ValueError):
+        die(f"cannot read the Orca runtime file. Run this tool by its full path, {SELF}, as a command on "
+            "its own (no pipes, redirects, env prefixes or $(...)): only that runs outside the sandbox. "
+            "If you did, Orca is not running.")
+    roots = load_roots()
+    cmd, rest = argv[0], argv[1:]
+    cwd = os.getcwd()
+    absp = lambda p: p if os.path.isabs(p) else os.path.join(cwd, p)
+    if cmd == "list":
+        pos, _ = parse(rest, (0, 1), set())
+        rp = find_repo(absp(pos[0]), roots)[0]["path"] if pos else None
+        wts = own_worktrees(roots, rp)
+        for w in sorted(wts, key=lambda w: w["path"]):
+            print(red("\t".join([w["path"], w.get("branch") or "-", w.get("displayName") or "-",
+                                 "main" if w.get("isMainWorktree") else "worktree"])))
+        if not wts:
+            print(f"no Orca worktrees in {COMPANY}'s folders")
+    elif cmd == "create":
+        pos, opts = parse(rest, (2,), {"base", "brief", "brief-file"})
+        repo, rp = find_repo(absp(pos[0]), roots)
+        name = pos[1]
+        if not NAME_RE.fullmatch(name):
+            die("NAME: letters, digits, . _ - only (max 64), starting with a letter or digit")
+        base = repo.get("worktreeBasePath")
+        if not isinstance(base, str) or not base:
+            die(f"{rp} has no worktree base folder in Orca; set one inside {COMPANY}'s folder first")
+        own(base, roots, "worktree base folder")
+        args = ["worktree", "create", f"--name={name}", f"--repo=path:{repo['path']}", "--no-parent", "--setup=skip"]
+        if "base" in opts:
+            if not REF_RE.fullmatch(opts["base"]) or ".." in opts["base"] or opts["base"].endswith((".", "/", ".lock")):
+                die("--base: not a plain branch or tag name")
+            args.append(f"--base-branch={opts['base']}")
+        t = brief_text(opts, roots)
+        if t is not None:
+            args += ["--agent=claude", "--surface=terminal", f"--prompt={t}"]
+        res = orca(args, timeout=300)
+        show(res)
+        paths = [v for k, v in _items(res) if k == "path" and isinstance(v, str)]
+        bad = [p for p in paths if owner(real_loose(p), roots) != COMPANY]
+        if bad:
+            die(f"WARNING: Orca reported a path outside {COMPANY}'s folders: {bad[0]}", 1)
+    elif cmd == "open":
+        pos, opts = parse(rest, (1,), {"brief", "brief-file"})
+        wp = own(absp(pos[0]), roots, "worktree")
+        hit = [w for w in own_worktrees(roots) if real_loose(w["path"]) == wp]
+        if not hit:
+            die(f"{wp} is not an Orca worktree (see: {SELF} list)")
+        args = ["agent", "launch", "--agent=claude", "--surface=terminal", f"--worktree=path:{hit[0]['path']}"]
+        t = brief_text(opts, roots)
+        if t is not None:
+            args.append(f"--prompt={t}")
+        show(orca(args, timeout=300))
+    else:
+        die(f"'{cmd}' is not supported (only list, create, open)")
+
+
+def _items(o, depth=0):
+    if depth > 4:
+        return
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield k, v
+            yield from _items(v, depth + 1)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _items(v, depth + 1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"internal error ({type(e).__name__})", 1)

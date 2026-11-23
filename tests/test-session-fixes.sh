@@ -319,6 +319,112 @@ chk "round 3 rollback restores settings, launcher, map" test "$(snap)" = "$befor
 chk "round 3 rollback restores .envrc" test "$(cat "$HO/.envrc")" = "$envrc0"
 chk "round 3 rollback removes the installed tool" test ! -e "$BB"
 
+echo "[round 5: orca-session helper]"
+FO="$T/fakeorca"; mkdir -p "$FO" "$T/orcadir"
+RT="$T/orcadir/orca-runtime.json"; printf '{"pid":1,"authToken":"TOKEN-SECRET-123"}\n' > "$RT"
+cat > "$FO/orca" <<X
+#!/bin/bash
+printf '%s\n' "\$@" > "$FO/args"; env | sort > "$FO/env"
+mode="\$(cat "$FO/mode" 2>/dev/null)"
+if [ "\$mode" = fail ]; then echo '{"ok":false,"error":{"code":"x","message":"auth failed for token TOKEN-SECRET-123"}}'; exit 1; fi
+case "\$1 \$2" in
+  "repo list") cat "$FO/repos.json";;
+  "worktree list") cat "$FO/wts.json";;
+  "worktree create") n=""; for a in "\$@"; do case "\$a" in --name=*) n="\${a#--name=}";; esac; done
+    if [ "\$mode" = badpath ]; then p="/tmp/elsewhere/\$n"; else p="$HO/client/worktrees/\$n"; fi
+    echo "{\"ok\":true,\"result\":{\"worktree\":{\"path\":\"\$p\",\"branch\":\"\$n\"}}}";;
+  "agent launch") echo '{"ok":true,"result":{"orcaSessionId":"s-1","terminalHandle":"term_1"}}';;
+  *) echo '{"ok":false,"error":{"message":"unexpected"}}'; exit 1;;
+esac
+X
+chmod 755 "$FO/orca"
+cat > "$FO/repos.json" <<X
+{"ok":true,"result":{"repos":[
+ {"kind":"git","path":"$HO/client/repos/payments","worktreeBasePath":"$HO/client/worktrees"},
+ {"kind":"git","path":"$HO/client/repos/nobase"},
+ {"kind":"git","path":"$HO/client/repos/outbase","worktreeBasePath":"$HOME/orca/workspaces"},
+ {"kind":"folder","path":"$HO/client"},
+ {"kind":"git","path":"$K/tools/repos/cli","worktreeBasePath":"$K/tools/worktrees"},
+ {"kind":"git","path":"$C/repos/backend/core","worktreeBasePath":"$C/worktrees"}]}}
+X
+cat > "$FO/wts.json" <<X
+{"ok":true,"result":{"worktrees":[
+ {"path":"$HO/client/repos/payments","branch":"main","displayName":"payments","isMainWorktree":true},
+ {"path":"$HO/client/worktrees/feat-a","branch":"feat-a","displayName":"feat-a"},
+ {"path":"$K/tools/worktrees/k1","branch":"k1","displayName":"k1"},
+ {"path":"$C/worktrees/c1","branch":"c1","displayName":"c1"}]}}
+X
+O5=(--orca-helper --helper-python "$(command -v python3)" --orca-cli "$FO/orca" --orca-file "$RT")
+before5="$(snap)"
+o5="$(python3 "$S" "${O5[@]}" 2>&1)"
+chk "round 5 dry run writes nothing" test "$(snap)" = "$before5"
+chk "round 5 dry run lists the helper per company" test "$(grep -c '(excluded from the sandbox only as this exact path' <<<"$o5")" = 6
+chk "--helper-python must be absolute" sh -c "! python3 '$S' --orca-helper --helper-python python3"
+o5="$(APPLY=1 python3 "$S" "${O5[@]}" 2>&1)"
+ts5="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o5")"
+chk "round 5 apply prints rollback ts" test -n "$ts5"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"; h="$HOME/.claude/company-bin/$co/orca-session"
+  chk "$co: helper installed, mode 555" test "$(stat -c %a "$h" 2>/dev/null || stat -f %Lp "$h")" = 555
+  chk "$co: helper bakes its company and python -I" sh -c "grep -q '^COMPANY = \"$co\"$' '$h' && head -1 '$h' | grep -q '^#!/.*python3 -I$'"
+  chk "$co: excludedCommands = exact helper path only" test "$(cfg "$f" '.sandbox.excludedCommands')" = "[\"$h\",\"$h *\"]"
+  chk "$co: ask rules for full path and bare name" test "$(cfg "$f" "[.permissions.ask[]|select(.==\"Bash($h*)\" or .==\"Bash(orca-session*)\")]|length")" = 2
+  chk "$co: sandbox denyWrite and Edit deny on company-bin" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/.claude/company-bin")), (.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)"))]|length')" = 2
+  chk "$co: orca folder not opened" test "$(cfg "$f" '[.sandbox.filesystem.allowRead[]?|select(test("orca"))]|length')" = 0
+done
+chk "acme session PATH now starts with its company-bin" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude\" | grep -q '^PATH=$HOME/.claude/company-bin/acme:'"
+chk "launcher: one company-bin block" test "$(grep -c 'company-bin/\$co' "$L")" = 1
+HI="$HOME/.claude/company-bin/hooli/orca-session"; HK="$HOME/.claude/company-bin/acme/orca-session"
+osi() { (cd "$HO" && env CLAUDE_COMPANY=hooli "$HI" "$@"); }
+fresh() { rm -f "$FO/args" "$FO/env"; echo "${1:-}" > "$FO/mode"; }
+fresh; chk "no CLAUDE_COMPANY: refused" sh -c "! env -u CLAUDE_COMPANY '$HI' list 2>&1 | grep -q enel; ! env -u CLAUDE_COMPANY '$HI' list >/dev/null 2>&1"
+chk "other company's helper (acme session runs hooli's): refused" sh -c "CLAUDE_COMPANY=acme '$HI' list 2>&1 | grep -q \"this is hooli's tool\""
+chk "refusals never reached Orca" test ! -e "$FO/args"
+fresh; o="$(osi list 2>&1)"
+chk "hooli list: own worktrees only" test "$(printf '%s\n' "$o" | cut -f1 | tr '\n' '|')" = "$HO/client/repos/payments|$HO/client/worktrees/feat-a|"
+chk "acme list hides nested cryptospace worktrees" test "$(cd "$K" && CLAUDE_COMPANY=acme "$HK" list 2>&1 | cut -f1 | tr '\n' '|')" = "$K/tools/worktrees/k1|"
+fresh; osi list client/repos/payments >/dev/null 2>&1
+chk "list REPO passes a path selector (relative path resolved)" grep -qx -- "--repo=path:$HO/client/repos/payments" "$FO/args"
+fresh; o="$(osi create client/repos/payments t1 --base main 2>&1)"
+chk "create: fixed args only" test "$(tr '\n' ' ' < "$FO/args")" = "worktree create --name=t1 --repo=path:$HO/client/repos/payments --no-parent --setup=skip --base-branch=main --json "
+chk "create: prints the new path" grep -q "^path: $HO/client/worktrees/t1$" <<<"$o"
+fresh; osi create client/repos/payments t2 --brief '--run-hooks; rm -rf ~' >/dev/null 2>&1
+chk "create with brief: claude terminal, prompt as one --prompt= value" sh -c "grep -qx -- '--agent=claude' '$FO/args' && grep -qx -- '--surface=terminal' '$FO/args' && grep -qx -- '--prompt=--run-hooks; rm -rf ~' '$FO/args' && ! grep -qx -- '--run-hooks' '$FO/args'"
+fresh; (cd "$HO" && ORCA_CLI_COMMAND=/tmp/x NODE_OPTIONS=--inspect GH_TOKEN=ghp_x ORCA_PAIRING_CODE=p CLAUDE_COMPANY=hooli "$HI" list >/dev/null 2>&1)
+envn="$(cut -d= -f1 "$FO/env" | grep -vE '^(_|PWD|SHLVL|OLDPWD|__CF_USER_TEXT_ENCODING|__PYVENV_LAUNCHER__)$' | sort | tr '\n' ' ')"
+chk "child env is fixed (no token, ORCA_*, NODE_OPTIONS, GH_TOKEN): $envn" sh -c "test '$envn' = 'HOME LANG LOGNAME PATH USER ' && ! grep -q TOKEN-SECRET '$FO/env'"
+fresh fail; o="$(osi list 2>&1)"
+chk "Orca error text is redacted (token never printed)" sh -c "grep -q 'auth failed for token <redacted>' <<'Y'
+$o
+Y
+! grep -q TOKEN-SECRET <<'Y'
+$o
+Y"
+fresh badpath; chk "Orca path outside the company: loud failure" sh -c "! (cd '$HO' && CLAUDE_COMPANY=hooli '$HI' create client/repos/payments t3 2>&1 | grep -q WARNING) && false || (cd '$HO' && CLAUDE_COMPANY=hooli '$HI' create client/repos/payments t3 2>&1 | grep -q 'WARNING: Orca reported a path outside')"
+mkdir -p "$HO/client/links"; ln -sfn "$K/tools/repos/cli" "$HO/client/links/cli"
+for bad in "create $K/tools/repos/cli x" "create client/links/cli x" "create $C/repos/backend/core x" "open $K/tools/worktrees/k1" \
+           "create client/repos/nobase x" "create client/repos/outbase x" "create client/repos/payments ../x" "create client/repos/payments -x" \
+           "create client/repos/payments x --base a..b" "create client/repos/payments x --run-hooks" "create client/repos/payments x --setup=run" \
+           "create client/repos/payments x --brief-file $HOME/.ssh/id_rsa" "create client/repos/payments x --brief-file client/repos/payments/.git/config" \
+           "open $HO/client/worktrees/missing" "list --json" "rm $HO/client/worktrees/feat-a" "worktree rm --worktree=path:$HO/client/worktrees/feat-a" \
+           "automations list" "plugin test x" "terminal send --text x" "status"; do
+  fresh
+  # shellcheck disable=SC2086
+  chk "refused: $bad" sh -c "cd '$HO' && ! CLAUDE_COMPANY=hooli '$HI' $bad >/dev/null 2>&1 && { test ! -e '$FO/args' || ! grep -qx 'create' '$FO/args' && ! grep -qx 'launch' '$FO/args'; }"
+done
+printf 'Fix the README typo.\n' > "$HO/client/brief.md"
+fresh; osi open client/worktrees/feat-a --brief-file client/brief.md >/dev/null 2>&1
+chk "open with brief file: agent launch on that worktree, file text as prompt" test "$(tr '\n' '|' < "$FO/args")" = "agent|launch|--agent=claude|--surface=terminal|--worktree=path:$HO/client/worktrees/feat-a|--prompt=Fix the README typo.||--json|"
+chmod 000 "$RT"; fresh
+chk "runtime file unreadable: tells to run by full path" sh -c "cd '$HO' && CLAUDE_COMPANY=hooli '$HI' list 2>&1 | grep -q 'Run this tool by its full path, $HI'"
+chmod 600 "$RT"
+o5b="$(APPLY=1 python3 "$S" "${O5[@]}" 2>&1)"
+chk "round 5 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o5b"
+APPLY=1 python3 "$S" rollback "$ts5" >/dev/null 2>&1
+chk "round 5 rollback restores settings, launcher, map" test "$(snap)" = "$before5"
+chk "round 5 rollback removes the helpers" test -z "$(find "$HOME/.claude/company-bin" -name orca-session 2>/dev/null)"
+rm -rf "$HO/client/links" "$HO/client/brief.md"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

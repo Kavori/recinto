@@ -186,6 +186,44 @@ What it changes, and nothing else:
   blocked; Bash can read it. The file holds the runtime's auth token, and the Orca CLI also needs
   the runtime socket or its local websocket, which stay closed.
 
+- `--orca-helper`: installs `lib/orca-session.in` as `~/.claude/company-bin/<co>/orca-session` (mode 555)
+  for every company; see below. `--helper-python` (default `/usr/bin/python3`) and `--orca-cli`
+  (default `/Applications/Orca.app/Contents/Resources/bin/orca`) are written into each copy.
+
+### Orca worktrees and sessions: `lib/orca-session.in`
+
+Company sessions can't read the Orca folder (it holds the runtime's auth token) and can't reach its
+socket, so they can't drive Orca. `orca-session` gives them three fixed actions for their own
+company only:
+
+```
+orca-session list [REPO]
+orca-session create REPO NAME [--base REF] [--brief TEXT | --brief-file FILE]
+orca-session open WORKTREE [--brief TEXT | --brief-file FILE]
+```
+
+- REPO must be a git repository registered in Orca, WORKTREE one of its worktrees, FILE a text file,
+  all inside the company's own folders after resolving symlinks (longest root wins, so a parent
+  company can't reach a nested one). The repository's Orca worktree base folder must be inside the
+  company too, and a path Orca reports outside it is flagged.
+- `create` runs `orca worktree create --name=... --repo=path:... --no-parent --setup=skip`; with a brief
+  it adds `--agent=claude --surface=terminal --prompt=<brief>`. `open` runs
+  `orca agent launch --agent=claude --surface=terminal --worktree=path:... [--prompt=...]`. Values are
+  passed as `--flag=value`, so a brief can't inject flags. No other Orca command, flag or option.
+- The Orca CLI runs with a fixed environment (HOME, USER, LOGNAME, PATH, LANG; no `ORCA_*`,
+  `NODE_OPTIONS` or tokens) from `/`. The helper reads the runtime file only to redact the token
+  from anything it prints.
+- It refuses to run unless `CLAUDE_COMPANY` (set by the launcher) is its own company.
+
+**How it gets past the sandbox.** Each company's settings list the helper's absolute path in
+`sandbox.excludedCommands`. On Claude Code 2.1.330 that runs exactly `<path>` and `<path> <args>` outside
+the sandbox; checked on macOS: the bare name, compound commands (`&&`, `;`, `|`), redirects, `$( )`,
+backticks and env prefixes all stay sandboxed. Other companies don't list the path, so another
+company's helper runs sandboxed and fails. An `ask` rule for the path and for the bare name makes
+Claude ask before every run (ask beats allow, and "don't ask again" can't skip it). Sessions can't
+change the helper: `~/.claude/company-bin` is in the sandbox `denyWrite` and has an `Edit(...)` deny.
+Tests: `tests/test-session-fixes.sh` (fake Orca CLI).
+
 ### Bitbucket pipelines: `lib/bb-pipelines`
 
 A read-only Pipelines viewer for sessions: `bb-pipelines <repo> [n]`, `bb-pipelines <repo> steps <build>`,
