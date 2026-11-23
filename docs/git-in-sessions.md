@@ -207,9 +207,41 @@ What it changes, and nothing else:
   entries are removed, since they blocked `git worktree prune` and re-adding that name. The Edit
   denies and `.git/config`, `.git/hooks`, `.git/modules` and `.git/config.worktree` stay as they are.
 
+- `--husky-scope`: `.husky` (git hooks that run outside the sandbox) is denied at repository roots
+  only. The user-level `Edit(//**/.husky/**)` also matched `node_modules/**/.husky`, so `pnpm install`
+  failed with EPERM. Each company gets `Edit(//<checkout>/.husky/**)` for its main checkouts and
+  `Edit(//<folder>/*/.husky/**)` for each folder that holds linked worktrees, so a new worktree in a
+  known folder is covered without a re-run. Re-run after cloning a repository elsewhere.
+  `lib/generate.py` writes the same rules for `install.sh` (with `--scan`).
+
+- `--env-templates`: the company `Edit(**/.env.*)` / `Edit(**/.env*)` wildcard denies (they blocked
+  `.env.example`) become one explicit list, the same in every company: `.env`, `.env.local`,
+  `.env.*.local`, `.env.production`, `.env.prod`, `.env.development`, `.env.dev`, `.env.staging`,
+  `.env.stage`, `.env.test`, `.env.qa`, `.env.preview`, `.env.ci`, `.env.keys`, `.env.vault`.
+  `.env.example`, `*.example` and `*.sample` are writable. The dry run lists `Read(./.env.*)` /
+  `Edit(./.env.*)` rules committed in repositories (the Crisol scaffold template adds them): those
+  still block `.env.example` in that repository, including `git status` with EPERM, and need a fix
+  in the repository (repository files are never changed).
+
+- `--nested-envrc`: direnv loads only the nearest `.envrc`, so a `.envrc` inside a company folder that
+  lacks the company exports gave sessions started below it no company settings. Each such file gets
+  the missing `CLAUDE_COMPANY_SETTINGS` / `GH_CONFIG_DIR` / `GLAB_CONFIG_DIR` export lines of the
+  company `.envrc` appended (its own lines are kept, then `direnv allow`, also on rollback). Files
+  that use `source_up`, files under `node_modules` and similar, and files committed in a repository
+  are reported, not changed. A file that points `CLAUDE_COMPANY_SETTINGS` at another company is a
+  warning. No `.envrc` is ever deleted.
+
 **Built-in Claude Code sandbox limits (same in every company, not set by these settings):**
-- No writes under `.claude/skills`, `.claude/agents` or `.claude/commands` in the project. A
-  write-mode `crisol-sync` must run outside the session. `crisol-sync --check` works.
+- No writes under `.claude/skills`, `.claude/agents` or `.claude/commands` in the project, and
+  `allowWrite` can't open them. A write-mode `crisol-sync` must run outside the session
+  (`crisol-sync --check` works). The same applies to `lessons.md` and other files kept under
+  `.claude/skills`.
+- `diff -`, `diff /dev/fd/0` and `diff <(...)` fail with "Operation not permitted" even with no rules.
+  Use `git diff --no-index -- - FILE`, `cmp - FILE`, or write to `$TMPDIR` and diff two files.
+- `excludedCommands` matches the whole command only. `cd DIR && orca-session ...`, `;`, pipes,
+  redirects (`2>&1` too), env prefixes and `$(...)` keep the helper in the sandbox, where it can't
+  read the Orca runtime and says so. Run it by its full path as its own Bash call and pass folders
+  as arguments.
 - A new entry under `.git/worktrees/` can't be created once the repository has a worktree, so
   `git worktree add` fails there with "could not create directory of .git/worktrees/<n>".
   Use `orca-session create` (it runs outside the sandbox, own company only, and asks each time),
@@ -295,7 +327,11 @@ A repository's committed `.claude/settings.json` loads in every session started 
   script, the sanctioned writer) from writing `state.json`. Remove such rules in the repository
   and keep the restriction in a PreToolUse hook on Edit/Write instead (Crisol's
   `guard-artifacts.sh` already does this).
+- **`Read(./.env.*)` / `Edit(./.env.*)` there become sandbox denies too**, and they match `.env.*`
+  files at any depth in the repository, not only at its root. They block `.env.example`, and
+  `git status` fails with "Operation not permitted" on such files. Deny the secret names instead (the list under
+  `--env-templates`).
 
-The baseline `Edit(//**/.claude/settings*.json)`, `.envrc` and `.husky/**` denies work the same
-way. They are write denies everywhere, so extracting an archive of a repository that contains
+The baseline `Edit(//**/.claude/settings*.json)` and `.envrc` denies, and the per-repository
+`.husky` denies, work the same way. They are write denies everywhere, so extracting an archive of a repository that contains
 `.claude/settings.json` into the scratchpad fails. Use `git clone` or `git worktree add` instead.

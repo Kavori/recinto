@@ -47,8 +47,10 @@ CLAUDE_STATE_DENY_READ = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backu
 CLAUDE_STATE_PERMS = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backups/**",
                       "~/.claude/history.jsonl", "~/.claude/projects/**/*.jsonl"]
 # Files whose change runs code later, outside the sandbox (hooks, direnv, git hooks).
-GUARD_EDIT_DENY = ["//**/.claude/settings*.json", "//**/.envrc", "//**/.husky/**",
+GUARD_EDIT_DENY = ["//**/.claude/settings*.json", "//**/.envrc",
                    "~/.claude/hooks/**", "~/.claude/settings.json"]
+# .husky (git hooks run outside the sandbox) is denied per company at repository roots only:
+# a deny on //**/.husky/** also matched node_modules/**/.husky, so package installs failed.
 # Tools of shared MCP servers that run arbitrary code or read any host file. MCP servers run
 # outside the sandbox, so these would bypass every filesystem rule. Extend per server with
 # "deny_tools" in shared_mcp_servers.
@@ -236,6 +238,34 @@ def company_git_dirs(c, cfg, home):
     return {tilde(g): w for g, w in sorted(found.items())}
 
 
+def husky_denies(c, cfg, home, scan):
+    """Edit denies for .husky at repository roots only: each main checkout, and <folder>/* for each
+    folder that holds linked worktrees (new worktrees there are covered without a re-run).
+    Without --scan: <company folder>/**/.husky/** (also matches node_modules, as before)."""
+    if not scan:
+        return [f"Edit({p}/**/.husky/**)" for p in all_paths(c)]
+    rh = os.path.realpath(home)
+    tilde = lambda p: "~" + p[len(rh):] if is_under(p, rh) else ("~" + p[len(home):] if is_under(p, home) else p)
+    mine = [os.path.realpath(expand(p, home)) for p in all_paths(c)]
+    skip = [os.path.realpath(expand(p, home)) for p in children_paths(c, cfg)]
+    tops, parents = [], []
+    for g in company_git_dirs(c, cfg, home):
+        g = expand(g, home)
+        tops.append(os.path.realpath(os.path.dirname(g)))
+        wt = os.path.join(g, "worktrees")
+        for w in sorted(os.listdir(wt)) if os.path.isdir(wt) else []:
+            try:
+                t = open(os.path.join(wt, w, "gitdir")).read().strip()
+            except OSError:
+                continue
+            par = os.path.realpath(os.path.dirname(os.path.dirname(t if os.path.isabs(t) else os.path.join(wt, w, t))))
+            if os.path.isdir(par) and any(is_under(par, m) for m in mine) \
+                    and not any(is_under(par, x) for x in skip) and par not in parents:
+                parents.append(par)
+    return [f"Edit({tilde(p)}/*/.husky/**)" for p in parents] + \
+        [f"Edit({tilde(t)}/.husky/**)" for t in tops if os.path.dirname(t) not in parents]
+
+
 def parents_of(c, cfg):
     """Companies whose folders contain one of c's roots (nested layout)."""
     out = []
@@ -384,6 +414,7 @@ def company_settings(c, cfg, home, scan):
     perms_deny += [f"Bash({t} *)" for t in c["denied_tools"]]
     perms_deny += mcp_denies(c, cfg)
     perms_deny += GIT_EDIT_DENY
+    perms_deny += husky_denies(c, cfg, home, scan)
     fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c)}
     if child:
         # a parent company's shell can neither read nor write the nested companies

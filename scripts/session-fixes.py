@@ -77,6 +77,22 @@ What it does (each part is idempotent; a second run reports 0 changes):
      `git worktree prune` and re-adding a worktree of that name. Existing entries for other
      repositories, and for worktrees that no longer exist, are removed.
 
+  16. --husky-scope: the hook-planting deny for .husky covers the repository roots only. The user-level
+     Edit(//**/.husky/**) (Claude Code also turns Edit denies into sandbox write denies) matched
+     node_modules/**/.husky too, so pnpm/npm installs failed with EPERM. Every company instead gets
+     Edit(//<checkout>/.husky/**) for each main checkout and Edit(//<folder>/*/.husky/**) for each
+     folder that holds linked worktrees (so new worktrees there are covered). Stale entries inside
+     the company's folders are removed. Re-run after adding a repository in a new place.
+  17. --env-templates: wildcard env denies (Edit(**/.env.*), also when mirrored from committed
+     Write(./.env.*)) become an explicit list of secret env files (ENV_DENY), the same in every
+     company, so .env.example / .env.sample / .env.template stay editable. Committed repo Read/Edit
+     denies on .env.* are reported, not changed (deny rules in repositories always win).
+  18. --nested-envrc: a .envrc below a company folder shadows the company .envrc (direnv loads only
+     the nearest one). When it lacks the isolation exports the company .envrc sets
+     (CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR, GLAB_CONFIG_DIR), those exact lines are appended, and the
+     file is re-allowed with `direnv allow`. Nothing is deleted. One that uses source_up is left alone;
+     one committed in a repository (an upstream project's own .envrc) is only reported.
+
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
 """
@@ -129,6 +145,12 @@ BIN_BLOCK = ("  # company tools (~/.claude/company-bin/<co>, read-only for sessi
 ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
 ORCA_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
 GH_LOG_HOSTS = ["results-receiver.actions.githubusercontent.com"]
+HUSKY_ALL = "Edit(//**/.husky/**)"
+ENV_DENY = [f"Edit(**/{n})" for n in (".env", ".env.local", ".env.*.local", ".env.production", ".env.prod",
+                                      ".env.development", ".env.dev", ".env.staging", ".env.stage", ".env.test",
+                                      ".env.qa", ".env.preview", ".env.ci", ".env.keys", ".env.vault")]
+ISOLATION_EXPORTS = ("CLAUDE_COMPANY_SETTINGS", "GH_CONFIG_DIR", "GLAB_CONFIG_DIR")
+NESTED_ENVRC_HEAD = "# company isolation (session-fixes): exports of the company .envrc, which this .envrc shadows\n"
 GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only in sessions, so new branches record no\n"
                       "  # upstream (worktree add -b / checkout -b from origin/x would fail) and git push pushes the\n"
                       "  # current branch to the same name\n"
@@ -166,6 +188,31 @@ def mirror(rule):
         return f"Edit({p})"
     p = p[2:] if p.startswith("./") else p.lstrip("/")
     return f"Edit(**/{p})"
+
+
+def env_wild(rule):
+    """True for an Edit/Write/Read rule on every .env.<x> file (.env.* or .env*)."""
+    import re
+    return bool(re.fullmatch(r"(Edit|Write)\((?:\./|\*\*/|/)?\.env(\.\*|\*)\)", rule))
+
+
+def husky_rule(p, pattern=False):
+    return f"Edit(//{p.lstrip('/')}{'/*' if pattern else ''}/.husky/**)"
+
+
+def checkouts(g):
+    """(main checkout, [linked worktree folders that exist]) of a .git folder."""
+    out, wt = [], os.path.join(g, "worktrees")
+    if os.path.isdir(wt):
+        for w in sorted(os.listdir(wt)):
+            try:
+                t = open(os.path.join(wt, w, "gitdir")).read().strip()
+            except OSError:
+                continue
+            d = os.path.realpath(os.path.dirname(t if os.path.isabs(t) else os.path.join(wt, w, t)))
+            if os.path.isdir(d):
+                out.append(d)
+    return os.path.dirname(g), out
 
 
 def unwrite(deny):
@@ -336,6 +383,9 @@ def main():
     ap.add_argument("--gh-actions-logs", action="store_true", help="allow the GitHub Actions log host where github.com is allowed")
     ap.add_argument("--worktree-git", action="store_true",
                     help="session git defaults for branches without upstream; config.worktree deny only with extensions.worktreeConfig")
+    ap.add_argument("--husky-scope", action="store_true", help=".husky deny on repository roots only (not node_modules)")
+    ap.add_argument("--env-templates", action="store_true", help="explicit secret env denies; .env.example and templates editable")
+    ap.add_argument("--nested-envrc", action="store_true", help="add the isolation exports to .envrc files that shadow the company one")
     ap.add_argument("--orca-cli", default=ORCA_CLI)
     ap.add_argument("--helper-python", default="/usr/bin/python3")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
@@ -445,6 +495,9 @@ def main():
             perms["deny"], conv = unwrite(perms.get("deny"))
             for x in conv:
                 fixes_report.append(f"  user: {x} -> Edit({x[6:]}")
+        if a.husky_scope and HUSKY_ALL in (perms.get("deny") or []):
+            perms["deny"] = [x for x in perms["deny"] if x != HUSKY_ALL]
+            husky_report.append(f"  user: removed {HUSKY_ALL} (it also matched node_modules/**/.husky)")
         if not a.no_merge_deny:
             perms["deny"] = addu(perms.get("deny"), MERGE_DENY)
             if "allow" in perms:
@@ -497,6 +550,11 @@ def main():
                         mirrored.append(m)
                         mirror_report.append(f"  {co}: {x} (in {tilde(f)}) -> {m}")
             pm["deny"] = addu(pm["deny"], mirrored)
+            if a.env_templates:
+                wild = [x for x in pm["deny"] if env_wild(x)]
+                pm["deny"] = addu([x for x in pm["deny"] if not env_wild(x)], ENV_DENY)
+                for x in wild:
+                    env_report.append(f"  {co}: {x} -> explicit secret env files (templates stay editable)")
         if not a.no_merge_deny and "allow" in ns.get("permissions", {}):
             ns["permissions"]["allow"] = no_merge(ns["permissions"]["allow"])
         if not a.no_git_write:
@@ -579,6 +637,28 @@ def main():
             fs["denyWrite"] = addu(fs.get("denyWrite"), [a.orca_file])
             pm = ns.setdefault("permissions", {})
             pm["deny"] = addu(pm.get("deny"), [f"Edit({a.orca_file})"])
+        if a.husky_scope:
+            pm = ns.setdefault("permissions", {})
+            skip_h = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            want, parents = [], []
+            for g in find_git_dirs(roots[co], skip_h):
+                top, wts = checkouts(g)
+                for w in wts:
+                    par = os.path.dirname(w)
+                    if any(inside(par, r2) for r2 in roots[co]) and not any(inside(par, x) for x in skip_h) and par not in parents:
+                        parents.append(par)
+                want.append(top)
+            rules = [husky_rule(p, True) for p in parents] + [husky_rule(t) for t in want if os.path.dirname(t) not in parents]
+            import re
+            old = pm.get("deny") or []
+            stale = []
+            for x in old:
+                m = re.fullmatch(r"Edit\(//(.+?)(/\*)?/\.husky/\*\*\)", x)
+                if x == HUSKY_ALL or (m and any(inside("/" + m.group(1), r2) for r2 in roots[co]) and x not in rules):
+                    stale.append(x)
+            pm["deny"] = addu([x for x in old if x not in stale], rules)
+            husky_report.append(f"  {co}: {len(want)} checkout(s), {len(parents)} worktree folder(s) -> {len(rules)} .husky rule(s)"
+                                + (f", {len(stale)} stale removed" if stale else ""))
         if a.gh_actions_logs:
             net = ns.setdefault("sandbox", {}).setdefault("network", {})
             if "github.com" in (net.get("allowedDomains") or []):
@@ -752,6 +832,71 @@ def main():
             if len(plan.changes) > before:
                 envrcs.append(ef)
 
+    # ---- nested .envrc files ------------------------------------------------------------------
+    if a.nested_envrc:
+        import re
+        for co in sel:
+            sp = exp(comps[co].get("settings", ""))
+            if not os.path.isfile(sp):
+                continue
+            cdir = os.path.realpath(os.path.dirname(os.path.dirname(sp)))
+            cef = os.path.join(cdir, ".envrc")
+            ct = open(cef).read() if os.path.isfile(cef) else ""
+            want = [l for l in ct.splitlines() if re.match(r"^export (%s)=" % "|".join(ISOLATION_EXPORTS), l)]
+            if not any(l.startswith("export CLAUDE_COMPANY_SETTINGS=") for l in want):
+                warn.append(f"{co}: {tilde(cef)} does not export CLAUDE_COMPANY_SETTINGS; nested .envrc files not checked")
+                continue
+            skip_e = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            for r in roots[co]:
+                if not os.path.isdir(r):
+                    continue
+                if not inside(r, cdir):
+                    # a root outside the company folder (Orca workspaces): which .envrc does direnv load there?
+                    d, cover = r, None
+                    while d != os.path.dirname(d):
+                        if os.path.isfile(os.path.join(d, ".envrc")):
+                            cover = os.path.join(d, ".envrc")
+                            break
+                        d = os.path.dirname(d)
+                    if cover:
+                        envrc_report.append(f"  {co}: root {tilde(r)} is covered by {tilde(cover)}")
+                    else:
+                        envrc_report.append(f"  {co}: root {tilde(r)} has no .envrc (sessions there need CLAUDE_COMPANY_SETTINGS from the caller)")
+                base = r.rstrip("/").count("/")
+                for d, subs, files in os.walk(r):
+                    if any(inside(d, x) for x in skip_e):
+                        subs[:] = []
+                        continue
+                    subs[:] = [x for x in subs if x not in PRUNE and x != ".git" and not os.path.islink(os.path.join(d, x))
+                               and d.count("/") - base < 6]
+                    if ".envrc" not in files or os.path.realpath(d) == cdir:
+                        continue
+                    ef = os.path.join(d, ".envrc")
+                    t = open(ef).read()
+                    if re.search(r"^\s*source_up\b", t, re.M):
+                        envrc_report.append(f"  {co}: {tilde(ef)} uses source_up (inherits the company .envrc)")
+                        continue
+                    tr = subprocess.run(["git", "-C", d, "ls-files", "--error-unmatch", ".envrc"], capture_output=True, text=True,
+                                        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+                    if tr.returncode == 0:
+                        warn.append(f"{co}: {tilde(ef)} is committed in a repository and shadows the company .envrc; not changed "
+                                    "(Claude sessions started there get no company settings unless the caller sets CLAUDE_COMPANY_SETTINGS)")
+                        continue
+                    other = re.findall(r'^export CLAUDE_COMPANY_SETTINGS="?([^"\n]*)"?', t, re.M)
+                    if other and os.path.realpath(exp(other[-1].replace("$HOME", HOME))) != os.path.realpath(sp):
+                        warn.append(f"{co}: {tilde(ef)} points CLAUDE_COMPANY_SETTINGS at {other[-1]}; left as is")
+                        continue
+                    miss = [l for l in want if not re.search(r"^export %s=" % re.escape(l.split("=", 1)[0][7:]), t, re.M)]
+                    if not miss:
+                        envrc_report.append(f"  {co}: {tilde(ef)} has the isolation exports")
+                        continue
+                    nt = t + ("" if t.endswith("\n") or not t else "\n") + "\n" + NESTED_ENVRC_HEAD + "\n".join(miss) + "\n"
+                    before = len(plan.changes)
+                    plan.stage(ef, nt)
+                    if len(plan.changes) > before:
+                        envrcs.append(ef)
+                    envrc_report.append(f"  {co}: {tilde(ef)} shadows the company .envrc; adds {', '.join(l.split('=', 1)[0][7:] for l in miss)}")
+
     # ---- launcher --------------------------------------------------------------------------
     if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.worktree_git:
         if not os.path.isfile(a.launcher):
@@ -861,6 +1006,36 @@ def main():
             say("  no config.worktree denyWrite dropped")
     else:
         say("  not changed (no --worktree-git)")
+    say("[.husky scope]")
+    if a.husky_scope:
+        for l in husky_report or ["  no change"]:
+            say(l)
+    else:
+        say("  not changed (no --husky-scope)")
+    say("[env file denies]")
+    if a.env_templates:
+        say(f"  every company: {', '.join(x[8:-1] for x in ENV_DENY)}")
+        for l in env_report:
+            say(l)
+        for co in sel:
+            rp = [r2 for r2 in roots[co]]
+            skip_r = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            for f in repo_settings_files(rp, skip_r):
+                try:
+                    d0 = load(f).get("permissions", {}).get("deny", []) or []
+                except (ValueError, OSError):
+                    continue
+                h = [x for x in d0 if x.startswith("Read(") and (".env.*" in x or ".env*" in x)]
+                if h:
+                    say(f"  {co}: committed in {tilde(f)}: {', '.join(h)} (blocks reading .env.example; fix in the repository)")
+    else:
+        say("  not changed (no --env-templates)")
+    say("[nested .envrc]")
+    if a.nested_envrc:
+        for l in envrc_report or ["  none found"]:
+            say(l)
+    else:
+        say("  not checked (no --nested-envrc)")
     say("[orca helper]")
     for co, h in helpers:
         say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
@@ -914,6 +1089,7 @@ def repo_settings_files(roots_, skip):
 
 plan_extra, pending, fixes_report, mirror_report, gh_log_report = {}, {}, [], [], []
 wt_report, wt_dropped = [], []
+husky_report, env_report, envrc_report = [], [], []
 
 if __name__ == "__main__":
     main()

@@ -21,6 +21,10 @@ are not plain GETs (a method other than GET, fields or --input without -X GET, g
   subcommand. Still ask on eval, backticks, sh -c with a variable, a $VAR or $( ) in command
   position, glab/gh passed to another program (xargs, env, find -exec, ...), or any other call.
   Redirects (> file, 2>&1, < file), pipes and variables or $( ) as arguments are fine.
+* Heredoc bodies are data (cat <<'EOF' ... EOF, git commit -F - <<EOF): a gh/glab word inside one
+  is not a call. Still ask when the command also runs a shell, interpreter, eval, source or xargs
+  (bash <<EOF, sh -s, cat <<EOF | sh, python3 - <<EOF) and a body mentions glab/gh, when an unquoted
+  body has $( ) or backticks that mention them, or when a heredoc has no closing line.
 Deny and ask rules still apply on top (hook "allow" never beats a deny rule).
 
 Usage (settings.json hook): python3 ci-guard.py <company-map.json>
@@ -117,6 +121,86 @@ INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|perl|ruby|php|osascript|
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 TOOL_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(glab|gh)($|[^A-Za-z0-9_.-])")
 
+
+RUNNER_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(?:[A-Za-z0-9_./-]*/)?(sh|bash|zsh|dash|ksh|fish|eval|xargs|exec|env|sudo|doas"
+                         r"|ssh|su|python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)($|[^A-Za-z0-9_.-])")
+SOURCE_CMD = re.compile(r"(^|[;&|(\n`]|\$\(|\b(do|then|else)\b)\s*(\.|source)\s")
+
+
+def strip_heredocs(cmd):
+    """(command with heredoc bodies removed, reason to ask or None). Each `<<[-]WORD` outside quotes
+    and comments (also inside "$( )") becomes `< /dev/null`; its body lines up to the closing WORD
+    line are dropped. A heredoc without its closing line leaves the command unchanged."""
+    if "<<" not in cmd:
+        return cmd, None
+    out, bodies, i, n = [], [], 0, len(cmd)
+    st, pend = [], []                        # context stack: "'", '"', "(" ; pending (word, tabs, quoted)
+    while i < n:
+        c, top = cmd[i], (st[-1] if st else None)
+        if top == "'":
+            out.append(c)
+            if c == "'":
+                st.pop()
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2]); i += 2; continue
+        if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
+            st.append("("); out.append("$("); i += 2; continue
+        if top == '"':
+            if c == '"':
+                st.pop()
+            if c == "\n" and pend:
+                return cmd, None
+            out.append(c); i += 1
+            continue
+        if c in "'\"":
+            st.append(c); out.append(c); i += 1; continue
+        if c == ")" and top == "(":
+            st.pop(); out.append(c); i += 1; continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            j = n if j < 0 else j
+            out.append(cmd[i:j]); i = j; continue
+        if cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and not (i > 0 and cmd[i - 1] == "<"):
+            m = re.match(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([A-Za-z0-9_.:+-]+))", cmd[i:])
+            if not m:
+                return cmd, None
+            word = m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(5)
+            pend.append((word, m.group(1) == "-", m.group(5) is None or m.group(4) == "\\"))
+            out.append(" < /dev/null ")
+            i += m.end()
+            continue
+        if c == "\n" and pend:
+            out.append("\n")
+            i += 1
+            for word, tabs, quoted in pend:
+                body = []
+                while True:
+                    if i >= n:
+                        return cmd, None
+                    j = cmd.find("\n", i)
+                    line = cmd[i:(n if j < 0 else j)]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        break
+                    body.append(line)
+                bodies.append(("\n".join(body), quoted))
+            pend = []
+            continue
+        out.append(c)
+        i += 1
+    if pend or not bodies:
+        return cmd, None
+    rest = "".join(out)
+    for body, quoted in bodies:
+        if not quoted and ("`" in body or "$(" in body) and TOOL_WORD.search(body):
+            return rest, "unquoted heredoc with $( ) or backticks that mention glab/gh"
+    if any(TOOL_WORD.search(b) for b, _ in bodies):
+        m = RUNNER_WORD.search(rest) or SOURCE_CMD.search(rest)
+        if m:
+            return rest, f"a heredoc that mentions glab/gh, with {m.group(2) if m.re is RUNNER_WORD else m.group(3)} in the command"
+    return rest, None
 
 def positionals(words, n=2):
     pos, i = [], 1
@@ -266,6 +350,9 @@ def main():
     if inp.get("tool_name") != "Bash":
         sys.exit(0)
     cmd = (inp.get("tool_input") or {}).get("command") or ""
+    cmd, why = strip_heredocs(cmd)
+    if why:
+        ask(why)
     if not ((RELEVANT.search(cmd) and VERB_WORDS.search(cmd)) or HIDE_HINT.search(cmd)
             or (VERB_WORDS.search(cmd) and VAR_CMD.search(cmd))):
         sys.exit(0)                                   # cheap pre-filter: nothing CI-like

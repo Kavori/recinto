@@ -495,7 +495,7 @@ printf 'Fix the README typo.\n' > "$HO/client/brief.md"
 fresh; osi open client/worktrees/feat-a --brief-file client/brief.md >/dev/null 2>&1
 chk "open with brief file: agent launch on that worktree, file text as prompt" test "$(tr '\n' '|' < "$FO/args")" = "agent|launch|--agent=claude|--surface=terminal|--worktree=path:$HO/client/worktrees/feat-a|--prompt=Fix the README typo.||--json|"
 chmod 000 "$RT"; fresh
-chk "runtime file unreadable: tells to run by full path" sh -c "cd '$HO' && CLAUDE_COMPANY=hooli '$HI' list 2>&1 | grep -q 'Run this tool by its full path, $HI'"
+chk "runtime file unreadable: tells to run by full path" sh -c "cd '$HO' && CLAUDE_COMPANY=hooli '$HI' list 2>&1 | grep -q 'Run it by its full path, $HI, as the whole Bash command'"
 chmod 600 "$RT"
 o5b="$(APPLY=1 python3 "$S" "${O5[@]}" 2>&1)"
 chk "round 5 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o5b"
@@ -568,6 +568,134 @@ chk "round 7 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPL
 APPLY=1 python3 "$S" rollback "$ts7" >/dev/null 2>&1
 chk "round 7 rollback restores everything" test "$(snap)" = "$before7"
 git -C "$TB" worktree remove --force "$PE/hobby/worktrees/tb/live1"; git -C "$TB" branch -D live1 >/dev/null 2>&1
+
+echo "[round 8: .husky scope, env templates, nested .envrc]"
+HR="$(cd -P "$HOME" && pwd)"; PR="$HR/Documents/projects.nosync"
+jq '.permissions.deny += ["Edit(//**/.husky/**)"]' "$U" > "$T/u" && mv "$T/u" "$U"
+jq '.permissions.deny += ["Edit(**/.env)","Edit(**/.env.*)","Edit(**/.env.local)","Edit(//**/.husky/**)"]' "$KS" > "$T/k" && mv "$T/k" "$KS"
+mkdir -p "$K/internal/repos/website/.claude"; printf '{"permissions":{"deny":["Read(./.env)","Read(./.env.*)"]}}\n' > "$K/internal/repos/website/.claude/settings.json"
+printf '\nexport CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"\n' "$KS" >> "$K/.envrc"
+mkdir -p "$K/aula/repos/app" "$K/up" "$K/ok" "$K/shop/repos/web/node_modules/x" "$K/wrong"
+printf 'export AWS_PROFILE=aula\n' > "$K/aula/.envrc"; printf 'source_up\nexport X=1\n' > "$K/up/.envrc"
+printf 'export CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"\n' "$KS" > "$K/ok/.envrc"
+printf 'export Y=1\n' > "$K/shop/repos/web/node_modules/x/.envrc"
+printf 'export CLAUDE_COMPANY_SETTINGS="%s"\n' "$CRS" > "$K/wrong/.envrc"
+printf 'export Z=1\n' > "$C/repos/.envrc"
+mkrepo "$K/vendor/up-src"; printf 'use flake\n' > "$K/vendor/up-src/.envrc"; git -C "$K/vendor/up-src" add .envrc; git -C "$K/vendor/up-src" commit -qm envrc
+esnap() { cat "$K/vendor/up-src/.envrc" "$K/aula/.envrc" "$K/up/.envrc" "$K/ok/.envrc" "$K/wrong/.envrc" "$C/repos/.envrc" "$K/shop/repos/web/node_modules/x/.envrc" | cksum; }
+before8="$(snap)"; ebefore8="$(esnap)"
+R8="--husky-scope --env-templates --nested-envrc"
+# shellcheck disable=SC2086
+o8="$(python3 "$S" $R8 2>&1)"
+chk "round 8 dry run writes nothing" test "$(snap)/$(esnap)" = "$before8/$ebefore8"
+chk "dry run names the shadowing .envrc" grep -q "acme: ~/Documents/projects.nosync/acme/aula/.envrc shadows the company .envrc; adds CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR" <<<"$o8"
+chk "dry run reports the committed Read(./.env.*)" grep -q 'website/.claude/settings.json: Read(./.env.\*) (blocks reading .env.example' <<<"$o8"
+# shellcheck disable=SC2086
+o8="$(APPLY=1 python3 "$S" $R8 2>&1)"
+ts8="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o8")"
+chk "round 8 apply prints rollback ts" test -n "$ts8"
+chk "user: Edit(//**/.husky/**) removed" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Edit(//**/.husky/**)")]|length')" = 0
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: no all-paths .husky deny" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(//**/.husky/**)")]|length')" = 0
+  chk "$co: every explicit secret env deny" test "$(cfg "$f" '[.permissions.deny[]|select(IN("Edit(**/.env)","Edit(**/.env.local)","Edit(**/.env.*.local)","Edit(**/.env.production)","Edit(**/.env.development)","Edit(**/.env.staging)","Edit(**/.env.test)"))]|length')" = 7
+  chk "$co: no wildcard .env.* deny" test "$(cfg "$f" '[.permissions.deny[]|select(test("\\.env(\\.\\*|\\*)\\)$"))]|length')" = 0
+  chk "$co: same env deny list as acme" test "$(cfg "$f" '[.permissions.deny[]|select(startswith("Edit(**/.env"))]|sort')" = "$(cfg "$KS" '[.permissions.deny[]|select(startswith("Edit(**/.env"))]|sort')"
+  chk "$co: no state.json deny" test "$(cfg "$f" '[.. | strings | select(test("state.json"))]|length')" = 0
+done
+chk "umbrella: root .husky of app denied" test "$(jq --arg r "Edit(//${PR#/}/umbrella/platform/repos/app/.husky/**)" '[.permissions.deny[]|select(.==$r)]|length' "$CS")" = 1
+chk "umbrella: Orca worktree folder of sdk.js covered by a * rule" test "$(jq --arg r "Edit(//${HR#/}/orca/workspaces/sdk.js/*/.husky/**)" '[.permissions.deny[]|select(.==$r)]|length' "$CS")" = 1
+chk "umbrella: worktrees/sdk folder covered by a * rule" test "$(jq --arg r "Edit(//${PR#/}/umbrella/platform/worktrees/sdk/*/.husky/**)" '[.permissions.deny[]|select(.==$r)]|length' "$CS")" = 1
+chk "no .husky rule under node_modules" test "$(jq -s '[.[].permissions.deny[]|select(test("node_modules.*husky"))]|length' "$CS" "$KS" "$PS")" = 0
+chk "acme: no .husky rule for globex's repos" test "$(cfg "$KS" '[.permissions.deny[]|select(test("globex/.*husky"))]|length')" = 0
+chk "globex: own repos' .husky denied" test "$(cfg "$CRS" '[.permissions.deny[]|select(test("globex/repos/backend/core/.husky"))]|length')" = 1
+chk "aula .envrc: company exports appended, own lines kept" test "$(cat "$K/aula/.envrc")" = "$(printf 'export AWS_PROFILE=aula\n\n# company isolation (session-fixes): exports of the company .envrc, which this .envrc shadows\nexport CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"' "$KS")"
+chk "source_up, complete, node_modules and other-company .envrc files unchanged" test "$(cat "$K/up/.envrc" "$K/ok/.envrc" "$K/shop/repos/web/node_modules/x/.envrc" "$C/repos/.envrc" | cksum)" = "$(printf 'source_up\nexport X=1\nexport CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"\nexport Y=1\nexport Z=1\n' "$KS" | cksum)"
+chk "a .envrc committed in a repository is reported, not changed" sh -c "grep -q 'acme/vendor/up-src/.envrc is committed in a repository' <<EOF
+$o8
+EOF
+test \"\$(cat '$K/vendor/up-src/.envrc')\" = 'use flake'"
+chk "warns about a nested .envrc pointing at another company's settings" grep -q 'acme: ~/Documents/projects.nosync/acme/wrong/.envrc points CLAUDE_COMPANY_SETTINGS at' <<<"$o8"
+chk "globex nested .envrc gets globex's exports only when its .envrc exports them" sh -c "! grep -q 'acme/.claude' '$C/repos/.envrc'"
+chk "nested .envrc in the rollback manifest" jq -e --arg f "$PR/acme/aula/.envrc" 'has($f)' "$HOME/.claude/session-fixes/$ts8.json"
+chk "aula session resolves acme settings" sh -c "cd '$K/aula/repos/app' && . '$K/aula/.envrc' && test \"\$CLAUDE_COMPANY_SETTINGS\" = '$KS'"
+# shellcheck disable=SC2086
+chk "round 8 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPLY=1 python3 "$S" $R8 2>&1)"
+git -C "$CI/platform/repos/sdk.js" worktree add -q "$CI/platform/worktrees/sdk/w3" -b w3
+# shellcheck disable=SC2086
+o8w="$(python3 "$S" $R8 2>&1)"
+nohusky() { ! grep -q '^    [+-].*husky' <<<"$o8w"; }; chk "new worktree in a covered folder: no new .husky rule" nohusky
+git -C "$CI/platform/repos/sdk.js" worktree remove --force "$CI/platform/worktrees/sdk/w3"; git -C "$CI/platform/repos/sdk.js" branch -D w3 >/dev/null 2>&1
+APPLY=1 python3 "$S" rollback "$ts8" >/dev/null 2>&1
+chk "round 8 rollback restores settings and .envrc files" test "$(snap)/$(esnap)" = "$before8/$ebefore8"
+rm -rf "$K/vendor" "$K/aula" "$K/up" "$K/ok" "$K/wrong" "$K/shop/repos/web/node_modules" "$C/repos/.envrc"
+
+echo "[ci-guard round 8: heredoc bodies are data]"
+hd_none=(
+  "cat <<'EOF'
+gh run rerun 5 and gh workflow run deploy.yml
+EOF"
+  "git commit -F - <<'EOF'
+ci: gh run rerun now asks; glab ci retry too
+EOF"
+  'git commit -m "$(cat <<'"'"'EOF'"'"'
+fix: prompt on gh run rerun
+EOF
+)"'
+  "cat > notes.md <<EOF
+Next: gh workflow run deploy.yml after review
+EOF"
+  "cat <<-EOF > x.md
+	gh run cancel 3
+	EOF"
+  "tee docs/ci.md <<'EOF' >/dev/null
+gh run rerun --failed
+EOF
+gh run list -L 3"
+)
+for c in "${hd_none[@]}"; do chk "no prompt (heredoc body is data): ${c%%$'\n'*}" test "$(ci "$HO" "$c" "$IS")" = none; done
+hd_ask=(
+  "bash <<'EOF'
+gh run rerun 5
+EOF"
+  "sh -s <<EOF
+gh workflow run x.yml
+EOF"
+  "cat <<'EOF' | sh
+gh run rerun 1
+EOF"
+  "python3 - <<'EOF'
+import os; os.system('gh workflow run x')
+EOF"
+  'cat <<EOF
+$(gh run rerun 1)
+EOF'
+  'cat <<EOF
+`gh workflow run x`
+EOF'
+  "cat <<'EOF'
+notes
+EOF
+gh run rerun 7"
+  "cat <<EOF
+gh run rerun 1"
+  "echo '<<EOF'
+gh run rerun 1
+EOF"
+  "cat <<-EOF
+	text
+	EOF
+gh workflow run deploy.yml"
+  'echo "$(bash <<'"'"'EOF'"'"'
+gh run rerun 1
+EOF
+)"'
+  "xargs -n1 gh run rerun <<EOF
+1
+EOF"
+)
+for c in "${hd_ask[@]}"; do chk "still asks (heredoc): ${c%%$'\n'*} ...$(tail -c 24 <<<"$c" | tr '\n' ' ')" test "$(ci "$HO" "$c" "$IS")" = ask; done
+chk "heredoc mentioning only reads with a shell: asks (fail safe)" test "$(ci "$HO" "$(printf 'bash <<EOF\ngh run list\nEOF')" "$IS")" = ask
 
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"

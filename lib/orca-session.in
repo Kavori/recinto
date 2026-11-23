@@ -222,9 +222,11 @@ def main():
         if isinstance(rt.get("authToken"), str) and rt["authToken"]:
             SECRETS.append(rt["authToken"])
     except (OSError, ValueError):
-        die(f"cannot read the Orca runtime file. Run this tool by its full path, {SELF}, as a command on "
-            "its own (no pipes, redirects, env prefixes or $(...)): only that runs outside the sandbox. "
-            "If you did, Orca is not running.")
+        die(f"cannot read the Orca runtime file, so this ran inside the sandbox. Run it by its full path, {SELF}, "
+            "as the whole Bash command, in its own Bash call: only that runs outside the sandbox. "
+            "`cd DIR && ...`, `;`, pipes, redirects (2>&1 too), env prefixes and $(...) keep it sandboxed. "
+            "Pass folders as arguments instead of cd (list REPO, create REPO NAME, open WORKTREE). "
+            "If you did run it alone, Orca is not running.")
     roots = load_roots()
     cmd, rest = argv[0], argv[1:]
     cwd = os.getcwd()
