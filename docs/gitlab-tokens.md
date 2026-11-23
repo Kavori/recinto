@@ -28,12 +28,22 @@ uses a fine-grained PAT).
 2. Under **Group and project permissions**, add the company group and grant:
 
    * Project: Read
+   * Repository: Read
    * Code: Download and Push
+   * Commit: Read
    * Branch: Create, Read, Delete
-   * Merge Request: Create, Read, Update (no Merge, no Approve)
+   * Merge Request: Create, Read, Update (no Merge, no Approve). Sessions never merge:
+     `glab mr merge` is denied for every session (see [git-in-sessions.md](git-in-sessions.md)).
    * Pipeline: Read (Create optional, if agents should start pipelines)
-   * Job: Read and Run
+   * Job: Read and Run (Run is what `glab ci trigger` needs to play a manual job; the
+     ci-guard hook asks first unless the repository is in the company's `ci_jobs.no_prompt_repos`)
+   * Environment: Read
+   * Deployment: Read
    * Work Item: Create, Read
+
+   Repository, Commit, Environment and Deployment Read are easy to miss. Without them,
+   `glab`/API calls for compare, repository tree, commits, environments and deployments fail
+   with `insufficient_granular_scope`, even though clone and push work.
 
 3. Optionally, under **User permissions**, add Personal Access Token: Read (so the
    token can self-check) and User: Read.
@@ -116,6 +126,10 @@ printf 'GET /projects/%s/repository/branches: %s (expect 200)\n' "$PROJECT_ID" "
 printf 'GET /projects/%s/merge_requests: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/merge_requests")"
 printf 'GET /projects/%s/jobs: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/jobs")"
 printf 'GET /projects/%s/pipelines: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/pipelines")"
+printf 'GET /projects/%s/repository/tree: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/repository/tree")"
+printf 'GET /projects/%s/repository/commits: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/repository/commits?per_page=1")"
+printf 'GET /projects/%s/environments: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/environments")"
+printf 'GET /projects/%s/deployments: %s (expect 200)\n' "$PROJECT_ID" "$(http_code "$base/projects/$pid/deployments?per_page=1")"
 
 # Count group projects. Prefer the X-Total header; otherwise page with per_page=100.
 page=1
@@ -170,7 +184,9 @@ COMPANY=globex \
   sh ./verify-gitlab-token.sh
 ```
 
-All five project endpoints and the group listing should return 200. The count is
+All nine project endpoints and the group listing should return 200. A 403 with
+`insufficient_granular_scope` on tree, commits, environments or deployments means the
+matching Read permission above is missing. The count is
 how many projects the token can see in the group, including subgroups. A 403 on
 `GET /projects/:id` with `requires Project: Read`, or a group count of only a
 couple of projects when the group has many, usually means Project: Read was

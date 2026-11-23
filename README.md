@@ -20,7 +20,7 @@ and it makes mistakes. When it works for company A we want:
   claude.ai connectors such as Google Drive, plugin MCPs, Claude in Chrome) unless A's
   allowlist says so;
 * risky tools (docker, force-push, push to main) always **ask you first**; cloud CLIs
-  (kubectl, aws, helm, terraform) are off in company sessions.
+  (kubectl, aws, helm, terraform) are off in company sessions (opt-in: read-only `kubectl-ro`).
 
 It is **not** protection against a malicious human at the keyboard, or against malware already
 on the Mac. It narrows what one tricked agent session can reach.
@@ -105,7 +105,16 @@ and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are ne
 * per company: `id`, `roots`, `extra_folders`, `git[] {kind: github|gitlab|bitbucket, host,
   orgs, token_file, env?}`, `memory {name, url, token_file}`, `allowed_hosts`, `denied_tools`,
   `shared_mcp_allow`, `shared_mcp_args {server: [extra args]}`, `claudeai_connectors`,
-  `chrome`, `plugins_disable`.
+  `chrome`, `plugins_disable`, and the opt-in `kubectl_readonly {kubeconfig, context, api_hosts,
+  extra_hosts, aws_files, kubectl?, accept_full_kubeconfig?}` (see
+  [docs/kubectl-read-only.md](docs/kubectl-read-only.md)), `ci_jobs {no_prompt_repos,
+  prompt_repos}` (where an agent may play a manual CI job without a prompt; everywhere else the
+  ci-guard hook asks), and the opt-ins `allowed_commands` (explicit Bash allows; merges and CI
+  commands refused) and `repo_git_write` (sandbox write access to the company's own
+  repositories' `.git`, hooks and config still denied); see
+  [docs/git-in-sessions.md](docs/git-in-sessions.md). Every session denies `glab mr merge*` and
+  `gh pr merge*`, and every company session gets its own git config through `GIT_CONFIG_*`, so
+  clones into the scratchpad use the company token.
 
 ## Adding a company
 
@@ -126,9 +135,12 @@ All tokens: 90-day expiry, named `agent-<company>-<machine>`, one per company.
   (Workflows write only if agents edit `.github/workflows`.)
 * **GitLab**, fine-grained PAT limited to the company group (full steps:
   [docs/gitlab-tokens.md](docs/gitlab-tokens.md)): under **Group and project permissions**,
-  scope that group and grant Project: Read; Code: Download and Push; Branch: Create, Read,
-  Delete; Merge Request: Create, Read, Update (no Merge, no Approve); Pipeline: Read
-  (Create optional); Job: Read and Run; Work Item: Create, Read. Optional: Personal
+  scope that group and grant Project: Read; Repository: Read; Code: Download and Push;
+  Commit: Read; Branch: Create, Read, Delete; Merge Request: Create, Read, Update (no Merge,
+  no Approve: sessions never merge); Pipeline: Read
+  (Create optional); Job: Read and Run; Environment: Read; Deployment: Read; Work Item:
+  Create, Read. Without Repository, Commit, Environment and Deployment Read, compare, tree,
+  commits, environments and deployments return `insufficient_granular_scope`. Optional: Personal
   Access Token: Read (self-check) and User: Read. Granting Project: Read only under
   **User permissions** covers the personal namespace, so group project GETs return 403
   `requires Project: Read` and most group projects stay hidden.
@@ -154,7 +166,8 @@ From a repo in company A, in a fresh terminal:
 - [ ] The session can't `ls` company B's folder, `~/.ssh`, `~/.company-env`, or reach
       B's memory host or `example.com`.
 - [ ] Read tool on a B file is denied.
-- [ ] `docker ps` asks; `kubectl get pods` is denied.
+- [ ] `docker ps` asks; `kubectl get pods` is denied (with `kubectl_readonly`: `kubectl-ro get pods` works, `kubectl-ro delete pod x` is refused).
+- [ ] `glab mr merge 1` and `gh pr merge 1` are denied; `glab ci trigger <job>` prompts except in a repo listed in `ci_jobs.no_prompt_repos`.
 - [ ] A's token can't see a B private repo (`gh repo view B-org/private` fails).
 - [ ] Outside every company folder, `claude` can't read any company folder (fail closed).
 - [ ] `claude-investigate` starts in `~/investigations` with no tokens, no MCP servers and no
@@ -201,10 +214,16 @@ From a repo in company A, in a fresh terminal:
 * `.envrc` files that `source_env`, `source_up` or `dotenv` another file are flagged by the
   installer: direnv does not re-check the approval of files loaded that way.
 * Docker runs outside the sandbox once you approve it; a container can mount anything you can.
+* `kubectl-ro` (opt-in) steers the agent, it does not contain it: once a company's API host is
+  allowed, any sandboxed process can use whatever cluster credentials the session can read. Only
+  a read-only cluster identity (and no cloud admin keys in `~/.company-env/<co>/`) makes it safe.
 
 ## Future: ops-agent design (not built)
 
-Cloud CLIs (kubectl, aws, helm, terraform/tofu) are denied in company sessions. The planned
+Cloud CLIs (kubectl, aws, helm, terraform/tofu) are denied in company sessions. A company can
+opt in to **read-only kubectl** through the pinned `kubectl-ro` wrapper (`kubectl_readonly`, see
+[docs/kubectl-read-only.md](docs/kubectl-read-only.md)); pair it with a read-only cluster
+identity, because the wrapper alone is not a boundary. The planned
 alternative is a separate **ops session** per company: `claude-ops <co>` starts in a dedicated
 folder, loads only that company's cloud profile (read-only role by default, short-lived SSO
 credentials), allows those CLIs through `excludedCommands` with every call in `permissions.ask`,
@@ -217,9 +236,15 @@ Project sessions ask it for actions in writing; you approve each one.
 install.sh                 plan / APPLY=1 / rollback / generate / status
 lib/generate.py            config -> generated files (stdlib Python 3, no deps)
 lib/company-guard.py       fail-closed PreToolUse guard (installed to ~/.config/company-isolation)
+lib/ci-guard.py            PreToolUse hook: manual CI jobs prompt unless the repo is in ci_jobs.no_prompt_repos
 tests/test-guard.sh        guard unit tests (fake home)
 tests/fake-home.sh         install / apply / idempotence / rollback in a throwaway HOME
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
 docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
+docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
+docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
+lib/kubectl-ro.in          kubectl-ro wrapper template
+scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
+tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 examples/companies.example.json
 ```

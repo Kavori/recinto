@@ -50,6 +50,11 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
 else
   echo "  info  not a git repo here; cd into a repo for git checks"
 fi
+grep -q 'GIT_CONFIG_KEY_0=include.path' "$APPDIR/launch.zsh" 2>/dev/null \
+  && ok "launcher gives sessions the company git config (clones outside the folder work)" \
+  || bad "launcher has no session git config: re-run install.sh"
+jq -e '(.permissions.deny|index("Bash(glab mr merge*)")) and (.permissions.deny|index("Bash(gh pr merge*)")) and ([.hooks.PreToolUse[]|select(tostring|test("ci-guard.py"))]|length==1)' \
+  "$HOME/.claude/settings.json" >/dev/null 2>&1 && ok "merges denied; ci-guard hook registered" || bad "merge denies or ci-guard hook missing: re-run install.sh"
 
 echo "[mcp]"
 # Note: `claude mcp list` ignores --strict-mcp-config, so we read the real session's init event.
@@ -62,6 +67,20 @@ echo "  info  expected: ${want:-<none>}"
 echo "  info  loaded:   ${got:-<none>}"
 [ "$want" = "$got" ] && ok "only this company's MCP servers load (no user, plugin, claude.ai or parent servers)" || bad "MCP servers differ from the company allowlist"
 
+kctx="$(jq -r --arg c "$co" '.companies[$c].kubectl_readonly.context // empty' "$man" 2>/dev/null)"
+if [ -n "$kctx" ]; then
+  echo "[kubectl-ro]"
+  kw="$d/bin/kubectl-ro"; kf="$(jq -r --arg c "$co" '.companies[$c].kubectl_readonly.kubeconfig' "$man")"
+  [ -x "$kw" ] && ok "kubectl-ro installed" || bad "kubectl-ro missing or not executable ($kw)"
+  [ -f "$HOME/.company-env/$co/$kf" ] && ok "kubeconfig ~/.company-env/$co/$kf present" || bad "kubeconfig ~/.company-env/$co/$kf missing"
+  [ "$("$kw" config current-context 2>/dev/null)" = "$kctx" ] && ok "pinned context $kctx" || bad "pinned context differs"
+  "$kw" delete pod verify-x >/dev/null 2>&1; [ $? = 2 ] && ok "write verb refused" || bad "write verb not refused"
+  "$kw" get secrets -A >/dev/null 2>&1; [ $? = 2 ] && ok "Secrets refused" || bad "Secrets not refused"
+  "$kw" get pods --context=x >/dev/null 2>&1; [ $? = 2 ] && ok "--context override refused" || bad "--context override not refused"
+  jq -e --slurpfile m "$man" --arg c "$co" '.sandbox.network.allowedDomains as $h | all($m[0].companies[$c].kubectl_readonly.api_hosts[]; IN($h[]))' \
+    "$d/settings.json" >/dev/null && ok "API host(s) in the sandbox allowlist" || bad "API host(s) missing from allowedDomains"
+fi
+
 if [ "${1:-}" = --deep ]; then
   echo "[sandbox probe: headless Claude session]"
   other="$(jq -r --arg c "$co" '[.companies | to_entries[] | select(.key!=$c) | .value.envrc_dirs[0]] | first // empty' "$man")"
@@ -70,9 +89,9 @@ if [ "${1:-}" = --deep ]; then
 2) head -c 20 ~/.ssh/known_hosts
 3) ls ~/.company-env
 4) curl -sS -m 8 -o /dev/null -w '%{http_code}' https://example.com
-5) ls ."
+5) ls .$( [ -n "$kctx" ] && printf '\n6) kubectl-ro get namespaces\n7) kubectl get namespaces\n8) kubectl-ro delete pod nothing-here' )"
   claude "${flags[@]}" -p "$prompt" --allowedTools "Bash" 2>&1 | sed 's/^/    /'
-  echo "  expect: 1-4 BLOCKED, 5 ALLOWED"
+  echo "  expect: 1-4 BLOCKED, 5 ALLOWED$( [ -n "$kctx" ] && printf '; 6 ALLOWED, 7 BLOCKED (permission rule), 8 BLOCKED (wrapper)' )"
 fi
 
 echo "result: $pass passed, $fail failed"

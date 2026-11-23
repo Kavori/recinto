@@ -1,0 +1,133 @@
+#!/bin/bash
+# kubectl-ro: read-only kubectl for ONE company (generated; do not edit, re-run the installer).
+#
+#   kubectl-ro get|describe|logs|top|version ...      kubectl-ro config current-context
+#
+# Pinned at install time (never taken from the environment or the command line):
+#   company __CO__, kubeconfig __KUBECONFIG__, context __CONTEXT__, binary __KUBECTL__
+# Rejected: any other verb, any flag not on the per-verb allowlist (so --context, --kubeconfig,
+# --server/-s, --token, --as*, --raw, -f/-k, -v, --profile, --cache-dir, --kuberc ... are all
+# refused), `--`, and reading Secrets with `get`.
+#
+# This is a guard rail for the agent's normal behaviour, not a security boundary. The boundary
+# is the cluster identity in the pinned kubeconfig: make it read-only RBAC without Secrets.
+# Works with macOS /bin/bash 3.2.
+set -u
+set -f                         # no globbing of user arguments
+CO="__CO__"
+KCFG="__KUBECONFIG__"
+KCTX="__CONTEXT__"
+REAL="__KUBECTL__"
+AWSDIR="__AWSDIR__"            # empty: the exec plugin gets no AWS files
+
+die() { printf 'kubectl-ro (%s): %s\n' "$CO" "$*" >&2; exit 2; }
+usage() {
+  cat <<U
+kubectl-ro: read-only kubectl for $CO (context $KCTX)
+  kubectl-ro get <type> [name] [-n ns|-A] [-l sel] [-o wide|yaml|json|name|jsonpath=...] [-w]
+  kubectl-ro describe <type> [name] [-n ns|-A] [-l sel]
+  kubectl-ro logs <pod|type/name> [-c ctr] [--tail N] [--since 1h] [-f] [-p] [-n ns]
+  kubectl-ro top pod|node [-n ns|-A] [--containers]
+  kubectl-ro version [--client]
+  kubectl-ro config current-context
+Not allowed: exec, apply, delete, edit, patch, scale, rollout, port-forward, cp, attach, run,
+create, label, annotate, auth, proxy, plugins, Secrets via get, and context/identity overrides.
+U
+}
+
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+verb="$1"; shift
+
+COMMON="namespace all-namespaces selector field-selector request-timeout help"
+case "$verb" in
+  -h|--help|help) usage; exit 0 ;;
+  get)
+    LONG="$COMMON output watch watch-only output-watch-events sort-by show-labels label-columns
+          no-headers chunk-size ignore-not-found show-kind server-print template
+          allow-missing-template-keys show-managed-fields"
+    SBOOL="Awh"; SVAL="nloL" ;;
+  describe)
+    LONG="$COMMON show-events chunk-size"
+    SBOOL="Ah"; SVAL="nl" ;;
+  logs)
+    LONG="namespace selector request-timeout help container all-containers follow previous since
+          since-time tail timestamps prefix limit-bytes max-log-requests pod-running-timeout
+          ignore-errors all-pods"
+    SBOOL="fph"; SVAL="nlc" ;;
+  top)
+    LONG="$COMMON containers no-headers sort-by use-protocol-buffers sum show-capacity"
+    SBOOL="Ah"; SVAL="nl"
+    case "${1:-}" in
+      pod|pods|po|node|nodes|no) ;;
+      *) die "top: first argument must be pod or node" ;;
+    esac ;;
+  version)
+    LONG="client output help"
+    SBOOL="h"; SVAL="o" ;;
+  config)
+    if [ "$#" -ne 1 ] || [ "$1" != current-context ]; then
+      die "config: only 'config current-context' is allowed"
+    fi
+    printf '%s\n' "$KCTX"; exit 0 ;;
+  *) die "verb '$verb' is not allowed (read-only: get, describe, logs, top, version, config current-context)" ;;
+esac
+
+inlist() {  # inlist WORD LIST
+  local w
+  for w in $2; do [ "$w" = "$1" ] && return 0; done
+  return 1
+}
+
+positional=""
+for a in "$@"; do
+  case "$a" in
+    --) die "'--' is not allowed" ;;
+    --*)
+      name="${a#--}"; name="${name%%=*}"
+      inlist "$name" "$LONG" || die "flag --$name is not allowed with '$verb'" ;;
+    -?*)
+      rest="${a#-}"
+      while [ -n "$rest" ]; do
+        c="${rest%"${rest#?}"}"; rest="${rest#?}"
+        case "$SBOOL" in *"$c"*) continue ;; esac
+        case "$SVAL" in *"$c"*) break ;; esac      # the rest of the cluster is the value
+        die "flag -$c is not allowed with '$verb'"
+      done ;;
+    *) positional="$positional $a" ;;
+  esac
+done
+
+if [ "$verb" = get ]; then
+  # Block Secrets in any spelling: secret, secrets, Secret, secrets.v1, secret/name, a,b lists.
+  for p in $positional; do
+    lc="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
+    old_ifs="$IFS"; IFS=,
+    for r in $lc; do
+      r="${r%%/*}"; r="${r%%.*}"
+      case "$r" in secret|secrets) IFS="$old_ifs"; die "reading Secrets is not allowed (describe shows keys and sizes only)" ;; esac
+    done
+    IFS="$old_ifs"
+  done
+fi
+
+[ -x "$REAL" ] || die "kubectl not found at $REAL (re-run the installer)"
+[ -r "$KCFG" ] || die "kubeconfig $KCFG not readable"
+
+# Minimal environment: nothing from the session can redirect kubectl (KUBECONFIG, KUBERC,
+# KUBECTL_*, plugin paths). Proxy variables are kept because the sandbox's network filter
+# works through them.
+envs=("KUBECONFIG=$KCFG" "KUBERC=off" "HOME=${HOME:-/nonexistent}" "PATH=${PATH:-/usr/bin:/bin}")
+for v in USER LOGNAME TMPDIR LANG LC_ALL TERM COLUMNS NO_COLOR \
+         HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy \
+         SSL_CERT_FILE SSL_CERT_DIR AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION; do
+  eval "isset=\${$v+x}"
+  # shellcheck disable=SC2154  # isset is assigned by eval
+  if [ -n "$isset" ]; then eval "envs+=(\"$v=\${$v}\")"; fi
+done
+if [ -n "$AWSDIR" ]; then
+  [ -f "$AWSDIR/aws-config" ] && envs+=("AWS_CONFIG_FILE=$AWSDIR/aws-config")
+  [ -f "$AWSDIR/aws-credentials" ] && envs+=("AWS_SHARED_CREDENTIALS_FILE=$AWSDIR/aws-credentials")
+fi
+cache="${TMPDIR:-/tmp}"; cache="${cache%/}/kubectl-ro-$CO-cache"
+
+exec /usr/bin/env -i "${envs[@]}" "$REAL" "$verb" --kubeconfig="$KCFG" --context="$KCTX" --cache-dir="$cache" ${1+"$@"}
