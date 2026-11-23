@@ -105,13 +105,51 @@ With `"repo_git_write": true`, `install.sh` scans the company's folders (it alwa
 - It skips nested companies, `node_modules`, `vendor` and similar folders.
 - It adds each repository's `.git` to the company's sandbox `allowWrite`.
 - It keeps these in `denyWrite`, which wins over `allowWrite`:
-  - `.git/hooks`, `.git/config` and `.git/modules`;
+  - `.git/hooks`, `.git/config`, `.git/config.worktree` and `.git/modules`;
   - `worktrees/<name>/config.worktree` for every linked worktree.
 
   Those paths would let a session plant a hook or a `core.hooksPath` that runs later outside the sandbox.
-- It warns about an absolute `core.hooksPath`. Make sure the sandbox can't write that folder.
+  `.git/config.worktree` matters in repositories with `extensions.worktreeConfig` on.
+- An absolute `core.hooksPath` that points inside any company folder is added to `denyWrite`, both
+  as written and in the company folder's own case (macOS file systems ignore case, so
+  `~/work/ACME/old/.git/hooks` is the same folder as `~/work/acme/old/.git/hooks`). An absolute
+  `core.hooksPath` outside every company folder only gets a warning: make sure the sandbox can't write it.
 
 **Tradeoff.** Any session of that company can rewrite refs and objects of all of that company's repositories. That covers deleting local branches, moving another worktree's HEAD or index, and `git gc`. It cannot write other companies' repositories, and it cannot push without the token and server-side checks. Re-run `install.sh` after cloning a repository or adding a worktree, because paths are listed explicitly rather than with globs.
+
+## Hand-built installs: `scripts/session-fixes.py`
+
+Some machines were set up by hand before `install.sh` existed, with the company map, the company
+settings and the launcher under `~/.claude`. `scripts/session-fixes.py` brings those up to the
+same git and CI rules, for every company in `~/.claude/company-map.json` (or `--company <co>`).
+
+```
+python3 scripts/session-fixes.py --ci-policy ci-policy.json            # dry run: checks and every diff
+APPLY=1 python3 scripts/session-fixes.py --ci-policy ci-policy.json    # apply; prints the rollback id
+APPLY=1 python3 scripts/session-fixes.py rollback <ts>                 # restore (dry run without APPLY=1)
+```
+
+What it changes, and nothing else:
+- `~/.claude/settings.json`: the merge denies, no merge allow rules, the ci-guard hook (`onFailure: block`).
+- `~/.claude/hooks/ci-guard.py`: installed or updated from `lib/ci-guard.py`.
+- `~/.claude/company-map.json`: `ci_jobs` from `--ci-policy`, only for companies that have none yet.
+  Companies without a policy keep the default: ci-guard asks for every CI command.
+- each company's settings: the `repo_git_write` rules above (enumerated `.git` paths), and merge allow rules removed.
+- `~/.claude/company-launch.zsh`: the session git config block, if it is missing.
+
+The policy file has the same shape as `ci_jobs`:
+`{"<co>": {"no_prompt_repos": ["apps/*"], "prompt_repos": ["*infra*", "*gitops*"]}}`.
+`"*"` in `no_prompt_repos` is refused.
+
+Checks and warnings in the dry run:
+- each company's git hosts, whether its gitconfig has a credential helper (a company without one
+  gets a no-op include), and whether a `Bash(aws*)` deny is in place;
+- absolute `core.hooksPath` and `include.path` values in each repository's config files;
+- repository-level deny rules for merges, CI or `state.json` (reported, never changed).
+
+Each changed file is backed up as `<file>.bak-sessfix-<ts>` and listed in
+`~/.claude/session-fixes/<ts>.json`, which `rollback <ts>` reads. A second run reports 0 changes.
+Re-run it after cloning a repository or adding a worktree. Tests: `tests/test-session-fixes.sh`.
 
 ## Repository rules this template cannot change
 

@@ -22,6 +22,7 @@ for r in "$T/work/acme/site" "$T/work/acme/globex/repo" "$T/work/acme/globex/app
   mkdir -p "$r" && git -C "$r" init -q -b main && git -C "$r" -c user.name=t -c user.email=t@x commit -q --allow-empty -m init
 done
 git -C "$T/work/acme/site" worktree add -q "$T/work/acme/worktrees/feat-x" -b feat-x
+git -C "$T/work/acme/site" config core.hooksPath "$T/work/ACME/old-site/.git/hooks"   # absolute, other case
 mkdir -p "$T/work/acme/site/node_modules/dep" && git -C "$T/work/acme/site/node_modules/dep" init -q
 cat > "$T/.claude/settings.json" <<'J'
 {"enabledMcpjsonServers":["acme-memory"],"permissions":{"allow":["Bash(gh pr merge *)","Bash(npm test)"]},
@@ -78,7 +79,8 @@ chk "existing user merge allow removed, others kept" jq -e '.permissions.allow==
 chk "ci-guard installed and registered once (Bash, fail-closed)" sh -c "test -s '$A/ci-guard.py' && jq -e '[.hooks.PreToolUse[]|select(tostring|test(\"ci-guard.py\"))] as \$h | (\$h|length)==1 and \$h[0].matcher==\"Bash\" and \$h[0].hooks[0].onFailure==\"block\"' '$U'"
 chk "map carries ci_jobs (globex) and empty policy elsewhere" jq -e '(.companies.globex.ci_jobs.prompt_repos|index("*gitops*")) and (.companies.acme.ci_jobs=={no_prompt_repos:[],prompt_repos:[]})' "$A/company-map.json"
 chk "acme: its repo .git writable (not node_modules, not nested globex)" jq -e --arg g "$SG" '.sandbox.filesystem.allowWrite==[$g]' "$AS"
-chk "acme: hooks, config, modules, config.worktree still denied" jq -e --arg g "$SG" '.sandbox.filesystem.denyWrite as $d | all([$g+"/hooks",$g+"/config",$g+"/modules",$g+"/worktrees/feat-x/config.worktree","~/work/acme/globex"][]; IN($d[]))' "$AS"
+chk "acme: hooks, config, modules, config.worktree still denied" jq -e --arg g "$SG" '.sandbox.filesystem.denyWrite as $d | all([$g+"/hooks",$g+"/config",$g+"/config.worktree",$g+"/modules",$g+"/worktrees/feat-x/config.worktree","~/work/acme/globex"][]; IN($d[]))' "$AS"
+chk "acme: absolute hooksPath target denied as written and in folder case" jq -e '.sandbox.filesystem.denyWrite as $d | all(["~/work/ACME/old-site/.git/hooks","~/work/acme/old-site/.git/hooks"][]; IN($d[]))' "$AS"
 chk "globex (no opt-in): no .git write access" jq -e '.sandbox.filesystem.allowWrite == null' "$GS"
 chk "manifest records the opt-ins" jq -e '.companies.acme.repo_git_write and (.companies.globex.ci_jobs.no_prompt_repos==["apps/*"])' "$A/manifest.json"
 jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["bash -c"]' "$CONFIG" > "$T/badcmd.json"

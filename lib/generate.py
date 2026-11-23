@@ -69,7 +69,7 @@ RUNNERS = {"bash", "sh", "zsh", "fish", "env", "sudo", "doas", "xargs", "eval", 
            "nohup", "time", "timeout", "nice", "python", "python3", "node", "ruby", "perl", "npx",
            "bunx", "pnpm", "yarn", "npm", "make", "git", "docker", "kubectl", "ssh", "curl", "wget"}
 # .git parts that would let a session plant code run later outside the sandbox
-GIT_WRITE_DENY = ["hooks", "config", "modules"]
+GIT_WRITE_DENY = ["hooks", "config", "config.worktree", "modules"]
 SCAN_PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next", "dist", "build"}
 GUARD = f"~/{APP}/company-guard.py"
 CI_GUARD = f"~/{APP}/ci-guard.py"
@@ -413,7 +413,19 @@ def company_settings(c, cfg, home, scan):
                 except (OSError, subprocess.SubprocessError):
                     hp = ""
                 if hp.startswith("/") or hp.startswith("~"):
-                    warn_git.append(f"{co}: {g[:-5]} has core.hooksPath={hp}; make sure the sandbox can't write it")
+                    t = os.path.normpath(expand(hp, home))
+                    # a target inside any company folder could be written by a session: deny it as
+                    # written and in the folder's own case (macOS file systems ignore case)
+                    hits = [(p, expand(p, home)) for o in cfg["companies"] for p in all_paths(o)
+                            if is_under(t.lower(), expand(p, home).lower())]
+                    if hits:
+                        tl = lambda x: "~" + x[len(home):] if is_under(x, home) else x
+                        extra = sorted({tl(t)} | {p + t[len(e):] for p, e in hits})
+                        fs["denyWrite"] += [x for x in extra if x not in fs["denyWrite"]]
+                        warn_git.append(f"{co}: {g[:-5]} has core.hooksPath={hp} inside a company folder; "
+                                        f"write denied for {', '.join(extra)}")
+                    else:
+                        warn_git.append(f"{co}: {g[:-5]} has core.hooksPath={hp}; make sure the sandbox can't write it")
     s = {
         "$schema": "https://json.schemastore.org/claude-code-settings.json",
         "sandbox": {

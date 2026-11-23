@@ -239,7 +239,9 @@ lib/company-guard.py       fail-closed PreToolUse guard (installed to ~/.config/
 lib/ci-guard.py            PreToolUse hook: manual CI jobs prompt unless the repo is in ci_jobs.no_prompt_repos
 tests/test-guard.sh        guard unit tests (fake home)
 tests/fake-home.sh         install / apply / idempotence / rollback in a throwaway HOME
+tests/test-session-fixes.sh  scripts/session-fixes.py on a multi-company hand-built layout
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
+scripts/session-fixes.py   git and CI rules for hand-built installs under ~/.claude (dry run, rollback)
 docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
 docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
