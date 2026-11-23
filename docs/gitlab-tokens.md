@@ -32,11 +32,11 @@ uses a fine-grained PAT).
    * Code: Download and Push
    * Commit: Read
    * Branch: Create, Read, Delete
-   * Merge Request: Create, Read, Update (no Merge, no Approve). Add Merge only for a
-     company that allows `glab mr merge` (`allowed_commands`, see
-     [git-in-sessions.md](git-in-sessions.md)).
+   * Merge Request: Create, Read, Update (no Merge, no Approve). Sessions never merge:
+     `glab mr merge` is denied for every session (see [git-in-sessions.md](git-in-sessions.md)).
    * Pipeline: Read (Create optional, if agents should start pipelines)
-   * Job: Read and Run (Run is what `glab ci trigger` needs to play a manual job)
+   * Job: Read and Run (Run is what `glab ci trigger` needs to play a manual job; the
+     ci-guard hook asks first unless the repository is in the company's `ci_jobs.no_prompt_repos`)
    * Environment: Read
    * Deployment: Read
    * Work Item: Create, Read

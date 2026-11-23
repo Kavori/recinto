@@ -14,7 +14,9 @@ Usage:
 Optional per company: "kubectl_readonly" (docs/kubectl-read-only.md) generates
 <co>/bin/kubectl-ro, a pinned read-only kubectl wrapper put on PATH by the launcher.
 "allowed_commands" and "repo_git_write" (docs/git-in-sessions.md) add explicit Bash allow
-rules and sandbox write access to the company's own repositories' .git folders.
+rules and sandbox write access to the company's own repositories' .git folders. "ci_jobs"
+lists the repositories where ci-guard.py lets an agent play a manual CI job without a prompt.
+Merges (glab mr merge, gh pr merge) are denied for every session.
 """
 import argparse, json, os, re, shutil, subprocess, sys
 
@@ -70,6 +72,13 @@ RUNNERS = {"bash", "sh", "zsh", "fish", "env", "sudo", "doas", "xargs", "eval", 
 GIT_WRITE_DENY = ["hooks", "config", "modules"]
 SCAN_PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next", "dist", "build"}
 GUARD = f"~/{APP}/company-guard.py"
+CI_GUARD = f"~/{APP}/ci-guard.py"
+# merges are done outside Claude Code sessions (by people, or bots after approval): every session
+MERGE_DENY = ["Bash(glab mr merge*)", "Bash(gh pr merge*)"]
+# never allowed by allowed_commands: merges, and commands that start CI work (ci-guard decides)
+FORBIDDEN_ALLOW = ["glab mr merge", "gh pr merge", "glab ci trigger", "glab ci run", "glab ci retry",
+                   "glab ci run-trig", "glab pipeline trigger", "glab pipeline run", "glab pipeline retry",
+                   "glab pipeline run-trig", "glab job play", "glab job retry", "gh workflow run", "gh run rerun"]
 GUARD_MAP = f"~/{APP}/company-map.json"
 HOME = os.path.expanduser("~")
 
@@ -138,6 +147,19 @@ def load(path):
                          "like 'glab mr merge' (lowercase words; not a shell, runner, git, docker or kubectl)")
             if a.split()[0] in c["denied_tools"]:
                 sys.exit(f"{c['id']}: allowed_commands {a!r} is in denied_tools; the deny would win")
+            bad = [f for f in FORBIDDEN_ALLOW if f == a or f.startswith(a + " ") or a.startswith(f + " ")]
+            if bad:
+                sys.exit(f"{c['id']}: allowed_commands {a!r} covers {bad[0]!r}: merges are never allowed in "
+                         "sessions, and CI jobs are decided by ci-guard (use ci_jobs.no_prompt_repos)")
+        cj = c.setdefault("ci_jobs", {})
+        if set(cj) - {"no_prompt_repos", "prompt_repos"}:
+            sys.exit(f"{c['id']}: ci_jobs takes only no_prompt_repos and prompt_repos")
+        for k in ("no_prompt_repos", "prompt_repos"):
+            cj.setdefault(k, [])
+            if not all(isinstance(x, str) and x.strip() for x in cj[k]):
+                sys.exit(f"{c['id']}: ci_jobs.{k} must be a list of non-empty glob strings")
+        if any(x.strip("*/") == "" for x in cj["no_prompt_repos"]):
+            sys.exit(f"{c['id']}: ci_jobs.no_prompt_repos entry '*' would skip the prompt everywhere; list app repos")
     cfg.setdefault("baseline", {})
     return cfg
 
@@ -444,9 +466,17 @@ def guard_hook():
             "hooks": [{"type": "command", "command": cmd, "timeout": 15, "onFailure": "block"}]}
 
 
+def ci_guard_hook():
+    cmd = ('"%s" "$HOME/%s" "$HOME/%s"' % (python_path(), CI_GUARD[2:], GUARD_MAP[2:]))
+    return {"matcher": "Bash",
+            "hooks": [{"type": "command", "command": cmd, "timeout": 15, "onFailure": "block"}]}
+
+
 def company_map(cfg, home):
+    # read by company-guard.py (roots, settings) and ci-guard.py (ci_jobs)
     return {"companies": {c["id"]: {"roots": [expand(p, home) for p in all_paths(c)],
-                                    "settings": f"{home}/{APP}/{c['id']}/settings.json"}
+                                    "settings": f"{home}/{APP}/{c['id']}/settings.json",
+                                    "ci_jobs": c["ci_jobs"]}
                           for c in cfg["companies"]}}
 
 
@@ -468,6 +498,7 @@ def baseline(cfg):
     # the agent must not rewrite its own guard rails or plant code that runs later
     perms_deny += ["Edit(~/.gitconfig)", "Edit(~/.config/git/**)", "Edit(~/.zshrc)",
                    f"Edit(~/{APP}/**)"] + [f"Edit({p})" for p in GUARD_EDIT_DENY]
+    perms_deny += MERGE_DENY
     return {
         "sandbox": {
             "enabled": True,
@@ -498,7 +529,8 @@ def baseline(cfg):
         },
         # fail-closed guard: blocks company folders for any session that was not started
         # through that company's wrapper (plain `claude`, `zsh -c`, IDE agents, ...)
-        "hooks": {"PreToolUse": [guard_hook()]},
+        # ci-guard: manual CI jobs run without a prompt only in a company's no_prompt_repos
+        "hooks": {"PreToolUse": [guard_hook(), ci_guard_hook()]},
     }
 
 
@@ -658,8 +690,15 @@ def main():
         cur = json.load(open(a.user_settings))
     pre = cur.get("hooks", {}).get("PreToolUse")
     if isinstance(pre, list):   # replace an older guard entry instead of stacking two
-        cur["hooks"]["PreToolUse"] = [h for h in pre if "company-guard.py" not in json.dumps(h)]
+        cur["hooks"]["PreToolUse"] = [h for h in pre if "company-guard.py" not in json.dumps(h)
+                                      and "ci-guard.py" not in json.dumps(h)]
     merged = merge(cur, base)
+    al = merged.get("permissions", {}).get("allow")
+    if al:
+        keep = [r for r in al if not re.match(r"Bash\((glab mr merge|gh pr merge)", r)]
+        if len(keep) != len(al):
+            warnings.append("removed glab/gh merge allow rules from ~/.claude/settings.json (merges are denied)")
+            merged["permissions"]["allow"] = keep
     # approving project .mcp.json servers account-wide would load a parent's memory server in
     # a nested company folder; the wrapper's --strict-mcp-config makes it unnecessary
     if merged.pop("enabledMcpjsonServers", None) is not None:
@@ -668,8 +707,8 @@ def main():
         warnings.append("~/.claude/settings.json has enableAllProjectMcpServers=true; set it to false")
     write(out, ".claude/settings.json", merged)
     write(out, f"{APP}/company-map.json", company_map(cfg, home))
-    write(out, f"{APP}/company-guard.py",
-          open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "company-guard.py")).read())
+    for f in ("company-guard.py", "ci-guard.py"):
+        write(out, f"{APP}/{f}", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f)).read())
 
     for c in cfg["companies"]:
         co = c["id"]
@@ -690,6 +729,7 @@ def main():
                                      "kubectl_readonly": ({kk: c["kubectl_readonly"][kk] for kk in ("context", "kubeconfig", "api_hosts")}
                                                           if c.get("kubectl_readonly") else None),
                                      "allowed_commands": c["allowed_commands"],
+                                     "ci_jobs": c["ci_jobs"],
                                      "repo_git_write": c["repo_git_write"],
                                      "needs": sorted({ {"github": "gh", "gitlab": "glab"}.get(g["kind"], "git") for g in c["git"]})}
 

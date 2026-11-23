@@ -18,13 +18,13 @@ cp "$R/examples/companies.example.json" "$CONFIG"
 printf 'source_env ../shared/.envrc\n' > "$T/orca/workspaces/acme-api/.envrc"
 # real repos for repo_git_write (acme): a main repo with a linked worktree, plus nested globex's repo
 export GIT_CONFIG_NOSYSTEM=1; unset GIT_CONFIG_COUNT || true
-for r in "$T/work/acme/site" "$T/work/acme/globex/repo"; do
-  git -C "$r" init -q -b main && git -C "$r" -c user.name=t -c user.email=t@x commit -q --allow-empty -m init
+for r in "$T/work/acme/site" "$T/work/acme/globex/repo" "$T/work/acme/globex/apps/web" "$T/work/acme/globex/infra/gitops"; do
+  mkdir -p "$r" && git -C "$r" init -q -b main && git -C "$r" -c user.name=t -c user.email=t@x commit -q --allow-empty -m init
 done
 git -C "$T/work/acme/site" worktree add -q "$T/work/acme/worktrees/feat-x" -b feat-x
 mkdir -p "$T/work/acme/site/node_modules/dep" && git -C "$T/work/acme/site/node_modules/dep" init -q
 cat > "$T/.claude/settings.json" <<'J'
-{"enabledMcpjsonServers":["acme-memory"],
+{"enabledMcpjsonServers":["acme-memory"],"permissions":{"allow":["Bash(gh pr merge *)","Bash(npm test)"]},
  "hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"other-hook"}]},
    {"matcher":"Bash","hooks":[{"type":"command","command":"python3 /old/company-guard.py"}]}]}}
 J
@@ -72,15 +72,27 @@ chk "API host with scheme/port refused" sh -c "! python3 '$R/lib/generate.py' '$
 
 echo "[git in sessions: allowed_commands, repo_git_write, session git config]"
 AS="$A/acme/settings.json"; SG="~/work/acme/site/.git"
-chk "globex: explicit glab allows next to kubectl-ro" jq -e '.permissions.allow==["Bash(kubectl-ro)","Bash(kubectl-ro *)","Bash(glab mr merge)","Bash(glab mr merge *)","Bash(glab ci trigger)","Bash(glab ci trigger *)"]' "$GS"
+chk "globex: no merge or CI allow rules" jq -e '.permissions.allow==["Bash(kubectl-ro)","Bash(kubectl-ro *)"]' "$GS"
+chk "every session denies glab mr merge* and gh pr merge*" jq -e '.permissions.deny as $d | all(["Bash(glab mr merge*)","Bash(gh pr merge*)"][]; IN($d[]))' "$U"
+chk "existing user merge allow removed, others kept" jq -e '.permissions.allow==["Bash(npm test)"]' "$U"
+chk "ci-guard installed and registered once (Bash, fail-closed)" sh -c "test -s '$A/ci-guard.py' && jq -e '[.hooks.PreToolUse[]|select(tostring|test(\"ci-guard.py\"))] as \$h | (\$h|length)==1 and \$h[0].matcher==\"Bash\" and \$h[0].hooks[0].onFailure==\"block\"' '$U'"
+chk "map carries ci_jobs (globex) and empty policy elsewhere" jq -e '(.companies.globex.ci_jobs.prompt_repos|index("*gitops*")) and (.companies.acme.ci_jobs=={no_prompt_repos:[],prompt_repos:[]})' "$A/company-map.json"
 chk "acme: its repo .git writable (not node_modules, not nested globex)" jq -e --arg g "$SG" '.sandbox.filesystem.allowWrite==[$g]' "$AS"
 chk "acme: hooks, config, modules, config.worktree still denied" jq -e --arg g "$SG" '.sandbox.filesystem.denyWrite as $d | all([$g+"/hooks",$g+"/config",$g+"/modules",$g+"/worktrees/feat-x/config.worktree","~/work/acme/globex"][]; IN($d[]))' "$AS"
 chk "globex (no opt-in): no .git write access" jq -e '.sandbox.filesystem.allowWrite == null' "$GS"
-chk "manifest records the opt-ins" jq -e '.companies.acme.repo_git_write and (.companies.globex.allowed_commands==["glab mr merge","glab ci trigger"])' "$A/manifest.json"
+chk "manifest records the opt-ins" jq -e '.companies.acme.repo_git_write and (.companies.globex.ci_jobs.no_prompt_repos==["apps/*"])' "$A/manifest.json"
 jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["bash -c"]' "$CONFIG" > "$T/badcmd.json"
 chk "a shell in allowed_commands is refused" sh -c "! python3 '$R/lib/generate.py' '$T/badcmd.json' '$T/gen-badcmd' 2>/dev/null"
 jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["glab"]' "$CONFIG" > "$T/badcmd2.json"
 chk "a bare tool in allowed_commands is refused" sh -c "! python3 '$R/lib/generate.py' '$T/badcmd2.json' '$T/gen-badcmd2' 2>/dev/null"
+for bc in "glab mr merge" "glab mr" "gh pr merge" "glab ci trigger" "glab ci" "glab ci run" "glab job play" "gh workflow run"; do
+  jq --arg b "$bc" '(.companies[]|select(.id=="acme")|.allowed_commands)=[$b]' "$CONFIG" > "$T/badmerge.json"
+  chk "allowed_commands refuses '$bc'" sh -c "! python3 '$R/lib/generate.py' '$T/badmerge.json' '$T/gen-badmerge' 2>/dev/null"
+done
+jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["glab mr checkout"]' "$CONFIG" > "$T/okcmd.json"
+chk "allowed_commands accepts an ordinary subcommand" python3 "$R/lib/generate.py" "$T/okcmd.json" "$T/gen-okcmd"
+jq '(.companies[]|select(.id=="acme")|.ci_jobs)={no_prompt_repos:["*"]}' "$CONFIG" > "$T/badci.json"
+chk "ci_jobs no_prompt_repos '*' is refused" sh -c "! python3 '$R/lib/generate.py' '$T/badci.json' '$T/gen-badci' 2>/dev/null"
 chk "launcher sets the company git include, only for the session" grep -q 'local -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0="$gcf"' "$A/launch.zsh"
 chk "claude-investigate drops the git include" grep -q -- '-u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0' "$A/launch.zsh"
 if command -v zsh >/dev/null; then
@@ -99,6 +111,22 @@ X"
   chk "git include does not leak into the shell" grep -qx 'after=unset' <<<"$o"
 fi
 
+echo "[ci-guard with the installed map]"
+cicmd="$(jq -r '.hooks.PreToolUse[]|select(tostring|test("ci-guard"))|.hooks[0].command' "$U")"
+ci() { jq -nc --arg c "$1" --arg x "$2" '{cwd:$c,tool_name:"Bash",tool_input:{command:$x}}' \
+       | COMPANY_ISOLATION_ID="${3:-globex}" sh -c "$cicmd" | jq -rs '.[0].hookSpecificOutput.permissionDecision // "none"'; }
+GW="$T/work/acme/globex"
+chk "manual job in a no-prompt app repo: allow" test "$(ci "$GW/apps/web" 'glab ci trigger 7')" = allow
+chk "manual job in infra/gitops: ask" test "$(ci "$GW/infra/gitops" 'glab ci trigger 7')" = ask
+chk "cd into infra first: ask" test "$(ci "$GW/apps/web" "cd ../../infra/gitops && glab ci trigger 7")" = ask
+chk "-R to another repo: ask" test "$(ci "$GW/apps/web" 'glab ci trigger 7 -R globex-group/infra/gitops')" = ask
+chk "unlisted repo: ask" test "$(ci "$GW/repo" 'glab ci trigger 7')" = ask
+chk "company without ci_jobs: ask" test "$(ci "$T/work/acme/site" 'glab ci trigger 7' acme)" = ask
+chk "glab ci run in an app repo: normal flow (no allow)" test "$(ci "$GW/apps/web" 'glab ci run')" = none
+chk "gh workflow run, no repo: ask" test "$(ci "$T/elsewhere" 'gh workflow run x.yml' '')" = ask
+chk "piped trigger: ask" test "$(ci "$GW/apps/web" 'glab ci trigger 7 | tee log')" = ask
+chk "unrelated commands: no opinion" test "$(ci "$GW/apps/web" 'glab mr list')" = none
+
 echo "[guard with the installed map]"
 cmd="$(jq -r '.hooks.PreToolUse[]|select(tostring|test("company-guard"))|.hooks[0].command' "$U")"
 g() { jq -nc --arg c "$1" --arg t "$2" --argjson i "$3" '{cwd:$c,tool_name:$t,tool_input:$i}' \
@@ -110,6 +138,7 @@ chk "plain session outside company folders works" test "$(g "$T/elsewhere" Bash 
 echo "[idempotent + rollback]"
 APPLY=1 "$R/install.sh" >/dev/null 2>&1
 chk "second apply keeps one guard hook" jq -e '[.hooks.PreToolUse[]|select(tostring|test("company-guard"))]|length==1' "$U"
+chk "second apply keeps one ci-guard hook" jq -e '[.hooks.PreToolUse[]|select(tostring|test("ci-guard"))]|length==1' "$U"
 chk "no-op apply leaves no empty backup" test "$(find "$A/state/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1
 APPLY=1 "$R/install.sh" rollback >/dev/null 2>&1
 chk "rollback restores the original user settings" jq -e '.enabledMcpjsonServers==["acme-memory"]' "$U"

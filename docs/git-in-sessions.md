@@ -1,7 +1,9 @@
 # Git, glab and repository rules in company sessions
 
-Three things affect git work inside a company session:
-- a session-wide git config, which is on by default;
+What affects git and CI work inside a company session:
+- a session-wide git config (default);
+- merge denies for every session (default);
+- the ci-guard hook with a per-company `ci_jobs` policy (default: always prompt);
 - two per-company opt-ins in `companies.json`, `allowed_commands` and `repo_git_write`;
 - rules committed in the repositories themselves, which this template cannot override.
 
@@ -29,25 +31,67 @@ Tokens still never cross companies:
 
 A global `includeIf` on the temp folder would not work, because that folder is shared by every company.
 
+## Merges: denied in every session (default)
+
+The baseline user settings deny `Bash(glab mr merge*)` and `Bash(gh pr merge*)` for every
+session, company or not. Merges happen outside Claude Code: by a person, or by a bot through the
+GitLab/GitHub connectors after a person approves. A deny rule wins in every permission mode and
+over any hook. `install.sh` also removes existing merge allow rules from `~/.claude/settings.json`.
+
+## CI jobs: `ci_jobs` and the ci-guard hook (default on)
+
+Permission rules can't depend on which repository a command targets, so a second PreToolUse
+hook decides: `ci-guard.py` (matcher `Bash`, `onFailure: "block"`, policy in `company-map.json`).
+
+```json
+"ci_jobs": {"no_prompt_repos": ["apps/*", "repos/backend/*"],
+            "prompt_repos":    ["infra/*", "*gitops*", "*opentofu*"]}
+```
+
+**Commands covered:**
+- glab: `glab ci|pipeline trigger|run|retry|run-trig`, `glab job play|retry`.
+- gh: `gh workflow run`, `gh run rerun`.
+
+**Which repository:**
+- **Target:** `-R/--repo` (or `$GITLAB_REPO`/`$GL_REPO`/`$GH_REPO`), else the working folder after leading `cd <dir> &&` steps.
+- **Worktrees** count as their main repository.
+- **Matched against:** the path relative to the company root and each remote path (`group/sub/repo`).
+- **Patterns** are shell globs, and `*` also matches `/`.
+
+**Decision:**
+
+| Case | Result |
+|---|---|
+| matches `prompt_repos` | **ask**, always |
+| matches `no_prompt_repos`, verb `trigger` | **allow**: plays the manual job with no prompt |
+| matches `no_prompt_repos`, other verbs (`run`, `retry`, …) | no opinion: normal permission flow, never auto-allowed |
+| anything else: unlisted or unknown repository, a repository of another company, pipes, `;`, `$( )`, `sh -c`, env prefixes, unreadable policy, hook error | **ask** |
+
+**Why this design:**
+- **Prompting is the default.** A new repository, typically a new infra repo, prompts until someone lists it as safe. `prompt_repos` always wins, so a broad `no_prompt_repos` glob can't cover infra by accident. A bare `*` in `no_prompt_repos` is refused.
+- **No allow rule.** These commands are not in any `Bash(...)` allow rule; the hook's own `"allow"` is what skips the prompt. If the hook is missing, nothing is auto-allowed. If it fails, `onFailure: "block"` blocks the call.
+- **Rules still win.** Deny and ask rules are evaluated whatever the hook returns. In auto mode, a hook `"ask"` goes to the permission prompt and the classifier does not decide it. With several hooks, `deny > defer > ask > allow`.
+- **`allowed_commands` can't bypass the hook.** It refuses merges and every CI command above, including prefixes such as `glab ci` or `glab mr`.
+
+**Known limit:** the hook reads the command text. CI work started another way, for example `glab api -X POST .../jobs/<id>/play`, is not recognised. It goes through the normal permission flow and the auto-mode classifier.
+
 ## `allowed_commands` (opt-in)
 
 ```json
-"allowed_commands": ["glab mr merge", "glab ci trigger"]
+"allowed_commands": ["glab mr checkout"]
 ```
 Each entry becomes `Bash(<cmd>)` and `Bash(<cmd> *)` in the company's `permissions.allow`.
 
 **What an explicit allow does:**
-- **Auto mode.** Allow, ask and deny rules resolve before the auto-mode classifier runs. Without an allow, the classifier blocks by default "merging a PR no human has approved" and "production deploys" (which a manual CI job can be). With the allow, these commands run with no prompt and no classifier review.
-- **Deny rules.** An allow does nothing against a deny rule in any settings file, including a repository's committed `.claude/settings.json`. Deny always wins.
+- **Auto mode.** It resolves before the auto-mode classifier.
+- **Deny rules.** It does nothing against a deny rule in any settings file, including a repository's committed `.claude/settings.json`.
 
-**Validation.** Entries must be lowercase subcommands of at least two words. Shells, command runners, `git`, `docker` and `kubectl` are refused, and so are tools listed in `denied_tools`.
-
-**Risk.** Allowing a merge or a manual job trades the classifier check for speed. The real control is server-side: GitLab protected branches and environments, required approvals, and the token's permissions. A token without Merge Request: Merge cannot merge anyway (see [gitlab-tokens.md](gitlab-tokens.md)).
-
-**Which glab command is which (glab 1.131):**
-- `glab ci trigger <job-id|name>` plays a manual job.
-- `glab job play` does not exist (`glab job` has only `artifact`).
-- `glab ci run` creates a new pipeline. Allow it separately only if you mean to.
+**Validation:**
+- Entries must be lowercase subcommands of at least two words.
+- These are refused:
+  - shells, command runners, `git`, `docker` and `kubectl`;
+  - tools in `denied_tools`;
+  - merges and CI commands (see above).
 
 ## `repo_git_write` (opt-in)
 
@@ -72,7 +116,7 @@ With `"repo_git_write": true`, `install.sh` scans the company's folders (it alwa
 ## Repository rules this template cannot change
 
 A repository's committed `.claude/settings.json` loads in every session started in it. Two consequences:
-- **Deny rules there win.** For example, `Bash(glab mr merge*)` is refused with "Permission to use Bash with command ... has been denied" whatever the company settings allow.
+- **Deny rules there win.** A repository deny is refused with "Permission to use Bash with command ... has been denied", whatever the company settings allow. Crisol's `Bash(glab mr merge*)` is one example, and it matches the baseline deny anyway.
 - **`Edit(...)`/`Write(...)` deny rules become sandbox write denies, for shell commands too.**
   For example, Crisol's `Edit(**/docs/ai/features/*/state.json)` stops `crisol-state` (a Bash
   script, the sanctioned writer) from writing `state.json`. Remove such rules in the repository

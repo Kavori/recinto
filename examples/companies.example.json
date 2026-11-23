@@ -177,10 +177,16 @@
         "extra_hosts": [],
         "aws_files": false
       },
-      "allowed_commands": [
-        "glab mr merge",
-        "glab ci trigger"
-      ]
+      "ci_jobs": {
+        "no_prompt_repos": [
+          "apps/*"
+        ],
+        "prompt_repos": [
+          "infra/*",
+          "*gitops*",
+          "*opentofu*"
+        ]
+      }
     },
     {
       "id": "initech",

@@ -53,6 +53,8 @@ fi
 grep -q 'GIT_CONFIG_KEY_0=include.path' "$APPDIR/launch.zsh" 2>/dev/null \
   && ok "launcher gives sessions the company git config (clones outside the folder work)" \
   || bad "launcher has no session git config: re-run install.sh"
+jq -e '(.permissions.deny|index("Bash(glab mr merge*)")) and (.permissions.deny|index("Bash(gh pr merge*)")) and ([.hooks.PreToolUse[]|select(tostring|test("ci-guard.py"))]|length==1)' \
+  "$HOME/.claude/settings.json" >/dev/null 2>&1 && ok "merges denied; ci-guard hook registered" || bad "merge denies or ci-guard hook missing: re-run install.sh"
 
 echo "[mcp]"
 # Note: `claude mcp list` ignores --strict-mcp-config, so we read the real session's init event.
