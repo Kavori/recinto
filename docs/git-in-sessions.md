@@ -160,6 +160,33 @@ What it changes, and nothing else:
   `.envrc` exports the variable, the sandbox allows the host, and no other company's gitconfig claims the
   org. Otherwise the dry run lists it as pending and the remote stays on SSH (`~/.ssh` stays denied).
   The dry run lists every company's SSH remotes with their status.
+- `--company-bin DIR`: files in `DIR/<co>/` are installed in `~/.claude/company-bin/<co>/` (mode 755), the
+  launcher puts that folder first on `PATH` for the company's sessions, and every company gets an
+  `Edit(~/.claude/company-bin/**)` deny. Sessions can run the tools but not change them.
+- `--envrc-exports FILE` (`{"<co>": [["VAR", "file"]]}`): the company `.envrc` exports `VAR` from
+  `~/.company-env/<co>/<file>` only when the file exists. A changed `.envrc` is re-approved with
+  `direnv allow`, also on rollback.
+- `--orca-runtime-read` (off by default): the Orca runtime file becomes readable in every company's
+  sandbox (an `allowRead` for that one file, write and Edit denied; the rest of the folder stays
+  denied). The user-level `Read(...)` deny for the folder is not changed, so the Read tool stays
+  blocked; Bash can read it. The file holds the runtime's auth token, and the Orca CLI also needs
+  the runtime socket or its local websocket, which stay closed.
+
+### Bitbucket pipelines: `lib/bb-pipelines`
+
+A read-only Pipelines viewer for sessions: `bb-pipelines <repo> [n]`, `bb-pipelines <repo> steps <build>`,
+`bb-pipelines <repo> log <build> [step]`. It sends GET requests only (options are refused), passes the
+credentials to curl on a file descriptor rather than the command line, and does not forward them on
+redirects. It needs `BITBUCKET_EMAIL` (Atlassian account email) and `BITBUCKET_TOKEN` (an API token
+with `read:repository:bitbucket` and `read:pipeline:bitbucket`), and the sandbox must allow
+`api.bitbucket.org`. Set `DEFAULT_WORKSPACE` in the installed copy (or export `BITBUCKET_WORKSPACE`)
+and install it with `--company-bin`:
+
+```
+mkdir -p company-bin/<co> && sed 's/^DEFAULT_WORKSPACE=.*/DEFAULT_WORKSPACE="<workspace>"/' lib/bb-pipelines > company-bin/<co>/bb-pipelines
+echo '{"<co>": [["BITBUCKET_EMAIL", "bitbucket-user"], ["BITBUCKET_USERNAME", "bitbucket-username"]]}' > exports.json
+python3 scripts/session-fixes.py --company-bin company-bin --envrc-exports exports.json   # dry run first
+```
 
 The policy file has the same shape as `ci_jobs`:
 `{"<co>": {"no_prompt_repos": ["apps/*"], "prompt_repos": ["*infra*", "*gitops*"]}}`.

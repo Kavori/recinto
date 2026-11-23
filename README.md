@@ -247,6 +247,7 @@ docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
 docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
 lib/kubectl-ro.in          kubectl-ro wrapper template
+lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 examples/companies.example.json

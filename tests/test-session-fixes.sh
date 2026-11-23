@@ -14,7 +14,7 @@ chk() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad
 
 mkdir -p "$T/real"; ln -s "$T/real" "$T/home"   # HOME behind a symlink, like /var -> /private/var on macOS
 export HOME="$T/home" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
-unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GITLAB_TOKEN COMPANY_ISOLATION_ID CLAUDE_COMPANY_SETTINGS || true
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GITLAB_TOKEN BITBUCKET_TOKEN BITBUCKET_EMAIL BITBUCKET_USERNAME BITBUCKET_WORKSPACE COMPANY_ISOLATION_ID CLAUDE_COMPANY_SETTINGS || true
 P="$HOME/Documents/projects.nosync"; K="$P/acme"; C="$K/globex"; B="$K/initech"; CI="$P/umbrella"; PE="$P/personal"; HO="$P/hooli"
 G="$HOME/.config/git/company"
 mkdir -p "$HOME/.claude" "$G" "$HOME/elsewhere" "$HOME/orca/workspaces/sdk.js"
@@ -175,7 +175,7 @@ out2="$(APPLY=1 python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&
 chk "second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$out2"
 
 echo "[launcher per company]"
-mkdir -p "$HOME/bin"; printf '#!/bin/sh\nenv | grep -E "^(GIT_CONFIG_(COUNT|KEY_|VALUE_)|CLAUDE_COMPANY=|GH_CONFIG_DIR=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
+mkdir -p "$HOME/bin"; printf '#!/bin/sh\nenv | grep -E "^(GIT_CONFIG_(COUNT|KEY_|VALUE_)|CLAUDE_COMPANY=|GH_CONFIG_DIR=|PATH=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
 sess() { zsh -c "export PATH='$HOME/bin:$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$1' claude"; }
 for co in umbrella acme initech globex; do
   s="$(jq -r --arg c "$co" '.companies[$c].settings' "$MAP")"
@@ -231,6 +231,77 @@ X"
 APPLY=1 python3 "$S" rollback "$ts" >/dev/null 2>&1
 chk "rollback restores every file and removes the hook" test "$(snap)" = "$orig"
 chk "rollback removes backups" test -z "$(find "$HOME" -name '*.bak-sessfix-*')"
+
+echo "[round 3: company tools, .envrc exports, orca runtime file]"
+printf 'E="$HOME/.company-env/hooli"\n[ -f "$E/bitbucket-token" ] && export BITBUCKET_TOKEN="$(cat "$E/bitbucket-token")"\n# tail comment\n' > "$HO/.envrc"
+kenv="$(cksum < "$K/.envrc")"
+printf '{"hooli":[["BITBUCKET_EMAIL","bitbucket-user"],["BITBUCKET_USERNAME","bitbucket-username"]]}\n' > "$T/ex.json"
+mkdir -p "$T/company-bin/hooli"; sed 's/^DEFAULT_WORKSPACE=.*/DEFAULT_WORKSPACE="acme-ws"/' "$R/lib/bb-pipelines" > "$T/company-bin/hooli/bb-pipelines"
+O3=(--company-bin "$T/company-bin" --envrc-exports "$T/ex.json" --orca-runtime-read)
+chk "dry run without the flag: orca file not opened" sh -c "python3 '$S' | grep -q 'not opened (no --orca-runtime-read)'"
+o3="$(python3 "$S" "${O3[@]}" 2>&1)"
+chk "round 3 dry run writes nothing" test "$(snap)" = "$orig"
+chk "round 3 dry run warns the Read tool stays blocked" grep -q 'Read tool stays blocked' <<<"$o3"
+before3="$(snap)"; envrc0="$(cat "$HO/.envrc")"
+o3="$(APPLY=1 python3 "$S" "${O3[@]}" 2>&1)"
+ts3="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o3")"
+chk "round 3 apply prints rollback ts" test -n "$ts3"
+BB="$HOME/.claude/company-bin/hooli/bb-pipelines"
+chk "bb-pipelines installed for hooli, executable" test -x "$BB"
+chk "no company-bin for companies without tools" test ! -e "$HOME/.claude/company-bin/acme"
+chk "launcher: zsh -n after company-bin block" zsh -n "$L"
+chk "hooli session PATH starts with its company-bin" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^PATH=$HOME/.claude/company-bin/hooli:'"
+chk "acme session PATH has no company-bin" sh -c "! zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude\" | grep -q 'company-bin'"
+chk "calling shell PATH unchanged" sh -c "! zsh -c \"source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude >/dev/null 2>&1; echo \\\$PATH\" | grep -q company-bin"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: Edit deny on company-bin" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)")]|length')" = 1
+  chk "$co: orca runtime file readable (allowRead, one file)" test "$(cfg "$f" '[.sandbox.filesystem.allowRead[]|select(test("Application Support/orca"))]')" = '["~/Library/Application Support/orca/orca-runtime.json"]'
+  chk "$co: orca runtime file write and Edit denied" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/Library/Application Support/orca/orca-runtime.json")), (.permissions.deny[]|select(.=="Edit(~/Library/Application Support/orca/orca-runtime.json)"))]|length')" = 2
+done
+chk "user: orca folder denyRead and Read deny kept" test "$(cfg "$U" '[(.sandbox.filesystem.denyRead[]|select(.=="~/Library/Application Support/orca")), (.permissions.deny[]|select(.=="Read(~/Library/Application Support/orca/**)"))]|length')" = 2
+chk "hooli .envrc: BITBUCKET_EMAIL and BITBUCKET_USERNAME once each" test "$(grep -c 'export BITBUCKET_EMAIL=\|export BITBUCKET_USERNAME=' "$HO/.envrc")" = 2
+chk "hooli .envrc: exports placed after the token line, comment kept last" test "$(sed -n '3p;5p' "$HO/.envrc" | tr '\n' '|')" = '[ -f "$E/bitbucket-user" ] && export BITBUCKET_EMAIL="$(cat "$E/bitbucket-user")"|# tail comment|'
+chk "acme .envrc unchanged" test "$(cksum < "$K/.envrc")" = "$kenv"
+chk "envrc without files: nothing exported" test -z "$(bash -c "source '$HO/.envrc'; echo \${BITBUCKET_EMAIL:-}\${BITBUCKET_USERNAME:-}")"
+printf 'me@example.com' > "$HOME/.company-env/hooli/bitbucket-user"
+chk "envrc with bitbucket-user: BITBUCKET_EMAIL set, username unset" test "$(bash -c "source '$HO/.envrc'; echo \${BITBUCKET_EMAIL:-}/\${BITBUCKET_USERNAME:-}")" = "me@example.com/"
+rm -f "$HOME/.company-env/hooli/bitbucket-user"
+chk "round 3 second run: 0 changes" sh -c "python3 '$S' $(printf "'%s' " "${O3[@]}") | grep -q '^0 change(s)'"
+APPLY=1 python3 "$S" rollback "$ts3" >/dev/null 2>&1
+chk "round 3 rollback restores settings, launcher, map" test "$(snap)" = "$before3"
+chk "round 3 rollback restores .envrc" test "$(cat "$HO/.envrc")" = "$envrc0"
+chk "round 3 rollback removes the installed tool" test ! -e "$BB"
+
+echo "[bb-pipelines (fake curl)]"
+BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
+cat > "$FC/curl" <<'X'
+#!/bin/bash
+printf '%s\n' "$@" > "$FAKE_ARGS"
+for a in "$@"; do case "$a" in /dev/fd/*) cat "$a" > "$FAKE_CFG";; esac; done
+url="${*: -1}"
+case "$url" in
+  *"/pipelines/?sort"*) echo '{"values":[{"build_number":42,"uuid":"{aa-1}","state":{"name":"COMPLETED","result":{"name":"FAILED"}},"target":{"ref_name":"main"},"created_on":"2026-11-23T10:00:00.000Z","duration_in_seconds":61}]}';;
+  *"/steps/?"*) echo '{"values":[{"name":"build","uuid":"{5e-1}","state":{"name":"COMPLETED","result":{"name":"SUCCESSFUL"}}},{"name":"test","uuid":"{5e-2}","state":{"name":"COMPLETED","result":{"name":"FAILED"}}}]}';;
+  *"/log") echo "LOG $url";;
+esac
+X
+chmod 755 "$FC/curl"
+bb() { PATH="$FC:$PATH" FAKE_ARGS="$T/bbargs" FAKE_CFG="$T/bbcfg" BITBUCKET_TOKEN=tok-SECRET BITBUCKET_EMAIL=me@example.com "$BBS" "$@"; }
+chk "bb-pipelines: shellcheck" shellcheck "$BBS"
+chk "bb-pipelines: lists builds" sh -c "$(declare -f bb); FC='$FC' T='$T' BBS='$BBS'; bb payments 5 | grep -q '^#42	COMPLETED	FAILED	main'"
+chk "bb-pipelines: GET to acme-ws, n in the URL" sh -c "grep -qx GET '$T/bbargs' && tail -1 '$T/bbargs' | grep -qx 'https://api.bitbucket.org/2.0/repositories/acme-ws/payments/pipelines/?sort=-created_on&pagelen=5'"
+chk "bb-pipelines: token not on the command line, only in the fd config" sh -c "! grep -q SECRET '$T/bbargs' && grep -q 'user = \"me@example.com:tok-SECRET\"' '$T/bbcfg'"
+chk "bb-pipelines: log picks the failed step" sh -c "$(declare -f bb); FC='$FC' T='$T' BBS='$BBS'; bb payments log 42 | grep -q 'steps/%7B5e-2%7D/log$'"
+for bad in "payments -X" "payments --request POST" "x/y" "payments 0" "payments 101" "payments delete 4" "payments log 42 x"; do
+  # shellcheck disable=SC2086
+  chk "bb-pipelines refuses: $bad" sh -c "$(declare -f bb); FC='$FC' T='$T' BBS='$BBS'; ! bb $bad"
+done
+chk "bb-pipelines: missing email explains the file" sh -c "BITBUCKET_TOKEN=x '$BBS' r 2>&1 | grep -q 'bitbucket-user'"
+
+
+echo "[bb-pipelines without a workspace]"
+chk "generic bb-pipelines asks for a workspace" sh -c "BITBUCKET_TOKEN=x BITBUCKET_EMAIL=y '$R/lib/bb-pipelines' r 2>&1 | grep -q 'no workspace'"
 
 echo "result: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

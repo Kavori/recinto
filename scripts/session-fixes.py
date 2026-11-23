@@ -38,6 +38,17 @@ What it does (each part is idempotent; a second run reports 0 changes):
      other company's gitconfig claims the org. Otherwise it is reported as pending.
      SSH remotes of every company are listed with their status.
 
+  10. --company-bin DIR: DIR/<co>/<tool> files are installed in ~/.claude/company-bin/<co>/ (sessions
+     can read and run them, not change them: Edit(~/.claude/company-bin/**) deny in every company),
+     and the launcher puts that folder first on PATH for the company's sessions.
+  11. --envrc-exports FILE ({"<co>": [["VAR", "file"], ...]}): the company .envrc exports VAR from
+     ~/.company-env/<co>/<file> only when that file exists. Changed .envrc files are re-allowed with
+     `direnv allow` (also on rollback).
+  12. --orca-runtime-read (off by default): the Orca runtime file (--orca-file) becomes readable in
+     every company's sandbox (allowRead for that one file; write and Edit denied). The rest of the
+     folder stays denied. The user-level Read(...) deny for the folder is left as it is, so the
+     Read tool stays blocked there; Bash can read the file.
+
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
 """
@@ -78,6 +89,9 @@ if [ -n "$co" ] && [ "$co" != personal ]; then
 fi
 """
 GH_ANCHOR = '  command claude "${extra[@]}" "$@"\n'
+BIN_BLOCK = ("  # company tools (~/.claude/company-bin/<co>, read-only for sessions) first on PATH\n"
+             "  [[ -d \"$HOME/.claude/company-bin/$co\" ]] && local -x PATH=\"$HOME/.claude/company-bin/$co:$PATH\"\n")
+ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
 HOSTS = {"github.com": ("GH_TOKEN", "x-access-token", "gh-token"),
          "gitlab.com": ("GITLAB_TOKEN", "oauth2", "gitlab-token"),
          "bitbucket.org": ("BITBUCKET_TOKEN", "x-bitbucket-api-token-auth", "bitbucket-token")}
@@ -260,6 +274,11 @@ def main():
     ap.add_argument("--https-orgs", help='JSON {"<co>": {"github.com": ["Org", ...]}}')
     ap.add_argument("--env-dir", default=os.path.join(HOME, ".company-env"))
     ap.add_argument("--gh-dir-root", default=os.path.join(HOME, ".cache/gh-company"))
+    ap.add_argument("--company-bin", help="folder with <co>/<tool> files to install for each company")
+    ap.add_argument("--bin-root", default=os.path.join(HOME, ".claude/company-bin"))
+    ap.add_argument("--envrc-exports", help='JSON {"<co>": [["VAR", "file in ~/.company-env/<co>"], ...]}')
+    ap.add_argument("--orca-runtime-read", action="store_true", help="let company sessions read the Orca runtime file")
+    ap.add_argument("--orca-file", default=ORCA_FILE)
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
         ap.add_argument(f"--no-{part}", action="store_true")
     a = ap.parse_args()
@@ -277,6 +296,8 @@ def main():
                 if apply:
                     shutil.copy2(b, t)
                     os.remove(b)
+                    if os.path.basename(t) == ".envrc" and shutil.which("direnv"):
+                        subprocess.run(["direnv", "allow", t], capture_output=True)
             else:
                 say(f"- remove {tilde(t)} (new file)")
                 if apply and os.path.exists(t):
@@ -469,6 +490,15 @@ def main():
         if not a.no_gh_dir:
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["allowWrite"] = addu(fs.get("allowWrite"), [tilde(os.path.join(a.gh_dir_root, co))])
+        if a.company_bin:
+            pm = ns.setdefault("permissions", {})
+            pm["deny"] = addu(pm.get("deny"), [f"Edit({tilde(a.bin_root)}/**)"])
+        if a.orca_runtime_read:
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["allowRead"] = addu(fs.get("allowRead"), [a.orca_file])
+            fs["denyWrite"] = addu(fs.get("denyWrite"), [a.orca_file])
+            pm = ns.setdefault("permissions", {})
+            pm["deny"] = addu(pm.get("deny"), [f"Edit({a.orca_file})"])
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
     # ---- gh config folders -------------------------------------------------------------------
@@ -558,8 +588,56 @@ def main():
                       f'[credential "https://{h}/{org}/"]\n\thelper = !~/.config/git/company/token-helper.sh {var} {user}\n')
             plan.stage(gcf, t)
 
+    # ---- company tools -------------------------------------------------------------------------
+    bins = {}
+    if a.company_bin:
+        for co in sel:
+            src = os.path.join(a.company_bin, co)
+            if os.path.isdir(src):
+                for f in sorted(os.listdir(src)):
+                    if os.path.isfile(os.path.join(src, f)):
+                        bins.setdefault(co, []).append(f)
+                        plan.stage(os.path.join(a.bin_root, co, f), open(os.path.join(src, f)).read(), 0o755)
+
+    # ---- .envrc exports ------------------------------------------------------------------------
+    envrcs = []
+    if a.envrc_exports:
+        import re
+        ex = load(a.envrc_exports)
+        for co, pairs in ex.items():
+            if co not in comps:
+                die(f"--envrc-exports names {co}, which is not in the map")
+            if co not in sel:
+                continue
+            cdir = os.path.dirname(os.path.dirname(exp(comps[co].get("settings", ""))))
+            ef = os.path.join(cdir, ".envrc")
+            if not os.path.isfile(ef):
+                warn.append(f"{co}: no {tilde(ef)}; exports not added")
+                continue
+            t = open(ef).read()
+            if not re.search(r'^E="\$HOME/\.company-env/' + re.escape(co) + '"', t, re.M):
+                warn.append(f"{co}: {tilde(ef)} does not set E=\"$HOME/.company-env/{co}\"; exports not added")
+                continue
+            for var, fn in pairs:
+                if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", var) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", fn):
+                    die(f"--envrc-exports {co}: bad entry {var} {fn}")
+                if re.search(r"\bexport " + var + "=", t):
+                    continue
+                line = f'[ -f "$E/{fn}" ] && export {var}="$(cat "$E/{fn}")"\n'
+                lines = t.splitlines(True)
+                last = max([i for i, l in enumerate(lines) if l.startswith('[ -f "$E/')], default=None)
+                if last is None:
+                    t = t + ("" if t.endswith("\n") else "\n") + line
+                else:
+                    lines.insert(last + 1, line)
+                    t = "".join(lines)
+            before = len(plan.changes)
+            plan.stage(ef, t)
+            if len(plan.changes) > before:
+                envrcs.append(ef)
+
     # ---- launcher --------------------------------------------------------------------------
-    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate):
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -576,6 +654,10 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
+            if a.company_bin and "company-bin/$co" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
             plan.stage(a.launcher, t)
 
     # ---- SessionStart preamble gate -----------------------------------------------------------
@@ -624,6 +706,20 @@ def main():
     say("[committed repo Write(...) denies mirrored at company level (repo files unchanged)]")
     for l in mirror_report or ["  none"]:
         say(l)
+    say("[company tools]")
+    for co in sel:
+        if bins.get(co):
+            say(f"  {co}: {', '.join(bins[co])} in {tilde(os.path.join(a.bin_root, co))} (on the session PATH)")
+    if not bins:
+        say("  none")
+    say("[orca runtime file]")
+    if a.orca_runtime_read:
+        say(f"  readable in company sessions: {a.orca_file} (one file; write and Edit denied)")
+        if any(x.startswith("Read(") and a.orca_file.startswith(x[5:-1].rstrip("*").rstrip("/") + "/")
+               for x in (us.get("permissions", {}).get("deny", []) or [])):
+            warn.append("user permissions deny Read() on the Orca folder; the Read tool stays blocked for the runtime file (Bash can read it)")
+    else:
+        say("  not opened (no --orca-runtime-read)")
     say("[SSH remotes]")
     for l in ssh_report or ["  none"]:
         say(l)
@@ -636,6 +732,12 @@ def main():
             os.makedirs(a.manifest_dir, exist_ok=True)
             with open(os.path.join(a.manifest_dir, f"{ts}.json"), "w") as f:
                 f.write(dump(plan.manifest))
+            for ef in envrcs:
+                if shutil.which("direnv"):
+                    r = subprocess.run(["direnv", "allow", ef], capture_output=True, text=True)
+                    say(f"direnv allow {tilde(ef)}: {'ok' if r.returncode == 0 else 'FAILED ' + r.stderr.strip()}")
+                else:
+                    say(f"direnv not found; run: direnv allow {tilde(ef)}")
             say(f"applied ({len(plan.changes)} change(s)). rollback: APPLY=1 python3 {sys.argv[0]} rollback {ts}")
             say("next: restart each company's Claude sessions (new terminal, cd to the company folder, claude)")
         else:

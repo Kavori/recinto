@@ -1,0 +1,86 @@
+#!/bin/bash
+# bb-pipelines: read-only view of Bitbucket Cloud Pipelines. Only GET requests are sent.
+#   bb-pipelines <repo> [n]                    last n pipelines (default 10, max 100)
+#   bb-pipelines <repo> steps <build>          steps of one pipeline (build number or {uuid})
+#   bb-pipelines <repo> log <build> [step]     log of a step (default: first failed step, else the last)
+# Auth from the env: BITBUCKET_EMAIL (Atlassian account email) and BITBUCKET_TOKEN (API token with
+# read:repository:bitbucket and read:pipeline:bitbucket). Workspace: BITBUCKET_WORKSPACE or the default.
+set -euo pipefail
+DEFAULT_WORKSPACE=""   # set when installing for one company, or export BITBUCKET_WORKSPACE
+WS="${BITBUCKET_WORKSPACE:-$DEFAULT_WORKSPACE}"
+API="https://api.bitbucket.org/2.0"
+
+die() { echo "bb-pipelines: $*" >&2; exit 2; }
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+for x in "$@"; do
+  case "$x" in
+    -h|--help) usage ;;
+    -*) die "only reads are supported; option $x refused" ;;
+  esac
+done
+[ $# -ge 1 ] || usage
+repo="$1"; shift
+[[ "$repo" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad repository name: $repo"
+[ -n "$WS" ] || die "no workspace: set BITBUCKET_WORKSPACE or DEFAULT_WORKSPACE in this script"
+[[ "$WS" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad workspace: $WS"
+[ -n "${BITBUCKET_TOKEN:-}" ] || die "BITBUCKET_TOKEN is not set (file ~/.company-env/<company>/bitbucket-token)"
+[ -n "${BITBUCKET_EMAIL:-}" ] || die "BITBUCKET_EMAIL is not set (file ~/.company-env/<company>/bitbucket-user, the Atlassian account email)"
+command -v jq >/dev/null || die "jq is required"
+base="$API/repositories/$WS/$repo/pipelines"
+
+# GET only. The credentials go to curl on a config file descriptor, never on the command line.
+# Redirects (step logs) are followed without sending the credentials to the other host.
+get() {
+  local accept="$1" url="$2"
+  curl --silent --show-error --fail --proto '=https' --proto-redir '=https' --location --max-redirs 3 \
+    --request GET --header "Accept: $accept" \
+    --config <(printf 'user = "%s:%s"\n' "$BITBUCKET_EMAIL" "$BITBUCKET_TOKEN") -- "$url"
+}
+enc() { local u="$1"; u="${u//\{/%7B}"; printf '%s' "${u//\}/%7D}"; }
+
+uuid_of() {  # build number or {uuid} -> {uuid}
+  local b="$1"
+  if [[ "$b" =~ ^\{[0-9a-fA-F-]+\}$ ]]; then printf '%s' "$b"; return; fi
+  [[ "$b" =~ ^[0-9]+$ ]] || die "build must be a number or a {uuid}: $b"
+  local u
+  u="$(get application/json "$base/?sort=-created_on&pagelen=100" \
+       | jq -r --argjson n "$b" '.values[] | select(.build_number == $n) | .uuid' | head -1)"
+  [ -n "$u" ] || die "build #$b not found in the last 100 pipelines of $WS/$repo"
+  printf '%s' "$u"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  ""|[0-9]*)
+    n="${cmd:-10}"
+    if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt 100 ]; then die "n must be 1..100"; fi
+    [ $# -le 1 ] || usage
+    printf 'build\tstate\tresult\tref\tcreated (UTC)\tduration\n'
+    get application/json "$base/?sort=-created_on&pagelen=$n" | jq -r '.values[] | [
+        "#\(.build_number)", .state.name, (.state.result.name // .state.stage.name // "-"),
+        (.target.ref_name // (.target.commit.hash // "-")[0:12]), (.created_on // "-")[0:19],
+        "\(.duration_in_seconds // 0)s"] | @tsv'
+    ;;
+  steps)
+    [ $# -eq 2 ] || usage
+    u="$(uuid_of "$2")"
+    printf 'step\tstate\tresult\tduration\tuuid\n'
+    get application/json "$base/$(enc "$u")/steps/?pagelen=100" | jq -r '.values[] | [
+        (.name // "-"), .state.name, (.state.result.name // "-"), "\(.duration_in_seconds // 0)s", .uuid] | @tsv'
+    ;;
+  log)
+    if [ $# -lt 2 ] || [ $# -gt 3 ]; then usage; fi
+    u="$(uuid_of "$2")"
+    s="${3:-}"
+    if [ -z "$s" ]; then
+      s="$(get application/json "$base/$(enc "$u")/steps/?pagelen=100" | jq -r '
+           ([.values[] | select(.state.result.name == "FAILED" or .state.result.name == "ERROR")][0].uuid)
+           // (.values[-1].uuid // empty)')"
+      [ -n "$s" ] || die "no steps"
+    fi
+    [[ "$s" =~ ^\{[0-9a-fA-F-]+\}$ ]] || die "step must be a {uuid} (see: bb-pipelines $repo steps $2)"
+    get '*/*' "$base/$(enc "$u")/steps/$(enc "$s")/log"
+    ;;
+  *) usage ;;
+esac
