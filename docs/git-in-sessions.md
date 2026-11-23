@@ -195,6 +195,29 @@ What it changes, and nothing else:
   `--log-failed` and `--job <id> --log`. Job logs fetched with `gh api .../jobs/<id>/logs` redirect to
   `*.blob.core.windows.net`, which stays closed.
 
+- `--worktree-git`: session-only git defaults in the launcher (`GIT_CONFIG_COUNT`):
+  `branch.autoSetupMerge=false` and `push.default=current`. With `.git/config` read-only, git can't
+  record an upstream, so `git worktree add -b x origin/y` (exit 255) and `git checkout -b x origin/y`
+  used to fail. Now they create the branch without one, and `git push` pushes it under the same name.
+  `git push -u` still pushes and exits 0. It only warns that it can't record the upstream.
+  `git branch -u` and `--track` still fail. Use `git pull origin <branch>` for pulls.
+  The per-worktree `.git/worktrees/<n>/config.worktree` denyWrite is kept only in repositories
+  with `extensions.worktreeConfig` on. Without that setting git never reads those files, and a
+  session can't turn it on because extensions are read only from the locked `.git/config`. Stale
+  entries are removed, since they blocked `git worktree prune` and re-adding that name. The Edit
+  denies and `.git/config`, `.git/hooks`, `.git/modules` and `.git/config.worktree` stay as they are.
+
+**Built-in Claude Code sandbox limits (same in every company, not set by these settings):**
+- No writes under `.claude/skills`, `.claude/agents` or `.claude/commands` in the project. A
+  write-mode `crisol-sync` must run outside the session. `crisol-sync --check` works.
+- A new entry under `.git/worktrees/` can't be created once the repository has a worktree, so
+  `git worktree add` fails there with "could not create directory of .git/worktrees/<n>".
+  Use `orca-session create` (it runs outside the sandbox, own company only, and asks each time),
+  or add the worktree outside the session. `git worktree prune` works.
+- Crisol `state.json` denies committed in a repository's `.claude/settings.json` also become
+  sandbox denies, so `crisol-state` can't write. Remove them in the repository. Crisol's
+  `guard-artifacts.sh` hook still blocks direct Edit/Write of `state.json`.
+
 - `--orca-helper`: installs `lib/orca-session.in` as `~/.claude/company-bin/<co>/orca-session` (mode 555)
   for every company; see below. `--helper-python` (default `/usr/bin/python3`) and `--orca-cli`
   (default `/Applications/Orca.app/Contents/Resources/bin/orca`) are written into each copy.

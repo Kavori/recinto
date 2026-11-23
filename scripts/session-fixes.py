@@ -65,6 +65,18 @@ What it does (each part is idempotent; a second run reports 0 changes):
      302 to results-receiver.actions.githubusercontent.com). Job logs fetched with `gh api
      .../jobs/<id>/logs` go to *.blob.core.windows.net, which stays closed.
 
+  15. --worktree-git: git worktree add / prune and new branches work in sessions while .git/config,
+     hooks and modules stay locked. The launcher adds two session-only git settings
+     (GIT_CONFIG_COUNT): branch.autoSetupMerge=false, so `git worktree add -b x origin/y` and
+     `git checkout -b x origin/y` don't fail trying to record an upstream in .git/config, and
+     push.default=current, so `git push` pushes the current branch to the same name without a
+     recorded upstream (`push -u` still pushes and only warns that it can't record it; `branch -u`
+     and `--track` still fail). The per-worktree .git/worktrees/<n>/config.worktree denyWrite is
+     kept only in repositories with extensions.worktreeConfig on: without it git never reads those
+     files (extensions are read only from the locked .git/config), and a stale entry blocks
+     `git worktree prune` and re-adding a worktree of that name. Existing entries for other
+     repositories, and for worktrees that no longer exist, are removed.
+
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
 """
@@ -117,6 +129,12 @@ BIN_BLOCK = ("  # company tools (~/.claude/company-bin/<co>, read-only for sessi
 ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
 ORCA_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
 GH_LOG_HOSTS = ["results-receiver.actions.githubusercontent.com"]
+GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only in sessions, so new branches record no\n"
+                      "  # upstream (worktree add -b / checkout -b from origin/x would fail) and git push pushes the\n"
+                      "  # current branch to the same name\n"
+                      "  local gd=\"${GIT_CONFIG_COUNT:-0}\"\n"
+                      "  local -x GIT_CONFIG_COUNT=$((gd + 2)) \"GIT_CONFIG_KEY_$gd=branch.autoSetupMerge\" \"GIT_CONFIG_VALUE_$gd=false\" \\\n"
+                      "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
 
 
 def helper_path(bin_root, co):
@@ -316,6 +334,8 @@ def main():
     ap.add_argument("--orca-file", default=ORCA_FILE)
     ap.add_argument("--orca-helper", action="store_true", help="install orca-session for every company")
     ap.add_argument("--gh-actions-logs", action="store_true", help="allow the GitHub Actions log host where github.com is allowed")
+    ap.add_argument("--worktree-git", action="store_true",
+                    help="session git defaults for branches without upstream; config.worktree deny only with extensions.worktreeConfig")
     ap.add_argument("--orca-cli", default=ORCA_CLI)
     ap.add_argument("--helper-python", default="/usr/bin/python3")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
@@ -482,17 +502,26 @@ def main():
         if not a.no_git_write:
             skip = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
             gds = find_git_dirs(roots[co], skip)
-            aw, dw = [], []
+            aw, dw, drop = [], [], set()
             for g in gds:
                 tg = tilde(g)
                 aw.append(tg)
                 dw += [f"{tg}/hooks", f"{tg}/config", f"{tg}/config.worktree", f"{tg}/modules"]
                 cfgs = [os.path.join(g, "config"), os.path.join(g, "config.worktree")]
+                wtc = any(v.lower() in ("true", "yes", "on", "1") for _, v in git_cfg(cfgs[0], r"^extensions\.worktreeconfig$"))
                 wt = os.path.join(g, "worktrees")
-                for w in sorted(os.listdir(wt)) if os.path.isdir(wt) else []:
-                    if os.path.isdir(os.path.join(wt, w)):
+                live = [w for w in sorted(os.listdir(wt)) if os.path.isdir(os.path.join(wt, w))] if os.path.isdir(wt) else []
+                for w in live:
+                    if wtc or not a.worktree_git:
                         dw.append(f"{tg}/worktrees/{w}/config.worktree")
-                        cfgs.append(os.path.join(wt, w, "config.worktree"))
+                    cfgs.append(os.path.join(wt, w, "config.worktree"))
+                if a.worktree_git:
+                    pre = f"{tg}/worktrees/"
+                    for x in (ns.get("sandbox", {}).get("filesystem", {}).get("denyWrite") or []):
+                        n = x[len(pre):-len("/config.worktree")] if x.startswith(pre) and x.endswith("/config.worktree") else None
+                        if n and "/" not in n and (not wtc or n not in live):
+                            drop.add(x)
+                    wt_report.append((co, tilde(os.path.dirname(g)), wtc, len(live)))
                 for f in cfgs:
                     for k, v in git_cfg(f, r"^core\.hookspath$", r"^include\.path$", r"^includeif\..*\.path$"):
                         top = os.path.dirname(g)
@@ -521,6 +550,9 @@ def main():
                             warn.append(f"{co}: {what}: outside every company folder (not writable by sessions)")
             repo_report.append((co, len(gds)))
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            if drop:
+                fs["denyWrite"] = [x for x in fs.get("denyWrite") or [] if x not in drop]
+                wt_dropped.extend((co, x) for x in sorted(drop))
             if aw:
                 fs["allowWrite"] = addu(fs.get("allowWrite"), aw)
                 fs["denyWrite"] = addu(fs.get("denyWrite"), dw)
@@ -721,7 +753,7 @@ def main():
                 envrcs.append(ef)
 
     # ---- launcher --------------------------------------------------------------------------
-    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper:
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.worktree_git:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -734,6 +766,10 @@ def main():
                 if t.count(BLOCK) != 1:
                     die("launcher layout unexpected (company git config block not found once)")
                 t = t.replace(BLOCK, BLOCK + SESSION_BLOCK, 1)
+            if a.worktree_git and "branch.autoSetupMerge" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, GIT_DEFAULTS_BLOCK + GH_ANCHOR, 1)
             if not a.no_preamble_gate and "CLAUDE_COMPANY=" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
@@ -813,6 +849,18 @@ def main():
         say(f"  {', '.join(GH_LOG_HOSTS)} for: {', '.join(gh_log_report) or 'no company allows github.com'}")
     else:
         say("  not added (no --gh-actions-logs)")
+    say("[worktree git]")
+    if a.worktree_git:
+        say("  sessions: branch.autoSetupMerge=false, push.default=current (launcher, GIT_CONFIG_COUNT)")
+        for co, r, wtc, n in wt_report:
+            if wtc:
+                say(f"  {co}: {r}: extensions.worktreeConfig on; config.worktree of its {n} worktree(s) stays denied")
+        for co, x in wt_dropped:
+            say(f"  {co}: dropped denyWrite {x}")
+        if not wt_dropped:
+            say("  no config.worktree denyWrite dropped")
+    else:
+        say("  not changed (no --worktree-git)")
     say("[orca helper]")
     for co, h in helpers:
         say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
@@ -865,6 +913,7 @@ def repo_settings_files(roots_, skip):
 
 
 plan_extra, pending, fixes_report, mirror_report, gh_log_report = {}, {}, [], [], []
+wt_report, wt_dropped = [], []
 
 if __name__ == "__main__":
     main()

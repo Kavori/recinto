@@ -524,6 +524,51 @@ chk "round 6 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPL
 APPLY=1 python3 "$S" rollback "$ts6" >/dev/null 2>&1
 chk "round 6 rollback restores everything" test "$(snap)" = "$before6"
 
+echo "[round 7: worktree add/prune and branches without upstream (--worktree-git)]"
+TB="$PE/hobby/repos/backend-go"; HJ="$CI/platform/repos/sdk.js"
+git -C "$TB" worktree add -q "$PE/hobby/worktrees/tb/live1" -b live1
+APPLY=1 python3 "$S" >/dev/null 2>&1
+chk "without --worktree-git: live worktree's config.worktree denied (old rule)" test "$(cfg "$PS" '[.sandbox.filesystem.denyWrite[]|select(test("backend-go/.git/worktrees/live1/config.worktree$"))]|length')" = 1
+jq '.sandbox.filesystem.denyWrite += ["~/Documents/projects.nosync/personal/hobby/repos/backend-go/.git/worktrees/gone/config.worktree"]' "$PS" > "$T/p" && mv "$T/p" "$PS"
+jq '.sandbox.filesystem.denyWrite += ["~/Documents/projects.nosync/umbrella/platform/repos/sdk.js/.git/worktrees/gone/config.worktree"]' "$CS" > "$T/c" && mv "$T/c" "$CS"
+before7="$(snap)"
+o7="$(python3 "$S" --worktree-git 2>&1)"
+chk "round 7 dry run writes nothing" test "$(snap)" = "$before7"
+chk "dry run reports dropped entries" grep -q 'dropped denyWrite ~/Documents/projects.nosync/personal/hobby/repos/backend-go/.git/worktrees/gone/config.worktree' <<<"$o7"
+o7="$(APPLY=1 python3 "$S" --worktree-git 2>&1)"
+ts7="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o7")"
+chk "round 7 apply prints rollback ts" test -n "$ts7"
+chk "worktreeConfig off (backend-go): no worktrees/*/config.worktree denyWrite (live and stale gone)" test "$(cfg "$PS" '[.sandbox.filesystem.denyWrite[]|select(test("backend-go/.git/worktrees/"))]|length')" = 0
+for x in hooks config config.worktree modules; do
+  chk "backend-go .git/$x still denied" test "$(jq --arg x "hobby/repos/backend-go/.git/$x" '[.sandbox.filesystem.denyWrite[]|select(endswith($x))]|length' "$PS")" = 1
+done
+chk "worktreeConfig on (sdk.js): live w1 and w2 config.worktree still denied" test "$(cfg "$CS" '[.sandbox.filesystem.denyWrite[]|select(test("sdk.js/.git/worktrees/w[12]/config.worktree$"))]|length')" = 2
+chk "worktreeConfig on (sdk.js): stale 'gone' entry dropped" test "$(cfg "$CS" '[.sandbox.filesystem.denyWrite[]|select(test("sdk.js/.git/worktrees/gone/"))]|length')" = 0
+chk "report names sdk.js as worktreeConfig on" grep -q 'sdk.js: extensions.worktreeConfig on; config.worktree of its 2 worktree(s) stays denied' <<<"$o7"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: Edit denies for .git config, hooks, modules, worktree config kept" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(**/.git/config)" or .=="Edit(**/.git/hooks/**)" or .=="Edit(**/.git/modules/**)" or .=="Edit(**/.git/worktrees/*/config.worktree)")]|length')" = 4
+  chk "$co: no state.json deny added" test "$(cfg "$f" '[.. | strings | select(test("state.json"))]|length')" = 0
+done
+chk "acme session: company gitconfig first, then branch.autoSetupMerge=false and push.default=current" test "$(sess "$KS" | grep -E '^GIT_CONFIG_(COUNT|KEY_|VALUE_)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=3|GIT_CONFIG_KEY_0=include.path|GIT_CONFIG_KEY_1=branch.autoSetupMerge|GIT_CONFIG_KEY_2=push.default|GIT_CONFIG_VALUE_0=$G/acme.gitconfig|GIT_CONFIG_VALUE_1=false|GIT_CONFIG_VALUE_2=current|"
+chk "hooli session (no gitconfig): only the two defaults" test "$(sess "$IS" | grep -E '^GIT_CONFIG_(COUNT|KEY_)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=2|GIT_CONFIG_KEY_0=branch.autoSetupMerge|GIT_CONFIG_KEY_1=push.default|"
+chk "calling shell keeps no GIT_CONFIG_* (round 7)" test -z "$(zsh -c "source '$L'; CLAUDE_COMPANY_SETTINGS='$CS' claude >/dev/null 2>&1; env | grep ^GIT_CONFIG_COUNT")"
+GD="GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=branch.autoSetupMerge GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=push.default GIT_CONFIG_VALUE_1=current"
+git -C "$TB" remote add origin https://github.com/someone/backend-go.git; git -C "$TB" update-ref refs/remotes/origin/main HEAD
+chmod a-w "$TB/.git/config"
+mkdir -p "$TB/.git/config.lock" 2>/dev/null   # a directory named config.lock makes every config write fail, like the sandbox
+# shellcheck disable=SC2086
+chk "config locked, defaults on: worktree add -b x origin/main works" env $GD git -C "$TB" worktree add -q "$PE/hobby/worktrees/tb/zz" -b zz origin/main
+chk "config locked, defaults off: worktree add -b y origin/main fails (the reported error)" sh -c "! git -C '$TB' worktree add -q '$PE/hobby/worktrees/tb/yy' -b yy origin/main 2>/dev/null"
+# shellcheck disable=SC2086
+chk "config locked: git worktree remove + prune work" sh -c "env $GD git -C '$TB' worktree remove --force '$PE/hobby/worktrees/tb/zz' && env $GD git -C '$TB' worktree prune && ! git -C '$TB' worktree list | grep -q '/zz '"
+rmdir "$TB/.git/config.lock"; chmod u+w "$TB/.git/config"; git -C "$TB" remote remove origin
+git -C "$TB" branch -D zz yy >/dev/null 2>&1
+chk "round 7 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPLY=1 python3 "$S" --worktree-git 2>&1)"
+APPLY=1 python3 "$S" rollback "$ts7" >/dev/null 2>&1
+chk "round 7 rollback restores everything" test "$(snap)" = "$before7"
+git -C "$TB" worktree remove --force "$PE/hobby/worktrees/tb/live1"; git -C "$TB" branch -D live1 >/dev/null 2>&1
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'
