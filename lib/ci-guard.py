@@ -14,6 +14,11 @@ gh workflow run, gh run rerun.
                                                 other verbs: no opinion (normal permission flow)
     - otherwise, or repo/company unknown     -> ask
 * Anything else in the command (pipes, ;, $( ), env prefixes, sh -c ...) -> ask.
+* Commands that start no CI work: no opinion when every glab/gh call found anywhere in them (loops,
+  quoted strings, $( ), literal sh -c scripts) is a known read (gh pr list/view/status/checks/diff,
+  gh run list/view/watch, glab mr list/view, glab ci list/view/status, ...), with a literal
+  subcommand. Still ask on eval, backticks, sh -c with a variable, a $VAR or $( ) in command
+  position, glab/gh passed to another program (xargs, env, find -exec, ...), or any other call.
 Deny and ask rules still apply on top (hook "allow" never beats a deny rule).
 
 Usage (settings.json hook): python3 ci-guard.py <company-map.json>
@@ -60,6 +65,112 @@ def ci_verb(words):
     else:
         if p in (("workflow", "run"), ("run", "rerun")):
             return tool, p[1]
+    return None
+
+
+READS = {
+    "gh": {("pr", "list"), ("pr", "view"), ("pr", "status"), ("pr", "checks"), ("pr", "diff"),
+           ("run", "list"), ("run", "view"), ("run", "watch"), ("repo", "view"), ("issue", "list"),
+           ("issue", "view"), ("issue", "status"), ("workflow", "list"), ("workflow", "view"),
+           ("release", "list"), ("release", "view"), ("auth", "status"), ("status",)},
+    "glab": {("mr", "list"), ("mr", "view"), ("mr", "diff"), ("ci", "list"), ("ci", "view"), ("ci", "status"),
+             ("ci", "get"), ("ci", "trace"), ("pipeline", "list"), ("pipeline", "status"), ("pipeline", "get"),
+             ("issue", "list"), ("issue", "view"), ("repo", "view"), ("auth", "status")},
+}
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "done", "fi"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)$")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+TOOL_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(glab|gh)($|[^A-Za-z0-9_.-])")
+
+
+def positionals(words, n=2):
+    pos, i = [], 1
+    while i < len(words) and len(pos) < n:
+        w = words[i]
+        if w in ("-R", "--repo"):
+            i += 2
+            continue
+        if not w.startswith("-"):
+            pos.append(w)
+        i += 1
+    return pos
+
+
+def is_read(words):
+    tool = os.path.basename(words[0])
+    pos = positionals(words)
+    if any("$" in w or "`" in w for w in pos) or any(w.startswith("$") for w in words[1:3]):
+        return False
+    return tuple(pos[:1]) in READS[tool] or tuple(pos) in READS[tool]
+
+
+def hidden(cmd, depth=0, strict=True):
+    """None when nothing in cmd can hide a glab/gh call and no call starts CI work, else why not.
+    strict: every glab/gh call must also be a known read (used for loops, quotes and $( ))."""
+    if depth > 3:
+        return "nested too deep"
+    if "`" in cmd:
+        return "backticks"
+    try:
+        lex = shlex.shlex(cmd.replace("\n", ";"), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return "could not parse"
+    segs, cur = [], []
+    for t in toks:
+        if t and set(t) <= set("&|;<>()"):
+            segs.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    segs.append(cur)
+
+    def inner(t):                                     # a quoted string or $( ) that may hold calls
+        if not TOOL_WORD.search(t):
+            return None
+        if re.search(r"\s|\$\(|;|&|\|", t):
+            return hidden(t.replace("$(", ";").replace(")", ";"), depth + 1, strict)
+        return f"{t} passed as an argument"
+
+    for s in segs:
+        i = 0
+        while i < len(s) and (s[i] in KEYWORDS or ASSIGN.match(s[i])):
+            if ASSIGN.match(s[i]):
+                r = inner(s[i].split("=", 1)[1])
+                if r:
+                    return r
+            i += 1
+        if i >= len(s):
+            continue
+        w, args = s[i], s[i + 1:]
+        base = os.path.basename(w)
+        if "$" in w:
+            return "a variable or $( ) in command position"
+        if base == "eval":
+            return "eval"
+        if base in ("glab", "gh"):
+            if ci_verb(s[i:]):
+                return f"{base} CI command inside a compound command"
+            if strict and not is_read(s[i:]):
+                return f"{' '.join([base] + positionals(s[i:]))} is not a known read"
+            continue
+        if INTERPRETERS.match(base) and any(TOOL_WORD.search(t) for t in args):
+            return f"{base} code that mentions glab/gh"
+        if base in SHELLS and "-c" in args:
+            j = args.index("-c")
+            script = args[j + 1] if j + 1 < len(args) else ""
+            if "$" in script:
+                return f"{base} -c with a variable"
+            r = hidden(script, depth + 1, strict)
+            if r:
+                return r
+            args = args[:j] + args[j + 2:]
+        for t in args:
+            r = inner(t)
+            if r:
+                return r
     return None
 
 
@@ -118,9 +229,10 @@ def main():
     # glab/gh run through something else: `env glab`, `X=1 glab`, `time glab`, `xargs glab` ...
     nested = nested or any(os.path.basename(t) in ("glab", "gh") for s, _ in segs for t in s[1:])
     if not hits:
-        if nested or "$(" in cmd or "`" in cmd:
-            ask("a glab/gh CI command inside a subshell, quotes or variables")
-        sys.exit(0)                                   # mentions glab/gh but starts no CI work
+        why = hidden(cmd, strict=bool(nested or "$(" in cmd or "`" in cmd))
+        if why:
+            ask(f"a glab/gh CI command inside a subshell, quotes or variables ({why})")
+        sys.exit(0)                                   # mentions glab/gh but starts no CI work (reads only)
     if len(hits) > 1 or nested or "$" in cmd or "`" in cmd:
         ask("CI command combined with other commands or variables")
     idx, (tool, verb) = hits[0]

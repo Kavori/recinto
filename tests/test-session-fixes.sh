@@ -221,6 +221,46 @@ chk "globex gitops still asks" test "$(ci "$C/repos/infrastructure/gitops" 'glab
 chk "acme (no ci_jobs): gh workflow run asks" test "$(ci "$K/tools/repos/cli" 'gh workflow run x.yml' "$KS")" = ask
 chk "umbrella session in a initech repo: ask" test "$(ci "$B/repos/frontend/app" 'glab ci trigger 3' "$CS")" = ask
 chk "piped trigger: ask" test "$(ci "$CI/platform/repos/sdk.js" 'glab ci trigger 1 | cat' "$CS")" = ask
+echo "[ci-guard: read-only gh/glab in loops and subshells]"
+while IFS= read -r c; do
+  chk "no prompt (reads only): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+for r in a b; do gh pr list -R "$r"; gh run list -L 5; done
+for d in repos/*; do (cd "$d" && gh run list -L 3 && gh pr checks 4); done
+echo "$(gh pr list)"; gh run list
+x=$(gh run list --json databaseId -q '.[0].databaseId'); gh run view "$x" --log-failed
+bash -c 'gh run list; gh pr status'
+while read -r r; do glab ci list -R "$r" --status running; glab mr view 1 -R "$r"; done < repos.txt
+if gh run list -L 1 | grep -q failed; then gh run view --log-failed; fi
+for x in a; do gh pr list; done; git push origin gh-pages
+gh run list --json databaseId | jq -r ".[].databaseId" | while read -r id; do gh run view "$id"; done
+for r in enelcl-checkout-ui-custom enelcl-checkout-orchestrator; do git -C "repos/$r" fetch --dry-run origin; (cd "repos/$r" && gh pr list -L 5 && gh run list -L 5); done
+X
+chk "no prompt: newline-separated reads" test "$(ci "$HO" "$(printf 'for r in a; do gh pr list; done\ngh run list -L 2')" "$IS")" = none
+while IFS= read -r c; do
+  chk "still asks: $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+for c in "gh pr list" "gh run list"; do eval "$c"; done
+for r in a b; do gh run rerun 5 -R "$r"; done
+for r in a b; do gh workflow run deploy.yml -R "$r"; done
+bash -c "$CMD"; for r in a; do gh run list; done
+GH=gh; $GH run list
+for r in a; do ${T} run list; gh pr list; done
+ls | xargs gh run rerun
+ls | xargs -n1 gh run list
+for r in a; do gh $SUB list; gh run list; done
+echo "$(gh workflow run deploy.yml)"
+for r in a b; do gh api -X POST repos/x/actions/runs/1/rerun; done
+echo `gh run list`
+for i in 1; do gh run list; done; sh -c 'gh workflow run x'
+env gh run list; for x in a; do gh pr list; done
+for r in a; do glab ci run -R "$r"; done
+for r in a; do glab ci list; done; f() { glab job play 3; }
+perl -e "system q{gh workflow run x}"; for r in a; do gh run list; done
+python3 -c "import os; os.system('gh workflow run x')"; gh run list
+echo "gh workflow run x" | sh; for r in a; do gh pr list; done
+X
+
 
 echo "[options and rollback]"
 chk "--no-* everything: 0 changes" sh -c "python3 '$S' --no-merge-deny --no-ci-hook --no-git-write --no-git-include | grep -q '^0 change(s)'"

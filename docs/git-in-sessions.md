@@ -67,6 +67,17 @@ hook decides: `ci-guard.py` (matcher `Bash`, `onFailure: "block"`, policy in `co
 | matches `no_prompt_repos`, other verbs (`run`, `retry`, …) | no opinion: normal permission flow, never auto-allowed |
 | anything else: unlisted or unknown repository, a repository of another company, pipes, `;`, `$( )`, `sh -c`, env prefixes, unreadable policy, hook error | **ask** |
 
+**Commands that start no CI work** (no opinion, so the normal permission flow and sandbox auto-allow apply):
+when every glab/gh call found anywhere in the command, including loop bodies, quoted strings, `$( )`
+and literal `sh -c '...'` scripts, is a known read with a literal subcommand:
+`gh pr list|view|status|checks|diff`, `gh run list|view|watch`, `gh repo view`, `gh issue list|view|status`,
+`gh workflow list|view`, `gh release list|view`, `gh status`, `gh auth status`,
+`glab mr list|view|diff`, `glab ci list|view|status|get|trace`, `glab pipeline list|status|get`,
+`glab issue list|view`, `glab repo view`, `glab auth status`. It still asks when the command uses
+`eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command, glab/gh handed to another
+program (`xargs`, `env`, `find -exec`, ...), interpreter code that mentions glab/gh (`python -c`,
+`node -e`, `perl -e`, `awk`, ...), or any other glab/gh call such as `gh api`.
+
 **Why this design:**
 - **Prompting is the default.** A new repository, typically a new infra repo, prompts until someone lists it as safe. `prompt_repos` always wins, so a broad `no_prompt_repos` glob can't cover infra by accident. A bare `*` in `no_prompt_repos` is refused.
 - **No allow rule.** These commands are not in any `Bash(...)` allow rule; the hook's own `"allow"` is what skips the prompt. If the hook is missing, nothing is auto-allowed. If it fails, `onFailure: "block"` blocks the call.
