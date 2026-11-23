@@ -110,7 +110,7 @@ and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are ne
 ## Adding a company
 
 1. Add an entry under `companies` (roots, git host + orgs, memory server, hosts, denied tools).
-2. Create the token: see scopes below; save it to `~/.company-env/<id>/<token_file>`, `chmod 600`.
+2. Create the token: see scopes below (GitLab: [docs/gitlab-tokens.md](docs/gitlab-tokens.md)); save it to `~/.company-env/<id>/<token_file>`, `chmod 600`.
 3. `./install.sh` (read the plan), then `APPLY=1 ./install.sh`.
 4. If the new company is nested inside another one, re-run the installer whenever folders are
    added next to it: the nested company's deny list is computed from the sibling folders that
@@ -124,9 +124,14 @@ All tokens: 90-day expiry, named `agent-<company>-<machine>`, one per company.
 * **GitHub**, fine-grained PAT, resource owner = the company org, all repositories:
   Read and write on Contents, Pull requests, Issues, Workflows; Read on Actions, Metadata.
   (Workflows write only if agents edit `.github/workflows`.)
-* **GitLab**, fine-grained PAT limited to the group: Repository: Code Download + Push;
-  Branch: Create, Read, Delete; Merge Request: Create, Read, Update (no Merge, no Approve);
-  Work Item: Create, Read; CI/CD: Pipeline + Job Read; User: Read; Project: Read.
+* **GitLab**, fine-grained PAT limited to the company group (full steps:
+  [docs/gitlab-tokens.md](docs/gitlab-tokens.md)): under **Group and project permissions**,
+  scope that group and grant Project: Read; Code: Download and Push; Branch: Create, Read,
+  Delete; Merge Request: Create, Read, Update (no Merge, no Approve); Pipeline: Read
+  (Create optional); Job: Read and Run; Work Item: Create, Read. Optional: Personal
+  Access Token: Read (self-check) and User: Read. Granting Project: Read only under
+  **User permissions** covers the personal namespace, so group project GETs return 403
+  `requires Project: Read` and most group projects stay hidden.
   (If fine-grained isn't available: `read_api`, `read_repository`, `write_repository`.)
 * **Bitbucket**, API token with scopes: `read:repository:bitbucket`,
   `write:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket`,
@@ -215,5 +220,6 @@ lib/company-guard.py       fail-closed PreToolUse guard (installed to ~/.config/
 tests/test-guard.sh        guard unit tests (fake home)
 tests/fake-home.sh         install / apply / idempotence / rollback in a throwaway HOME
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
+docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 examples/companies.example.json
 ```
