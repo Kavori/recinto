@@ -166,7 +166,16 @@
         "terraform"
       ],
       "claudeai_connectors": false,
-      "chrome": false
+      "chrome": false,
+      "kubectl_readonly": {
+        "kubeconfig": "kubeconfig-readonly",
+        "context": "globex-readonly",
+        "api_hosts": [
+          "k8s-api.globex.example"
+        ],
+        "extra_hosts": [],
+        "aws_files": false
+      }
     },
     {
       "id": "initech",

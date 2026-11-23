@@ -78,7 +78,7 @@ plan_list() {  # plan_list OUT LISTFILE
   : > "$list"
   (cd "$out" && find . -type f | sed 's|^\./||' | sort) | while read -r rel; do
     case "$rel" in
-      *.sh) mode=755 ;; */mcp.json) mode=600 ;; *) mode=644 ;;
+      *.sh|*/bin/*) mode=755 ;; */mcp.json) mode=600 ;; *) mode=644 ;;
     esac
     printf '%s\t%s\t%s\n' "$HOME/$rel" "$out/$rel" "$mode" >> "$list"
   done
@@ -122,9 +122,17 @@ cmd_install() {
       [ -f "$target" ] || sed 's/^/    +/' "$new" | head -40
     fi
   done < "$list"
-  local co
+  local co kf
   for co in $(jq -r '.companies | keys[]' "$out/.config/company-isolation/manifest.json"); do
     [ -d "$HOME/.company-env/$co" ] || say "+ mkdir -m 700 ~/.company-env/$co"
+    # an old wrapper folder would stay on PATH after kubectl_readonly is removed from the config
+    if [ -d "$APPDIR/$co/bin" ] && [ ! -d "$out/.config/company-isolation/$co/bin" ]; then
+      warn "$co: kubectl_readonly is off but $APPDIR/$co/bin still exists; remove it (rm -r) to take kubectl-ro off PATH"
+    fi
+    kf="$(jq -r --arg c "$co" '.companies[$c].kubectl_readonly.kubeconfig // empty' "$out/.config/company-isolation/manifest.json")"
+    if [ -n "$kf" ] && [ ! -f "$HOME/.company-env/$co/$kf" ]; then
+      warn "$co: kubectl-ro needs ~/.company-env/$co/$kf (docs/kubectl-read-only.md)"
+    fi
   done
   if [ "$APPLY" != 1 ]; then
     say ""; say "$changed file(s) would change. Nothing was written. Run again with APPLY=1 to apply."

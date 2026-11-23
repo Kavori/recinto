@@ -44,6 +44,25 @@ chk "deny_tools key not leaked into mcp.json" jq -e '[..|objects|has("deny_tools
 chk "claude-investigate unsets DIRENV_*" grep -q -- '-u DIRENV_DIFF -u DIRENV_DIR -u DIRENV_FILE -u DIRENV_WATCHES' "$A/launch.zsh"
 chk "envrc blocks have no source_env" sh -c "! grep -l source_env '$T/work/acme/.envrc' '$T/work/acme/globex/.envrc'"
 
+echo "[kubectl_readonly opt-in (globex)]"
+KW="$A/globex/bin/kubectl-ro"; GS="$A/globex/settings.json"
+chk "apply warns about the missing read-only kubeconfig" grep -q 'kubectl-ro needs ~/.company-env/globex/kubeconfig-readonly' "$T/apply.log"
+chk "globex wrapper installed, mode 755" test -x "$KW"
+chk "wrapper pins kubeconfig and context" sh -c "grep -q '^KCFG=\"$T/.company-env/globex/kubeconfig-readonly\"' '$KW' && grep -q '^KCTX=\"globex-readonly\"' '$KW'"
+chk "no placeholders left" sh -c "! grep -q '__[A-Z]*__' '$KW'"
+chk "kubectl-ro allowed, kubectl still denied" jq -e '(.permissions.allow==["Bash(kubectl-ro)","Bash(kubectl-ro *)"]) and (.permissions.deny|index("Bash(kubectl *)"))' "$GS"
+chk "API host in the sandbox allowlist" jq -e '.sandbox.network.allowedDomains|index("k8s-api.globex.example")' "$GS"
+chk "read-only kubeconfig readable, full one denied" jq -e '(.sandbox.filesystem.allowRead|index("~/.company-env/globex/kubeconfig-readonly")) and (.sandbox.filesystem.denyRead|index("~/.company-env/globex/kubeconfig")) and (.permissions.deny|index("Read(~/.company-env/globex/kubeconfig)"))' "$GS"
+chk "companies without the opt-in get nothing" sh -c "test ! -e '$A/acme/bin' && jq -e '(.permissions.allow // [])|length==0' '$A/acme/settings.json'"
+chk "launcher adds the company bin to PATH" grep -q 'env PATH="$d/bin:$PATH" claude' "$A/launch.zsh"
+chk "generated files are write-denied in the sandbox" jq -e '.sandbox.filesystem.denyWrite|index("~/.config/company-isolation")' "$U"
+chk "wrapper refuses a write verb" sh -c "'$KW' delete pod x; test \$? = 2"
+chk "wrapper prints the pinned context" test "$("$KW" config current-context)" = globex-readonly
+jq '(.companies[]|select(.id=="globex")|.kubectl_readonly.kubeconfig)="kubeconfig"' "$CONFIG" > "$T/full.json"
+chk "full kubeconfig refused without accept_full_kubeconfig" sh -c "! python3 '$R/lib/generate.py' '$T/full.json' '$T/gen-full' 2>/dev/null"
+jq '(.companies[]|select(.id=="globex")|.kubectl_readonly.api_hosts)=["https://x.example:443"]' "$CONFIG" > "$T/badhost.json"
+chk "API host with scheme/port refused" sh -c "! python3 '$R/lib/generate.py' '$T/badhost.json' '$T/gen-bad' 2>/dev/null"
+
 echo "[guard with the installed map]"
 cmd="$(jq -r '.hooks.PreToolUse[]|select(tostring|test("company-guard"))|.hooks[0].command' "$U")"
 g() { jq -nc --arg c "$1" --arg t "$2" --argjson i "$3" '{cwd:$c,tool_name:$t,tool_input:$i}' \

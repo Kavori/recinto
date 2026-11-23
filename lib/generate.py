@@ -10,6 +10,9 @@ Usage:
     --user-settings  existing ~/.claude/settings.json to merge the baseline into
     --scan           list sibling folders of parent companies on this machine
                      (so nested companies can deny their parent's other children)
+
+Optional per company: "kubectl_readonly" (docs/kubectl-read-only.md) generates
+<co>/bin/kubectl-ro, a pinned read-only kubectl wrapper put on PATH by the launcher.
 """
 import argparse, json, os, re, shutil, sys
 
@@ -52,6 +55,9 @@ DEFAULT_MCP_DENY = {
 }
 # Parent-folder files a nested company must never read (the parent's MCP tokens, env, notes).
 PARENT_PRIVATE_FILES = [".mcp.json", ".envrc", "CLAUDE.md"]
+KUBECTL_RO_ALLOW = ["Bash(kubectl-ro)", "Bash(kubectl-ro *)"]
+SAFE_VALUE = re.compile(r'[^"$`\\|&\n]+')   # values pasted into the wrapper's double quotes
+HOSTNAME = re.compile(r"[A-Za-z0-9.-]+")
 GUARD = f"~/{APP}/company-guard.py"
 GUARD_MAP = f"~/{APP}/company-map.json"
 HOME = os.path.expanduser("~")
@@ -111,8 +117,51 @@ def load(path):
         for s in c["shared_mcp_args"]:
             if s not in c["shared_mcp_allow"]:
                 sys.exit(f"{c['id']}: shared_mcp_args for '{s}' but it is not in shared_mcp_allow")
+        if c.get("kubectl_readonly"):
+            check_kubectl_ro(c)
     cfg.setdefault("baseline", {})
     return cfg
+
+
+def check_kubectl_ro(c):
+    """Validate the opt-in read-only kubectl block (see docs/kubectl-read-only.md)."""
+    k, co = c["kubectl_readonly"], c["id"]
+    k.setdefault("kubeconfig", "kubeconfig-readonly")
+    k.setdefault("extra_hosts", [])
+    k.setdefault("aws_files", False)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", k["kubeconfig"]):
+        sys.exit(f"{co}: kubectl_readonly.kubeconfig must be a file name in {ENV_DIR}/{co}/")
+    if not k.get("context") or not SAFE_VALUE.fullmatch(k["context"]):
+        sys.exit(f"{co}: kubectl_readonly.context is required (no quotes, $, `, \\, |, &)")
+    if not k.get("api_hosts"):
+        sys.exit(f"{co}: kubectl_readonly.api_hosts is required (scripts/kube-readonly-info.sh {co} prints it)")
+    for h in k["api_hosts"] + k["extra_hosts"]:
+        if not HOSTNAME.fullmatch(h):
+            sys.exit(f"{co}: kubectl_readonly host {h!r} must be a bare host name (no scheme or port)")
+    if k["kubeconfig"] == "kubeconfig" and not k.get("accept_full_kubeconfig"):
+        sys.exit(f"{co}: kubectl_readonly uses the full kubeconfig; create a read-only identity "
+                 "(docs/kubectl-read-only.md) or set accept_full_kubeconfig: true")
+    if k.get("kubectl") and not (k["kubectl"].startswith("/") and SAFE_VALUE.fullmatch(k["kubectl"])):
+        sys.exit(f"{co}: kubectl_readonly.kubectl must be an absolute path")
+    if "kubectl" not in c["denied_tools"]:
+        c["denied_tools"].append("kubectl")   # plain kubectl stays denied; only the wrapper is allowed
+
+
+def kubectl_ro_wrapper(c, home, warnings):
+    k, co = c["kubectl_readonly"], c["id"]
+    kbin = k.get("kubectl") or shutil.which("kubectl") or "/opt/homebrew/bin/kubectl"
+    if not os.path.exists(kbin):
+        warnings.append(f"{co}: kubectl not found at {kbin}; kubectl-ro will fail until it exists")
+    env = f"{home}/{ENV_DIR[2:]}/{co}"
+    vals = {"__CO__": co, "__KUBECONFIG__": f"{env}/{k['kubeconfig']}", "__CONTEXT__": k["context"],
+            "__KUBECTL__": kbin, "__AWSDIR__": env if k["aws_files"] else ""}
+    for v in vals.values():
+        if v and not SAFE_VALUE.fullmatch(v):
+            sys.exit(f"{co}: unsafe character in kubectl_readonly value {v!r}")
+    body = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kubectl-ro.in")).read()
+    for ph, v in vals.items():
+        body = body.replace(ph, v)
+    return body
 
 
 def all_paths(c):
@@ -270,6 +319,18 @@ def company_settings(c, cfg, home, scan):
         # a parent company's shell can neither read nor write the nested companies
         fs["denyRead"] = sorted(child)
         fs["denyWrite"] = sorted(child)
+    k = c.get("kubectl_readonly")
+    if k:
+        # kubectl-ro runs inside the sandbox: it needs the API host and its kubeconfig
+        hosts.update(k["api_hosts"] + k["extra_hosts"])
+        fs["allowRead"] += [f"{ENV_DIR}/{co}/{k['kubeconfig']}"]
+        if k["aws_files"]:
+            fs["allowRead"] += [f"{ENV_DIR}/{co}/aws-config", f"{ENV_DIR}/{co}/aws-credentials"]
+        if k["kubeconfig"] != "kubeconfig":
+            # separate read-only identity: hide the full kubeconfig from the shell and file tools
+            full = f"{ENV_DIR}/{co}/kubeconfig"
+            fs["denyRead"] = fs.get("denyRead", []) + [full]
+            perms_deny += [f"Read({full})", f"Edit({full})"]
     s = {
         "$schema": "https://json.schemastore.org/claude-code-settings.json",
         "sandbox": {
@@ -281,6 +342,8 @@ def company_settings(c, cfg, home, scan):
         # MCP policy backstop (the wrapper's --strict-mcp-config is the primary control)
         "allowedMcpServers": [{"serverName": n} for n in mcp["mcpServers"]],
     }
+    if k:
+        s["permissions"] = {"allow": KUBECTL_RO_ALLOW, "deny": perms_deny}
     if not c["claudeai_connectors"]:
         s["disableClaudeAiConnectors"] = True
     if not c["chrome"]:
@@ -352,7 +415,7 @@ def baseline(cfg):
             "filesystem": {
                 "denyRead": deny_read,
                 "allowWrite": b.get("cache_write_paths", []),
-                "denyWrite": [ENV_DIR],
+                "denyWrite": [ENV_DIR, f"~/{APP}"],
             },
             "credentials": {"envVars": [{"name": v, "mode": "deny"} for v in
                                         [MEMORY_ENV] + b.get("deny_env_vars", [])]},
@@ -471,7 +534,12 @@ claude() {
   # or a prompt like `claude "fix it"` would be read as a config file name).
   local -a extra=(--settings "$d/settings.json" --mcp-config "$d/mcp.json" --strict-mcp-config)
   [[ -e "$d/no-chrome" ]] && extra+=(--no-chrome)
-  command claude "${extra[@]}" "$@"
+  if [[ -d "$d/bin" ]]; then
+    # this company's read-only tool wrappers (kubectl-ro) go first on PATH, for its sessions only
+    env PATH="$d/bin:$PATH" claude "${extra[@]}" "$@"
+  else
+    command claude "${extra[@]}" "$@"
+  fi
 }
 
 # Unrestricted-network research session: no company code, tokens or company MCPs.
@@ -541,11 +609,15 @@ def main():
         if not c["chrome"]:
             write(out, f"{APP}/{co}/no-chrome", "")
         write(out, f"{APP}/{co}/envrc-block", company_env_block(c))
+        if c.get("kubectl_readonly"):
+            write(out, f"{APP}/{co}/bin/kubectl-ro", kubectl_ro_wrapper(c, home, warnings), 0o755)
         manifest["companies"][co] = {"envrc_dirs": all_paths(c),
                                      "token_files": sorted({g["token_file"] for g in c["git"]}
                                                            | ({c["memory"]["token_file"]} if c.get("memory", {}).get("token_file") else set())),
                                      "cli_dirs": [f"~/.cache/company-isolation/{co}/{KIND[g['kind']]['cli_dir'][1]}"
                                                   for g in c["git"] if KIND[g["kind"]]["cli_dir"]],
+                                     "kubectl_readonly": ({kk: c["kubectl_readonly"][kk] for kk in ("context", "kubeconfig", "api_hosts")}
+                                                          if c.get("kubectl_readonly") else None),
                                      "needs": sorted({ {"github": "gh", "gitlab": "glab"}.get(g["kind"], "git") for g in c["git"]})}
 
     write(out, f"{APP}/investigate-settings.json", investigate(cfg))
