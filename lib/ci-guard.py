@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """company-isolation CI-job hook (PreToolUse, Bash). Fails safe: anything unclear -> "ask".
 
-Commands that start CI work: glab ci|pipeline trigger/run/retry/run-trig, glab job play/retry,
-gh workflow run, gh run rerun.
+Commands that start or change CI work: glab ci|pipeline trigger/run/retry/run-trig/cancel/delete,
+glab job play/retry/cancel, gh workflow run, gh run rerun/cancel/delete. gh api / glab api calls that
+are not plain GETs (a method other than GET, fields or --input without -X GET, graphql) always ask.
 
 * The repository is taken from `-R/--repo`, $GITLAB_REPO/$GL_REPO/$GH_REPO, or the working
   folder (after leading `cd <dir> &&` steps). A worktree counts as its main repository.
@@ -19,6 +20,7 @@ gh workflow run, gh run rerun.
   gh run list/view/watch, glab mr list/view, glab ci list/view/status, ...), with a literal
   subcommand. Still ask on eval, backticks, sh -c with a variable, a $VAR or $( ) in command
   position, glab/gh passed to another program (xargs, env, find -exec, ...), or any other call.
+  Redirects (> file, 2>&1, < file), pipes and variables or $( ) as arguments are fine.
 Deny and ask rules still apply on top (hook "allow" never beats a deny rule).
 
 Usage (settings.json hook): python3 ci-guard.py <company-map.json>
@@ -27,7 +29,7 @@ import fnmatch, json, os, re, shlex, subprocess, sys
 
 HOME = os.path.realpath(os.path.expanduser("~"))
 RELEVANT = re.compile(r"\b(glab|gh)\b")
-VERB_WORDS = re.compile(r"\b(trigger|run|retry|rerun|run-trig|play)\b")
+VERB_WORDS = re.compile(r"\b(trigger|run|retry|rerun|run-trig|play|cancel|delete|api)\b")
 
 
 def out(decision, reason):
@@ -58,12 +60,12 @@ def ci_verb(words):
         i += 1
     p = tuple(pos)
     if tool == "glab":
-        if len(p) == 2 and p[0] in ("ci", "pipeline") and p[1] in ("trigger", "run", "retry", "run-trig"):
+        if len(p) == 2 and p[0] in ("ci", "pipeline") and p[1] in ("trigger", "run", "retry", "run-trig", "cancel", "delete"):
             return tool, p[1]
-        if p == ("job", "play") or p == ("job", "retry"):
+        if p in (("job", "play"), ("job", "retry"), ("job", "cancel")):
             return tool, p[1]
     else:
-        if p in (("workflow", "run"), ("run", "rerun")):
+        if p in (("workflow", "run"), ("run", "rerun"), ("run", "cancel"), ("run", "delete")):
             return tool, p[1]
     return None
 
@@ -75,8 +77,40 @@ READS = {
            ("release", "list"), ("release", "view"), ("auth", "status"), ("status",)},
     "glab": {("mr", "list"), ("mr", "view"), ("mr", "diff"), ("ci", "list"), ("ci", "view"), ("ci", "status"),
              ("ci", "get"), ("ci", "trace"), ("pipeline", "list"), ("pipeline", "status"), ("pipeline", "get"),
-             ("issue", "list"), ("issue", "view"), ("repo", "view"), ("auth", "status")},
+             ("issue", "list"), ("issue", "view"), ("repo", "view"), ("auth", "status"), ("job", "trace"),
+             ("job", "view")},
 }
+API_VALUE_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header", "-q", "--jq",
+                   "-t", "--template", "--hostname", "--cache", "-p", "--preview"}
+
+
+def api_get(words):
+    """True for `gh|glab api <endpoint> ...` that is a plain GET of a REST path."""
+    i = words.index("api") + 1
+    method, fields, endpoint = None, False, None
+    while i < len(words):
+        w = words[i]
+        k, eq, v = w.partition("=") if w.startswith("--") else (w, "", "")
+        if w.startswith("-X") and len(w) > 2:
+            method = w[2:]
+        elif k in ("-X", "--method"):
+            method = v if eq else (words[i + 1] if i + 1 < len(words) else "")
+            i += 0 if eq else 1
+        elif k in ("-f", "-F", "--field", "--raw-field", "--input") or re.match(r"^-[fF].", w):
+            fields = True
+            i += 0 if (eq or len(w) > 2 and not w.startswith("--")) else 1
+        elif k in API_VALUE_FLAGS:
+            i += 0 if eq else 1
+        elif not w.startswith("-") and endpoint is None:
+            endpoint = w
+        i += 1
+    if method is not None and method.upper() != "GET":
+        return False
+    if fields and method is None:
+        return False                                  # fields switch gh/glab api to POST
+    return bool(endpoint) and endpoint.strip("/").lower() != "graphql"
+HIDE_HINT = re.compile(r"\b(glab|gh)\s+[\"']?[$`]")          # gh $SUB ...: subcommand not literal
+VAR_CMD = re.compile(r"(^|[;&|(\n]|\b(do|then|else)\b)\s*[\"']?\$")   # $VAR / $( ) as a command word
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "done", "fi"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)$")
@@ -100,9 +134,28 @@ def positionals(words, n=2):
 def is_read(words):
     tool = os.path.basename(words[0])
     pos = positionals(words)
+    if pos[:1] == ["api"]:
+        return api_get(words)
     if any("$" in w or "`" in w for w in pos) or any(w.startswith("$") for w in words[1:3]):
         return False
     return tuple(pos[:1]) in READS[tool] or tuple(pos) in READS[tool]
+
+
+def api_unquoted_var(cmd):
+    """True when a `gh|glab api` call has a $ outside double quotes (word splitting could add flags)."""
+    for m in re.finditer(r"\b(glab|gh)\s+api\b", cmd):
+        q = None
+        for ch in cmd[m.end():]:
+            if q:
+                if ch == q:
+                    q = None
+            elif ch in "\"'":
+                q = ch
+            elif ch in ";&|\n":
+                break
+            elif ch == "$":
+                return True
+    return False
 
 
 def hidden(cmd, depth=0, strict=True):
@@ -112,6 +165,8 @@ def hidden(cmd, depth=0, strict=True):
         return "nested too deep"
     if "`" in cmd:
         return "backticks"
+    if api_unquoted_var(cmd):
+        return "gh/glab api with an unquoted variable"
     try:
         lex = shlex.shlex(cmd.replace("\n", ";"), posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -120,6 +175,8 @@ def hidden(cmd, depth=0, strict=True):
         return "could not parse"
     segs, cur = [], []
     for t in toks:
+        if t and set(t) <= set("<>&") and set(t) & set("<>"):
+            continue                                  # > file, 2>&1, < file: the next word is a file, not a command
         if t and set(t) <= set("&|;<>()"):
             segs.append(cur)
             cur = []
@@ -153,6 +210,11 @@ def hidden(cmd, depth=0, strict=True):
         if base in ("glab", "gh"):
             if ci_verb(s[i:]):
                 return f"{base} CI command inside a compound command"
+            sub = positionals(s[i:])
+            if any("$" in w or "`" in w for w in (sub[:1] if sub[:1] == ["api"] else sub)):
+                return f"{base} subcommand is not literal"
+            if positionals(s[i:], 1) == ["api"] and not api_get(s[i:]):
+                return f"{base} api call that is not a plain GET"
             if strict and not is_read(s[i:]):
                 return f"{' '.join([base] + positionals(s[i:]))} is not a known read"
             continue
@@ -204,7 +266,8 @@ def main():
     if inp.get("tool_name") != "Bash":
         sys.exit(0)
     cmd = (inp.get("tool_input") or {}).get("command") or ""
-    if not (RELEVANT.search(cmd) and VERB_WORDS.search(cmd)):
+    if not ((RELEVANT.search(cmd) and VERB_WORDS.search(cmd)) or HIDE_HINT.search(cmd)
+            or (VERB_WORDS.search(cmd) and VAR_CMD.search(cmd))):
         sys.exit(0)                                   # cheap pre-filter: nothing CI-like
     with open(sys.argv[1]) as f:
         comp = json.load(f)["companies"]

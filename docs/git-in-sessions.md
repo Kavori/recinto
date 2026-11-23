@@ -49,8 +49,9 @@ hook decides: `ci-guard.py` (matcher `Bash`, `onFailure: "block"`, policy in `co
 ```
 
 **Commands covered:**
-- glab: `glab ci|pipeline trigger|run|retry|run-trig`, `glab job play|retry`.
-- gh: `gh workflow run`, `gh run rerun`.
+- glab: `glab ci|pipeline trigger|run|retry|run-trig|cancel|delete`, `glab job play|retry|cancel`.
+- gh: `gh workflow run`, `gh run rerun|cancel|delete`.
+- `gh api` / `glab api` calls that are not plain GETs (`-X`/`--method` other than GET, `-f`/`-F`/`--field`/`--raw-field`/`--input` without `-X GET`, `graphql`, or a `$` outside double quotes in the call) always ask.
 
 **Which repository:**
 - **Target:** `-R/--repo` (or `$GITLAB_REPO`/`$GL_REPO`/`$GH_REPO`), else the working folder after leading `cd <dir> &&` steps.
@@ -73,10 +74,13 @@ and literal `sh -c '...'` scripts, is a known read with a literal subcommand:
 `gh pr list|view|status|checks|diff`, `gh run list|view|watch`, `gh repo view`, `gh issue list|view|status`,
 `gh workflow list|view`, `gh release list|view`, `gh status`, `gh auth status`,
 `glab mr list|view|diff`, `glab ci list|view|status|get|trace`, `glab pipeline list|status|get`,
-`glab issue list|view`, `glab repo view`, `glab auth status`. It still asks when the command uses
+`glab issue list|view`, `glab repo view`, `glab auth status`, `glab job trace|view`, and plain-GET
+`gh api`/`glab api` reads. Redirects (`> file`, `2>&1`, `< file`), pipes (`| grep`, `| jq`) and variables
+or `$( )` used as arguments (`gh run view "$id" --log-failed`) are fine. It still asks when the command uses
 `eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command, glab/gh handed to another
 program (`xargs`, `env`, `find -exec`, ...), interpreter code that mentions glab/gh (`python -c`,
-`node -e`, `perl -e`, `awk`, ...), or any other glab/gh call such as `gh api`.
+`node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand (`gh $SUB view`), or any other
+glab/gh call.
 
 **Why this design:**
 - **Prompting is the default.** A new repository, typically a new infra repo, prompts until someone lists it as safe. `prompt_repos` always wins, so a broad `no_prompt_repos` glob can't cover infra by accident. A bare `*` in `no_prompt_repos` is refused.

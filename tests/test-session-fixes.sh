@@ -262,6 +262,85 @@ echo "gh workflow run x" | sh; for r in a; do gh pr list; done
 X
 
 
+echo "[ci-guard round 6: reads with redirects, pipes, variables and \$( ) as arguments]"
+while IFS= read -r c; do
+  chk "no prompt (read): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+gh run view 123 --log-failed > /tmp/log.txt
+gh run view 123 --log-failed 2>&1 | tail -50
+gh run view 123 --log-failed > /tmp/log.txt 2>&1
+gh run view "$id" --log-failed
+gh run view "${RUN_ID}" --log
+gh run view $id --log-failed | grep -n FAIL
+gh run view 1 --log-failed > "${TMPDIR:-/tmp}/l.txt" 2>&1; wc -l < "${TMPDIR:-/tmp}/l.txt"
+gh run view 1 --log &> "$TMPDIR/l"; tail -n 5 < "$TMPDIR/l"
+gh run view $(gh run list -L1 --json databaseId -q '.[0].databaseId') --log-failed
+gh run view "$(gh run list -L1 --json databaseId -q '.[0].databaseId')" --log-failed | grep -n FAIL
+id=$(gh run list -L1 --json databaseId -q '.[0].databaseId'); gh run view "$id" --log-failed
+gh run view --job 456 --log | grep -i error
+gh run view --job "$job" --log-failed > failed.txt
+gh run view 123 --json jobs | jq '.jobs[] | select(.conclusion=="failure")'
+gh run list -L 5 --json databaseId,conclusion | jq '.[]'
+gh run list -L 5 < /dev/null
+gh pr checks 12 | head
+gh pr diff 12 > /tmp/pr.diff
+gh pr view "$pr" --comments | head -40
+glab ci view 123 2>&1 | head
+glab ci list --status failed | head
+glab ci trace 789 | tail -100
+glab ci trace "$job" > job.log 2>&1
+glab mr list < /dev/null
+glab mr view "$(glab mr list -o json | jq -r '.[0].iid')"
+glab job trace 789 | tail
+gh api repos/acme/app/actions/runs/1/logs > logs.zip
+gh api "repos/o/r/actions/jobs/$job/logs" | tail -80
+gh api -X GET repos/o/r/actions/runs -f status=failure --jq '.workflow_runs[].id'
+gh api --method=GET repos/o/r/actions/runs/1/jobs | jq '.jobs[].name'
+gh api repos/o/r/actions/runs --paginate -q '.workflow_runs[] | .id'
+glab api projects/1/pipelines/2/jobs | jq '.[].name'
+X
+while IFS= read -r c; do
+  chk "still asks: $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+gh run cancel 5
+gh run delete 5
+gh run cancel "$id"
+gh run rerun 5 --failed > /tmp/x
+gh run rerun "$(gh run list -L1 --json databaseId -q '.[0].databaseId')" --failed
+gh run view 1 && gh run rerun 1
+gh workflow run x.yml | cat
+gh workflow run deploy.yml 2>&1
+glab ci retry 5 | cat
+glab ci trigger 3 2>&1
+glab ci cancel 3
+glab job play 3 | head
+gh api -X POST repos/o/r/actions/runs/1/rerun
+gh api -XPOST repos/o/r/actions/runs/1/rerun
+gh api --method=POST repos/o/r/actions/runs/1/cancel
+gh api repos/o/r/actions/workflows/x/dispatches -f ref=main
+gh api repos/o/r/actions/runs/1/rerun --input body.json
+gh api --method PATCH repos/o/r -f name=x
+gh api graphql -f query='mutation { x }'
+gh api graphql -X GET -f query='{ viewer { login } }'
+glab api -X POST projects/1/pipeline
+glab api projects/1/jobs/2/play -F x=1
+gh run view 1 | gh api -X DELETE repos/o/r/actions/runs/1
+eval "gh run view 1 --log-failed"
+echo `gh run list`
+$GH run view 1 --log
+$(echo gh) run view 1 --log
+ls | xargs gh run view
+env gh run view 1 --log
+find . -name x -exec gh run view {} \;
+python3 -c "import os; os.system('gh run view 1')"
+node -e "require('child_process').execSync('gh run view 1')"
+bash -c "$X"; gh run view 1
+gh $SUB view 1 --log
+gh run list > "$TMPDIR/x"; $CMD
+gh pr list 2>&1 | head; ${GH:-gh} run view 1
+gh api $ARGS
+gh api repos/o/r/actions/jobs/$job/logs
+X
 echo "[options and rollback]"
 chk "--no-* everything: 0 changes" sh -c "python3 '$S' --no-merge-deny --no-ci-hook --no-git-write --no-git-include | grep -q '^0 change(s)'"
 chk "--company limits the scope" sh -c "python3 '$S' --company hooli | grep -q '== session fixes for hooli '"
@@ -382,7 +461,7 @@ chk "other company's helper (acme session runs hooli's): refused" sh -c "CLAUDE_
 chk "refusals never reached Orca" test ! -e "$FO/args"
 fresh; o="$(osi list 2>&1)"
 chk "hooli list: own worktrees only" test "$(printf '%s\n' "$o" | cut -f1 | tr '\n' '|')" = "$HO/client/repos/payments|$HO/client/worktrees/feat-a|"
-chk "acme list hides nested cryptospace worktrees" test "$(cd "$K" && CLAUDE_COMPANY=acme "$HK" list 2>&1 | cut -f1 | tr '\n' '|')" = "$K/tools/worktrees/k1|"
+chk "acme list hides nested globex worktrees" test "$(cd "$K" && CLAUDE_COMPANY=acme "$HK" list 2>&1 | cut -f1 | tr '\n' '|')" = "$K/tools/worktrees/k1|"
 fresh; osi list client/repos/payments >/dev/null 2>&1
 chk "list REPO passes a path selector (relative path resolved)" grep -qx -- "--repo=path:$HO/client/repos/payments" "$FO/args"
 fresh; o="$(osi create client/repos/payments t1 --base main 2>&1)"
