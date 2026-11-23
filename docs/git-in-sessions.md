@@ -155,8 +155,11 @@ What it changes, and nothing else:
   `CLAUDE_COMPANY_SETTINGS` set by the company `.envrc`) skip it, or run `memory-preamble-<co>.sh` when
   that exists. Unwrapped and personal sessions keep the preamble.
 - `--https-orgs FILE` (`{"<co>": {"github.com": ["Org"]}}`): SSH remotes of those orgs switch to HTTPS with
-  the company token in the company gitconfig (insteadOf for both SSH forms, and a credential helper that
-  reads the token variable). It is added only when `~/.company-env/<co>/` already has the token file, the
+  the company token inside Claude sessions only. The insteadOf rules (both SSH forms) and a credential
+  helper that reads the token variable go to `~/.config/git/company/<co>.session.gitconfig`, which the
+  launcher adds as one more `GIT_CONFIG_COUNT` entry after the company gitconfig. `~/.gitconfig`
+  includes only `<co>.gitconfig` (includeIf by folder), so git outside sessions keeps using SSH, and
+  `<co>.gitconfig` is not changed. It is added only when `~/.company-env/<co>/` already has the token file, the
   `.envrc` exports the variable, the sandbox allows the host, and no other company's gitconfig claims the
   org. Otherwise the dry run lists it as pending and the remote stays on SSH (`~/.ssh` stays denied).
   The dry run lists every company's SSH remotes with their status.

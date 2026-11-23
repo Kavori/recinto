@@ -32,8 +32,10 @@ What it does (each part is idempotent; a second run reports 0 changes):
      so company sessions other than personal get no personal-memory preamble (they run
      memory-preamble-<co>.sh instead when it exists). The launcher exports CLAUDE_COMPANY=<co>.
   7. --https-orgs FILE ({"<co>": {"github.com": ["Org"]}}): SSH remotes of those orgs use HTTPS
-     with the company token in the company gitconfig (insteadOf + a credential helper that reads
-     the token env var). Added only when the company already has the token file in
+     with the company token inside Claude sessions only: insteadOf + a credential helper that reads
+     the token env var go to ~/.config/git/company/<co>.session.gitconfig, which the launcher adds
+     as one more GIT_CONFIG_COUNT entry. ~/.gitconfig never includes it (its includeIf entries load
+     <co>.gitconfig), so git outside sessions keeps using SSH. <co>.gitconfig is not changed. Added only when the company already has the token file in
      ~/.company-env/<co>/, its .envrc exports the variable, the sandbox allows the host, and no
      other company's gitconfig claims the org. Otherwise it is reported as pending.
      SSH remotes of every company are listed with their status.
@@ -75,6 +77,13 @@ GH_BLOCK = ("  # gh: per-company config folder; ~/.config/gh is denied in the sa
             "  local -x GH_CONFIG_DIR=\"$HOME/.cache/gh-company/$co\"\n")
 GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
                  for x in ("hooks/**", "config", "config.worktree", "modules/**", "worktrees/*/config.worktree")]
+SESSION_BLOCK = ("  # session-only git rules (<co>.session.gitconfig): HTTPS rewrites for this company's orgs that\n"
+                 "  # must not apply outside Claude sessions (~/.gitconfig never includes this file)\n"
+                 "  local sgcf=\"$HOME/.config/git/company/$co.session.gitconfig\"\n"
+                 "  if [[ -r \"$sgcf\" ]]; then\n"
+                 "    local gn=\"${GIT_CONFIG_COUNT:-0}\"\n"
+                 "    local -x GIT_CONFIG_COUNT=$((gn + 1)) \"GIT_CONFIG_KEY_$gn=include.path\" \"GIT_CONFIG_VALUE_$gn=$sgcf\"\n"
+                 "  fi\n")
 CO_BLOCK = "  local -x CLAUDE_COMPANY=\"$co\"   # read by SessionStart hooks (no personal preamble in company sessions)\n"
 PREAMBLE_GATE = """# company sessions: the personal-memory preamble belongs to the personal company only.
 # CLAUDE_COMPANY comes from the claude launcher; CLAUDE_COMPANY_SETTINGS from the company .envrc.
@@ -525,7 +534,8 @@ def main():
                 die(f"--https-orgs {co}: unsupported host {h}")
     claimed = {}
     for co in comps:
-        for k, v in git_cfg(os.path.join(a.gitconfig_dir, f"{co}.gitconfig"), r"^url\..*\.insteadof$"):
+        for k, v in git_cfg(os.path.join(a.gitconfig_dir, f"{co}.gitconfig"), r"^url\..*\.insteadof$") + \
+                git_cfg(os.path.join(a.gitconfig_dir, f"{co}.session.gitconfig"), r"^url\..*\.insteadof$"):
             o = ssh_org(v)
             if o:
                 claimed.setdefault(o, set()).add(co)
@@ -545,7 +555,7 @@ def main():
                 if o:
                     found.setdefault(o, []).append(tilde(os.path.dirname(g)))
         want = {(h, org) for h, orgs in https.get(co, {}).items() for org in orgs}
-        gcf = os.path.join(a.gitconfig_dir, f"{co}.gitconfig")
+        gcf = os.path.join(a.gitconfig_dir, f"{co}.session.gitconfig")
         add = []
         for o in sorted(set(found) | want):
             h, org = o
@@ -570,10 +580,9 @@ def main():
                 add.append((h, org, var, user))
             ssh_report.append(f"  {co}: {h}:{org} ({n} repo(s)): {st}")
         if add:
-            if not os.path.isfile(gcf):
-                warn.append(f"{co}: no {tilde(gcf)}; HTTPS orgs not added")
-                continue
-            t = open(gcf).read()
+            t = open(gcf).read() if os.path.isfile(gcf) else (
+                f"# {co}: git rules for Claude sessions only. The claude launcher adds this file with\n"
+                "# GIT_CONFIG_COUNT; ~/.gitconfig does not include it, so git outside sessions is unchanged.\n")
             if t and not t.endswith("\n"):
                 t += "\n"
             resets = {k for k, v in git_cfg(gcf, r"^credential\..*\.helper$") if v == ""}
@@ -586,7 +595,7 @@ def main():
                     resets.add(f"credential.https://{h}.helper")
                 t += (f'[url "https://{h}/{org}/"]\n\tinsteadOf = git@{h}:{org}/\n\tinsteadOf = ssh://git@{h}/{org}/\n'
                       f'[credential "https://{h}/{org}/"]\n\thelper = !~/.config/git/company/token-helper.sh {var} {user}\n')
-            plan.stage(gcf, t)
+            plan.stage(gcf, t, 0o644)
 
     # ---- company tools -------------------------------------------------------------------------
     bins = {}
@@ -646,6 +655,10 @@ def main():
                 if t.count(ANCHOR) != 1:
                     die("launcher layout unexpected (anchor not found once)")
                 t = t.replace(ANCHOR, ANCHOR + BLOCK, 1)
+            if not a.no_git_include and "session.gitconfig" not in t:
+                if t.count(BLOCK) != 1:
+                    die("launcher layout unexpected (company git config block not found once)")
+                t = t.replace(BLOCK, BLOCK + SESSION_BLOCK, 1)
             if not a.no_preamble_gate and "CLAUDE_COMPANY=" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")

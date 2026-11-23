@@ -165,11 +165,14 @@ echo "[https orgs]"
 o="$(python3 "$S" --https-orgs "$T/https.json" 2>&1)"
 chk "hooli hooli-gh pending: no gh-token" grep -q 'hooli: github.com:hooli-gh (1 repo(s)): PENDING: no gh-token' <<<"$o"
 chk "hooli gitconfig untouched (no hooli-gh rewrite)" test ! -e "$G/hooli.gitconfig"
-chk "acme partner-org added" grep -q 'partner-org/' "$G/acme.gitconfig"
+SG="$G/acme.session.gitconfig"
+chk "acme partner-org added to the session-only file" grep -q 'partner-org/' "$SG"
+chk "acme.gitconfig (loaded outside sessions) has no partner-org rule" sh -c "! grep -q partner-org '$G/acme.gitconfig'"
 chk "acme own org reported as configured" grep -q 'acme: github.com:Acme (1 repo(s)): HTTPS already configured' <<<"$o"
-chk "acme partner-org rewritten under the session include" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/acme.gitconfig' git ls-remote --get-url git@github.com:partner-org/x.git | grep -q '^https://github.com/partner-org/x.git'"
-chk "acme partner-org helper reads GH_TOKEN, no token in file" sh -c "grep -q 'token-helper.sh GH_TOKEN x-access-token' '$G/acme.gitconfig' && ! grep -qE 'ghp_|github_pat_' '$G/acme.gitconfig'"
-chk "acme gitconfig has one github.com reset" test "$(grep -c '^\[credential "https://github.com"\]' "$G/acme.gitconfig")" = 1
+chk "acme partner-org rewritten under the session include" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$SG' git ls-remote --get-url git@github.com:partner-org/x.git | grep -q '^https://github.com/partner-org/x.git'"
+chk "acme partner-org helper reads GH_TOKEN, no token in file" sh -c "grep -q 'token-helper.sh GH_TOKEN x-access-token' '$SG' && ! grep -qE 'ghp_|github_pat_' '$SG'"
+chk "outside a session (company gitconfig only) partner-org stays on SSH" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/acme.gitconfig' git ls-remote --get-url git@github.com:partner-org/x.git | grep -q '^git@github.com:partner-org/x.git'"
+chk "acme session gitconfig has one github.com reset" test "$(grep -c '^\[credential "https://github.com"\]' "$SG")" = 1
 echo "[idempotent]"
 out2="$(APPLY=1 python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"
 chk "second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$out2"
@@ -197,6 +200,9 @@ printf '#!/bin/sh\necho hooli-own\n' > "$HOME/.claude/hooks/memory-preamble-hool
 chk "company's own preamble used when present" test "$(CLAUDE_COMPANY=hooli "$PH")" = hooli-own
 rm -f "$HOME/.claude/hooks/memory-preamble-hooli.sh"
 chk "launched session exports CLAUDE_COMPANY and GH_CONFIG_DIR" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^CLAUDE_COMPANY=hooli' && zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^GH_CONFIG_DIR=$HOME/.cache/gh-company/hooli'"
+chk "acme session: company gitconfig then session gitconfig" test "$(sess "$KS" | grep -E '^GIT_CONFIG_(COUNT|VALUE_)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=2|GIT_CONFIG_VALUE_0=$G/acme.gitconfig|GIT_CONFIG_VALUE_1=$G/acme.session.gitconfig|"
+chk "hooli session (no session file yet): no session gitconfig" test "$(sess "$IS" | grep -c 'session.gitconfig')" = 0
+chk "session gitconfig appended after a caller's GIT_CONFIG entries" test "$(zsh -c "export PATH='$HOME/bin:$PATH' GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude" | grep -E '^GIT_CONFIG_(COUNT|KEY_1|VALUE_1)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=2|GIT_CONFIG_KEY_1=include.path|GIT_CONFIG_VALUE_1=$G/acme.session.gitconfig|"
 echo "[ci-guard]"
 H="$HOME/.claude/hooks/ci-guard.py"
 ci() {  # ci <cwd> <command> [settings] -> allow|ask|deny|none
