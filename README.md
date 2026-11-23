@@ -36,7 +36,7 @@ on the Mac. It narrows what one tricked agent session can reach.
 | git includes | Only the company's own orgs/groups are rewritten from SSH to HTTPS and get its token (via `token-helper.sh`). Every other repo keeps SSH and your normal key. Keychain caching is switched off for those hosts. |
 | `claude-investigate` | Separate research session: open web, no company folders, no tokens, no company MCPs, no `DIRENV_*` variables (they point at the company folder you started from). |
 | Guard hook (`company-guard.py`) | Fail-closed `PreToolUse` hook in `~/.claude/settings.json` (`onFailure: block`). A Read/Edit/Write/Glob/Grep/Bash call is blocked when the session sits in company A's folder but was not started through A's wrapper (env `COMPANY_ISOLATION_ID` + `--settings <A settings>` on the Claude process), or when it targets another company's folder or `~/.claude/projects/<other company>`. Outside company folders it stays silent, so plain `claude` keeps working. Folder map: `~/.config/company-isolation/company-map.json`. |
-| Claude state and hook-planting files | `~/.claude.json*`, `~/.claude/backups`, `~/.claude/history.jsonl` and transcripts (`~/.claude/projects/**/*.jsonl`) are denied to file tools and the shell (the shell loses all of `~/.claude/projects`; auto memory stays usable). Edits to `**/.claude/settings*.json`, `**/.envrc`, `**/.husky/**` and `~/.claude/hooks/**` are denied, because each runs code later outside the sandbox. |
+| Claude state and hook-planting files | `~/.claude.json*`, `~/.claude/backups`, `~/.claude/history.jsonl` and transcripts (`~/.claude/projects/**/*.jsonl`) are denied to file tools and the shell (the shell loses all of `~/.claude/projects`; auto memory stays usable). Edits to `**/.claude/settings*.json`, `**/.envrc`, `.husky/**` at each repository root (not `node_modules`) and `~/.claude/hooks/**` are denied, because each runs code later outside the sandbox. |
 | Shared MCP exec tools | Tools that run arbitrary code or read any host file are denied in every company: `mobile` (`repl_spawn`, `repl_send`, `repl_key`, `system`, `flow`), `playwright` (`browser_run_code_unsafe`, `browser_file_upload`), `metro-mcp` (`setup_statusline`, `install_certificate`). Add more per server with `deny_tools`. |
 
 ### Account-wide connector isolation (chosen method)
@@ -239,11 +239,16 @@ lib/company-guard.py       fail-closed PreToolUse guard (installed to ~/.config/
 lib/ci-guard.py            PreToolUse hook: manual CI jobs prompt unless the repo is in ci_jobs.no_prompt_repos
 tests/test-guard.sh        guard unit tests (fake home)
 tests/fake-home.sh         install / apply / idempotence / rollback in a throwaway HOME
+tests/test-session-fixes.sh  scripts/session-fixes.py on a multi-company hand-built layout
+tests/claude-edit-deny-probe.sh  .git Edit denies checked with Claude Code itself (one headless session)
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
+scripts/session-fixes.py   git and CI rules for hand-built installs under ~/.claude (dry run, rollback)
 docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
 docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
 lib/kubectl-ro.in          kubectl-ro wrapper template
+lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
+lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 examples/companies.example.json

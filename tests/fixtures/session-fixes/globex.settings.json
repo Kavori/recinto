@@ -1,0 +1,21 @@
+{
+  "sandbox": {
+    "enabled": true,
+    "filesystem": {
+      "allowRead": [
+        "~/Documents/projects.nosync/acme/globex"
+      ]
+    },
+    "network": {
+      "allowedDomains": [
+        "gitlab.com"
+      ]
+    }
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/Documents/projects.nosync/umbrella/**)",
+      "Edit(~/Documents/projects.nosync/umbrella/**)"
+    ]
+  }
+}

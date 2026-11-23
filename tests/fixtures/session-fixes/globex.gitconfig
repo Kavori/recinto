@@ -1,0 +1,11 @@
+# globex: token = GITLAB_TOKEN (fine-grained, group globex-group)
+# Only gitlab.com/globex-group/ is rewritten to HTTPS and gets the token. Every other org/group on gitlab.com
+# keeps its SSH remote and your normal SSH key (untouched; fails only inside the sandbox).
+[url "https://gitlab.com/globex-group/"]
+	insteadOf = git@gitlab.com:globex-group/
+	insteadOf = ssh://git@gitlab.com/globex-group/
+[credential "https://gitlab.com"]
+	# empty value resets earlier helpers (Apple git's osxkeychain) for this host, so tokens are never cached
+	helper =
+[credential "https://gitlab.com/globex-group/"]
+	helper = !~/.config/git/company/token-helper.sh GITLAB_TOKEN oauth2

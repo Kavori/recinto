@@ -1,0 +1,100 @@
+{
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": true,
+    "excludedCommands": [
+      "docker *"
+    ],
+    "filesystem": {
+      "denyRead": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.kube",
+        "~/.company-env",
+        "~/.config/gh",
+        "~/Library/Application Support/glab-cli",
+        "~/.docker/config.json",
+        "~/.terraform.d",
+        "~/Library/Keychains",
+        "~/Library/Application Support/orca",
+        "~/orca",
+        "~/Documents/projects.nosync"
+      ],
+      "allowWrite": [
+        "~/.npm",
+        "~/Library/pnpm",
+        "~/Library/Caches/Yarn",
+        "~/Library/Caches/pnpm",
+        "~/Library/Caches/go-build",
+        "~/Library/Caches/ms-playwright",
+        "~/Library/Caches/Cypress",
+        "~/.cache",
+        "~/go/pkg/mod",
+        "~/.bun/install/cache"
+      ],
+      "denyWrite": [
+        "~/.company-env"
+      ]
+    },
+    "credentials": {
+      "envVars": [
+        {
+          "name": "ORCA_AGENT_HOOK_TOKEN",
+          "mode": "deny"
+        }
+      ]
+    },
+    "network": {
+      "strictAllowlist": true,
+      "allowLocalBinding": true,
+      "allowedDomains": [
+        "registry.npmjs.org",
+        "registry.yarnpkg.com",
+        "repo.yarnpkg.com",
+        "nodejs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "proxy.golang.org",
+        "sum.golang.org"
+      ],
+      "allowMachLookup": [
+        "com.apple.trustd.agent"
+      ]
+    }
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/.ssh/**)",
+      "Edit(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Edit(~/.aws/**)",
+      "Read(~/.kube/**)",
+      "Edit(~/.kube/**)",
+      "Read(~/.company-env/**)",
+      "Edit(~/.company-env/**)",
+      "Read(~/.config/gh/**)",
+      "Edit(~/.config/gh/**)",
+      "Read(~/Library/Application Support/glab-cli/**)",
+      "Edit(~/Library/Application Support/glab-cli/**)",
+      "Read(~/.docker/config.json)",
+      "Read(~/.terraform.d/**)",
+      "Read(~/Library/Application Support/orca/**)",
+      "Edit(~/.gitconfig)",
+      "Edit(~/.config/git/**)",
+      "Edit(~/.zshrc)",
+      "Edit(~/.claude/company-launch.zsh)",
+      "Edit(~/.claude/investigate-settings.json)"
+    ],
+    "ask": [
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(git push * main)",
+      "Bash(git push * master)",
+      "Bash(docker *)"
+    ]
+  }
+}

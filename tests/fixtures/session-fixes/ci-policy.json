@@ -1,0 +1,43 @@
+{
+  "umbrella": {
+    "no_prompt_repos": [
+      "platform/repos/app",
+      "platform/repos/umbrella",
+      "platform/repos/sdk.js",
+      "platform/repos/packages/*",
+      "platform/repos/poc/*",
+      "psc/repos/api"
+    ],
+    "prompt_repos": [
+      "psc/repos/infra",
+      "*infra*",
+      "*gitops*",
+      "*opentofu*",
+      "*terraform*",
+      "*k8s*",
+      "*kubernetes*",
+      "*helm*",
+      "*deploy*",
+      "*dns*"
+    ]
+  },
+  "initech": {
+    "no_prompt_repos": [
+      "repos/frontend/*",
+      "repos/backend/*",
+      "repos/docs"
+    ],
+    "prompt_repos": [
+      "repos/infrastructure/*",
+      "*infra*",
+      "*stacks*",
+      "*gitops*",
+      "*opentofu*",
+      "*terraform*",
+      "*k8s*",
+      "*kubernetes*",
+      "*helm*",
+      "*deploy*"
+    ]
+  }
+}

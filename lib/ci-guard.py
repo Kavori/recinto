@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """company-isolation CI-job hook (PreToolUse, Bash). Fails safe: anything unclear -> "ask".
 
-Commands that start CI work: glab ci|pipeline trigger/run/retry/run-trig, glab job play/retry,
-gh workflow run, gh run rerun.
+Commands that start or change CI work: glab ci|pipeline trigger/run/retry/run-trig/cancel/delete,
+glab job play/retry/cancel, gh workflow run, gh run rerun/cancel/delete. gh api / glab api calls that
+are not plain GETs (a method other than GET, fields or --input without -X GET, graphql) always ask.
 
 * The repository is taken from `-R/--repo`, $GITLAB_REPO/$GL_REPO/$GH_REPO, or the working
   folder (after leading `cd <dir> &&` steps). A worktree counts as its main repository.
@@ -14,6 +15,16 @@ gh workflow run, gh run rerun.
                                                 other verbs: no opinion (normal permission flow)
     - otherwise, or repo/company unknown     -> ask
 * Anything else in the command (pipes, ;, $( ), env prefixes, sh -c ...) -> ask.
+* Commands that start no CI work: no opinion when every glab/gh call found anywhere in them (loops,
+  quoted strings, $( ), literal sh -c scripts) is a known read (gh pr list/view/status/checks/diff,
+  gh run list/view/watch, glab mr list/view, glab ci list/view/status, ...), with a literal
+  subcommand. Still ask on eval, backticks, sh -c with a variable, a $VAR or $( ) in command
+  position, glab/gh passed to another program (xargs, env, find -exec, ...), or any other call.
+  Redirects (> file, 2>&1, < file), pipes and variables or $( ) as arguments are fine.
+* Heredoc bodies are data (cat <<'EOF' ... EOF, git commit -F - <<EOF): a gh/glab word inside one
+  is not a call. Still ask when the command also runs a shell, interpreter, eval, source or xargs
+  (bash <<EOF, sh -s, cat <<EOF | sh, python3 - <<EOF) and a body mentions glab/gh, when an unquoted
+  body has $( ) or backticks that mention them, or when a heredoc has no closing line.
 Deny and ask rules still apply on top (hook "allow" never beats a deny rule).
 
 Usage (settings.json hook): python3 ci-guard.py <company-map.json>
@@ -22,7 +33,7 @@ import fnmatch, json, os, re, shlex, subprocess, sys
 
 HOME = os.path.realpath(os.path.expanduser("~"))
 RELEVANT = re.compile(r"\b(glab|gh)\b")
-VERB_WORDS = re.compile(r"\b(trigger|run|retry|rerun|run-trig|play)\b")
+VERB_WORDS = re.compile(r"\b(trigger|run|retry|rerun|run-trig|play|cancel|delete|api)\b")
 
 
 def out(decision, reason):
@@ -53,13 +64,259 @@ def ci_verb(words):
         i += 1
     p = tuple(pos)
     if tool == "glab":
-        if len(p) == 2 and p[0] in ("ci", "pipeline") and p[1] in ("trigger", "run", "retry", "run-trig"):
+        if len(p) == 2 and p[0] in ("ci", "pipeline") and p[1] in ("trigger", "run", "retry", "run-trig", "cancel", "delete"):
             return tool, p[1]
-        if p == ("job", "play") or p == ("job", "retry"):
+        if p in (("job", "play"), ("job", "retry"), ("job", "cancel")):
             return tool, p[1]
     else:
-        if p in (("workflow", "run"), ("run", "rerun")):
+        if p in (("workflow", "run"), ("run", "rerun"), ("run", "cancel"), ("run", "delete")):
             return tool, p[1]
+    return None
+
+
+READS = {
+    "gh": {("pr", "list"), ("pr", "view"), ("pr", "status"), ("pr", "checks"), ("pr", "diff"),
+           ("run", "list"), ("run", "view"), ("run", "watch"), ("repo", "view"), ("issue", "list"),
+           ("issue", "view"), ("issue", "status"), ("workflow", "list"), ("workflow", "view"),
+           ("release", "list"), ("release", "view"), ("auth", "status"), ("status",)},
+    "glab": {("mr", "list"), ("mr", "view"), ("mr", "diff"), ("ci", "list"), ("ci", "view"), ("ci", "status"),
+             ("ci", "get"), ("ci", "trace"), ("pipeline", "list"), ("pipeline", "status"), ("pipeline", "get"),
+             ("issue", "list"), ("issue", "view"), ("repo", "view"), ("auth", "status"), ("job", "trace"),
+             ("job", "view")},
+}
+API_VALUE_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input", "-H", "--header", "-q", "--jq",
+                   "-t", "--template", "--hostname", "--cache", "-p", "--preview"}
+
+
+def api_get(words):
+    """True for `gh|glab api <endpoint> ...` that is a plain GET of a REST path."""
+    i = words.index("api") + 1
+    method, fields, endpoint = None, False, None
+    while i < len(words):
+        w = words[i]
+        k, eq, v = w.partition("=") if w.startswith("--") else (w, "", "")
+        if w.startswith("-X") and len(w) > 2:
+            method = w[2:]
+        elif k in ("-X", "--method"):
+            method = v if eq else (words[i + 1] if i + 1 < len(words) else "")
+            i += 0 if eq else 1
+        elif k in ("-f", "-F", "--field", "--raw-field", "--input") or re.match(r"^-[fF].", w):
+            fields = True
+            i += 0 if (eq or len(w) > 2 and not w.startswith("--")) else 1
+        elif k in API_VALUE_FLAGS:
+            i += 0 if eq else 1
+        elif not w.startswith("-") and endpoint is None:
+            endpoint = w
+        i += 1
+    if method is not None and method.upper() != "GET":
+        return False
+    if fields and method is None:
+        return False                                  # fields switch gh/glab api to POST
+    return bool(endpoint) and endpoint.strip("/").lower() != "graphql"
+HIDE_HINT = re.compile(r"\b(glab|gh)\s+[\"']?[$`]")          # gh $SUB ...: subcommand not literal
+VAR_CMD = re.compile(r"(^|[;&|(\n]|\b(do|then|else)\b)\s*[\"']?\$")   # $VAR / $( ) as a command word
+KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "done", "fi"}
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)$")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+TOOL_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(glab|gh)($|[^A-Za-z0-9_.-])")
+
+
+RUNNER_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(?:[A-Za-z0-9_./-]*/)?(sh|bash|zsh|dash|ksh|fish|eval|xargs|exec|env|sudo|doas"
+                         r"|ssh|su|python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)($|[^A-Za-z0-9_.-])")
+SOURCE_CMD = re.compile(r"(^|[;&|(\n`]|\$\(|\b(do|then|else)\b)\s*(\.|source)\s")
+
+
+def strip_heredocs(cmd):
+    """(command with heredoc bodies removed, reason to ask or None). Each `<<[-]WORD` outside quotes
+    and comments (also inside "$( )") becomes `< /dev/null`; its body lines up to the closing WORD
+    line are dropped. A heredoc without its closing line leaves the command unchanged."""
+    if "<<" not in cmd:
+        return cmd, None
+    out, bodies, i, n = [], [], 0, len(cmd)
+    st, pend = [], []                        # context stack: "'", '"', "(" ; pending (word, tabs, quoted)
+    while i < n:
+        c, top = cmd[i], (st[-1] if st else None)
+        if top == "'":
+            out.append(c)
+            if c == "'":
+                st.pop()
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(cmd[i:i + 2]); i += 2; continue
+        if cmd.startswith("$(", i) and not cmd.startswith("$((", i):
+            st.append("("); out.append("$("); i += 2; continue
+        if top == '"':
+            if c == '"':
+                st.pop()
+            if c == "\n" and pend:
+                return cmd, None
+            out.append(c); i += 1
+            continue
+        if c in "'\"":
+            st.append(c); out.append(c); i += 1; continue
+        if c == ")" and top == "(":
+            st.pop(); out.append(c); i += 1; continue
+        if c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
+            j = cmd.find("\n", i)
+            j = n if j < 0 else j
+            out.append(cmd[i:j]); i = j; continue
+        if cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and not (i > 0 and cmd[i - 1] == "<"):
+            m = re.match(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([A-Za-z0-9_.:+-]+))", cmd[i:])
+            if not m:
+                return cmd, None
+            word = m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(5)
+            pend.append((word, m.group(1) == "-", m.group(5) is None or m.group(4) == "\\"))
+            out.append(" < /dev/null ")
+            i += m.end()
+            continue
+        if c == "\n" and pend:
+            out.append("\n")
+            i += 1
+            for word, tabs, quoted in pend:
+                body = []
+                while True:
+                    if i >= n:
+                        return cmd, None
+                    j = cmd.find("\n", i)
+                    line = cmd[i:(n if j < 0 else j)]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip("\t") if tabs else line) == word:
+                        break
+                    body.append(line)
+                bodies.append(("\n".join(body), quoted))
+            pend = []
+            continue
+        out.append(c)
+        i += 1
+    if pend or not bodies:
+        return cmd, None
+    rest = "".join(out)
+    for body, quoted in bodies:
+        if not quoted and ("`" in body or "$(" in body) and TOOL_WORD.search(body):
+            return rest, "unquoted heredoc with $( ) or backticks that mention glab/gh"
+    if any(TOOL_WORD.search(b) for b, _ in bodies):
+        m = RUNNER_WORD.search(rest) or SOURCE_CMD.search(rest)
+        if m:
+            return rest, f"a heredoc that mentions glab/gh, with {m.group(2) if m.re is RUNNER_WORD else m.group(3)} in the command"
+    return rest, None
+
+def positionals(words, n=2):
+    pos, i = [], 1
+    while i < len(words) and len(pos) < n:
+        w = words[i]
+        if w in ("-R", "--repo"):
+            i += 2
+            continue
+        if not w.startswith("-"):
+            pos.append(w)
+        i += 1
+    return pos
+
+
+def is_read(words):
+    tool = os.path.basename(words[0])
+    pos = positionals(words)
+    if pos[:1] == ["api"]:
+        return api_get(words)
+    if any("$" in w or "`" in w for w in pos) or any(w.startswith("$") for w in words[1:3]):
+        return False
+    return tuple(pos[:1]) in READS[tool] or tuple(pos) in READS[tool]
+
+
+def api_unquoted_var(cmd):
+    """True when a `gh|glab api` call has a $ outside double quotes (word splitting could add flags)."""
+    for m in re.finditer(r"\b(glab|gh)\s+api\b", cmd):
+        q = None
+        for ch in cmd[m.end():]:
+            if q:
+                if ch == q:
+                    q = None
+            elif ch in "\"'":
+                q = ch
+            elif ch in ";&|\n":
+                break
+            elif ch == "$":
+                return True
+    return False
+
+
+def hidden(cmd, depth=0, strict=True):
+    """None when nothing in cmd can hide a glab/gh call and no call starts CI work, else why not.
+    strict: every glab/gh call must also be a known read (used for loops, quotes and $( ))."""
+    if depth > 3:
+        return "nested too deep"
+    if "`" in cmd:
+        return "backticks"
+    if api_unquoted_var(cmd):
+        return "gh/glab api with an unquoted variable"
+    try:
+        lex = shlex.shlex(cmd.replace("\n", ";"), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return "could not parse"
+    segs, cur = [], []
+    for t in toks:
+        if t and set(t) <= set("<>&") and set(t) & set("<>"):
+            continue                                  # > file, 2>&1, < file: the next word is a file, not a command
+        if t and set(t) <= set("&|;<>()"):
+            segs.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    segs.append(cur)
+
+    def inner(t):                                     # a quoted string or $( ) that may hold calls
+        if not TOOL_WORD.search(t):
+            return None
+        if re.search(r"\s|\$\(|;|&|\|", t):
+            return hidden(t.replace("$(", ";").replace(")", ";"), depth + 1, strict)
+        return f"{t} passed as an argument"
+
+    for s in segs:
+        i = 0
+        while i < len(s) and (s[i] in KEYWORDS or ASSIGN.match(s[i])):
+            if ASSIGN.match(s[i]):
+                r = inner(s[i].split("=", 1)[1])
+                if r:
+                    return r
+            i += 1
+        if i >= len(s):
+            continue
+        w, args = s[i], s[i + 1:]
+        base = os.path.basename(w)
+        if "$" in w:
+            return "a variable or $( ) in command position"
+        if base == "eval":
+            return "eval"
+        if base in ("glab", "gh"):
+            if ci_verb(s[i:]):
+                return f"{base} CI command inside a compound command"
+            sub = positionals(s[i:])
+            if any("$" in w or "`" in w for w in (sub[:1] if sub[:1] == ["api"] else sub)):
+                return f"{base} subcommand is not literal"
+            if positionals(s[i:], 1) == ["api"] and not api_get(s[i:]):
+                return f"{base} api call that is not a plain GET"
+            if strict and not is_read(s[i:]):
+                return f"{' '.join([base] + positionals(s[i:]))} is not a known read"
+            continue
+        if INTERPRETERS.match(base) and any(TOOL_WORD.search(t) for t in args):
+            return f"{base} code that mentions glab/gh"
+        if base in SHELLS and "-c" in args:
+            j = args.index("-c")
+            script = args[j + 1] if j + 1 < len(args) else ""
+            if "$" in script:
+                return f"{base} -c with a variable"
+            r = hidden(script, depth + 1, strict)
+            if r:
+                return r
+            args = args[:j] + args[j + 2:]
+        for t in args:
+            r = inner(t)
+            if r:
+                return r
     return None
 
 
@@ -93,7 +350,11 @@ def main():
     if inp.get("tool_name") != "Bash":
         sys.exit(0)
     cmd = (inp.get("tool_input") or {}).get("command") or ""
-    if not (RELEVANT.search(cmd) and VERB_WORDS.search(cmd)):
+    cmd, why = strip_heredocs(cmd)
+    if why:
+        ask(why)
+    if not ((RELEVANT.search(cmd) and VERB_WORDS.search(cmd)) or HIDE_HINT.search(cmd)
+            or (VERB_WORDS.search(cmd) and VAR_CMD.search(cmd))):
         sys.exit(0)                                   # cheap pre-filter: nothing CI-like
     with open(sys.argv[1]) as f:
         comp = json.load(f)["companies"]
@@ -118,9 +379,10 @@ def main():
     # glab/gh run through something else: `env glab`, `X=1 glab`, `time glab`, `xargs glab` ...
     nested = nested or any(os.path.basename(t) in ("glab", "gh") for s, _ in segs for t in s[1:])
     if not hits:
-        if nested or "$(" in cmd or "`" in cmd:
-            ask("a glab/gh CI command inside a subshell, quotes or variables")
-        sys.exit(0)                                   # mentions glab/gh but starts no CI work
+        why = hidden(cmd, strict=bool(nested or "$(" in cmd or "`" in cmd))
+        if why:
+            ask(f"a glab/gh CI command inside a subshell, quotes or variables ({why})")
+        sys.exit(0)                                   # mentions glab/gh but starts no CI work (reads only)
     if len(hits) > 1 or nested or "$" in cmd or "`" in cmd:
         ask("CI command combined with other commands or variables")
     idx, (tool, verb) = hits[0]

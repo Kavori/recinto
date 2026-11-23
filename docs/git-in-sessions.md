@@ -49,8 +49,9 @@ hook decides: `ci-guard.py` (matcher `Bash`, `onFailure: "block"`, policy in `co
 ```
 
 **Commands covered:**
-- glab: `glab ci|pipeline trigger|run|retry|run-trig`, `glab job play|retry`.
-- gh: `gh workflow run`, `gh run rerun`.
+- glab: `glab ci|pipeline trigger|run|retry|run-trig|cancel|delete`, `glab job play|retry|cancel`.
+- gh: `gh workflow run`, `gh run rerun|cancel|delete`.
+- `gh api` / `glab api` calls that are not plain GETs (`-X`/`--method` other than GET, `-f`/`-F`/`--field`/`--raw-field`/`--input` without `-X GET`, `graphql`, or a `$` outside double quotes in the call) always ask.
 
 **Which repository:**
 - **Target:** `-R/--repo` (or `$GITLAB_REPO`/`$GL_REPO`/`$GH_REPO`), else the working folder after leading `cd <dir> &&` steps.
@@ -66,6 +67,20 @@ hook decides: `ci-guard.py` (matcher `Bash`, `onFailure: "block"`, policy in `co
 | matches `no_prompt_repos`, verb `trigger` | **allow**: plays the manual job with no prompt |
 | matches `no_prompt_repos`, other verbs (`run`, `retry`, …) | no opinion: normal permission flow, never auto-allowed |
 | anything else: unlisted or unknown repository, a repository of another company, pipes, `;`, `$( )`, `sh -c`, env prefixes, unreadable policy, hook error | **ask** |
+
+**Commands that start no CI work** (no opinion, so the normal permission flow and sandbox auto-allow apply):
+when every glab/gh call found anywhere in the command, including loop bodies, quoted strings, `$( )`
+and literal `sh -c '...'` scripts, is a known read with a literal subcommand:
+`gh pr list|view|status|checks|diff`, `gh run list|view|watch`, `gh repo view`, `gh issue list|view|status`,
+`gh workflow list|view`, `gh release list|view`, `gh status`, `gh auth status`,
+`glab mr list|view|diff`, `glab ci list|view|status|get|trace`, `glab pipeline list|status|get`,
+`glab issue list|view`, `glab repo view`, `glab auth status`, `glab job trace|view`, and plain-GET
+`gh api`/`glab api` reads. Redirects (`> file`, `2>&1`, `< file`), pipes (`| grep`, `| jq`) and variables
+or `$( )` used as arguments (`gh run view "$id" --log-failed`) are fine. It still asks when the command uses
+`eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command, glab/gh handed to another
+program (`xargs`, `env`, `find -exec`, ...), interpreter code that mentions glab/gh (`python -c`,
+`node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand (`gh $SUB view`), or any other
+glab/gh call.
 
 **Why this design:**
 - **Prompting is the default.** A new repository, typically a new infra repo, prompts until someone lists it as safe. `prompt_repos` always wins, so a broad `no_prompt_repos` glob can't cover infra by accident. A bare `*` in `no_prompt_repos` is refused.
@@ -105,13 +120,203 @@ With `"repo_git_write": true`, `install.sh` scans the company's folders (it alwa
 - It skips nested companies, `node_modules`, `vendor` and similar folders.
 - It adds each repository's `.git` to the company's sandbox `allowWrite`.
 - It keeps these in `denyWrite`, which wins over `allowWrite`:
-  - `.git/hooks`, `.git/config` and `.git/modules`;
+  - `.git/hooks`, `.git/config`, `.git/config.worktree` and `.git/modules`;
   - `worktrees/<name>/config.worktree` for every linked worktree.
 
   Those paths would let a session plant a hook or a `core.hooksPath` that runs later outside the sandbox.
-- It warns about an absolute `core.hooksPath`. Make sure the sandbox can't write that folder.
+  `.git/config.worktree` matters in repositories with `extensions.worktreeConfig` on.
+- The sandbox only covers Bash. The Edit and Write tools get permission rules for the same paths in
+  every company: `Edit(**/.git/hooks/**)`, `Edit(**/.git/config)`, `Edit(**/.git/config.worktree)`,
+  `Edit(**/.git/modules/**)`, `Edit(**/.git/worktrees/*/config.worktree)`, and the same with `//**/`
+  (absolute paths, which covers a linked worktree's gitdir in the main repository). Only `Edit(...)` is
+  used: `Write(...)` deny rules never match (Claude Code 2.1.330 warns "use Edit"), and Edit rules also
+  stop the Write tool. `tests/claude-edit-deny-probe.sh` checks this with Claude Code's own matcher.
+- The scan warns about SSH remotes of orgs that are not in the company's `git` orgs. `~/.ssh` is not
+  readable in sessions, so those fetches fail there.
+- An absolute `core.hooksPath` that points inside any company folder is added to `denyWrite`, both
+  as written and in the company folder's own case (macOS file systems ignore case, so
+  `~/work/ACME/old/.git/hooks` is the same folder as `~/work/acme/old/.git/hooks`). An absolute
+  `core.hooksPath` outside every company folder only gets a warning: make sure the sandbox can't write it.
 
 **Tradeoff.** Any session of that company can rewrite refs and objects of all of that company's repositories. That covers deleting local branches, moving another worktree's HEAD or index, and `git gc`. It cannot write other companies' repositories, and it cannot push without the token and server-side checks. Re-run `install.sh` after cloning a repository or adding a worktree, because paths are listed explicitly rather than with globs.
+
+## Hand-built installs: `scripts/session-fixes.py`
+
+Some machines were set up by hand before `install.sh` existed, with the company map, the company
+settings and the launcher under `~/.claude`. `scripts/session-fixes.py` brings those up to the
+same git and CI rules, for every company in `~/.claude/company-map.json` (or `--company <co>`).
+
+```
+python3 scripts/session-fixes.py --ci-policy ci-policy.json            # dry run: checks and every diff
+APPLY=1 python3 scripts/session-fixes.py --ci-policy ci-policy.json    # apply; prints the rollback id
+APPLY=1 python3 scripts/session-fixes.py rollback <ts>                 # restore (dry run without APPLY=1)
+```
+
+What it changes, and nothing else:
+- `~/.claude/settings.json`: the merge denies, no merge allow rules, the ci-guard hook (`onFailure: block`).
+- `~/.claude/hooks/ci-guard.py`: installed or updated from `lib/ci-guard.py`.
+- `~/.claude/company-map.json`: `ci_jobs` from `--ci-policy`, only for companies that have none yet.
+  Companies without a policy keep the default: ci-guard asks for every CI command.
+- each company's settings: the `repo_git_write` rules above (enumerated `.git` paths), and merge allow rules removed.
+- `~/.claude/company-launch.zsh`: the session git config block, `GH_CONFIG_DIR=~/.cache/gh-company/<co>`
+  and `CLAUDE_COMPANY=<co>`, each added once.
+- `~/.cache/gh-company/<co>/config.yml`: seeded when missing (no tokens; gh reads `GH_TOKEN` from the
+  env). The folder is added to the company's `allowWrite`, because `~/.config/gh` is denied in the sandbox.
+- each company's `permissions.deny`: the `.git` Edit denies below, dead `Write(...)` denies converted to
+  `Edit(...)`, and `Write(...)` denies committed in the company's repositories mirrored as
+  `Edit(**/<path>)` (except `state.json` rules). Repository files are not changed.
+- `--preamble-hook` (default `~/.claude/hooks/memory-preamble.sh`): a SessionStart hook that injects a
+  personal memory preamble gets a gate. Company sessions other than `personal` (from `CLAUDE_COMPANY`, or
+  `CLAUDE_COMPANY_SETTINGS` set by the company `.envrc`) skip it, or run `memory-preamble-<co>.sh` when
+  that exists. Unwrapped and personal sessions keep the preamble.
+- `--https-orgs FILE` (`{"<co>": {"github.com": ["Org"]}}`): SSH remotes of those orgs switch to HTTPS with
+  the company token inside Claude sessions only. The insteadOf rules (both SSH forms) and a credential
+  helper that reads the token variable go to `~/.config/git/company/<co>.session.gitconfig`, which the
+  launcher adds as one more `GIT_CONFIG_COUNT` entry after the company gitconfig. `~/.gitconfig`
+  includes only `<co>.gitconfig` (includeIf by folder), so git outside sessions keeps using SSH, and
+  `<co>.gitconfig` is not changed. It is added only when `~/.company-env/<co>/` already has the token file, the
+  `.envrc` exports the variable, the sandbox allows the host, and no other company's gitconfig claims the
+  org. Otherwise the dry run lists it as pending and the remote stays on SSH (`~/.ssh` stays denied).
+  The dry run lists every company's SSH remotes with their status.
+- `--company-bin DIR`: files in `DIR/<co>/` are installed in `~/.claude/company-bin/<co>/` (mode 755), the
+  launcher puts that folder first on `PATH` for the company's sessions, and every company gets an
+  `Edit(~/.claude/company-bin/**)` deny. Sessions can run the tools but not change them.
+- `--envrc-exports FILE` (`{"<co>": [["VAR", "file"]]}`): the company `.envrc` exports `VAR` from
+  `~/.company-env/<co>/<file>` only when the file exists. A changed `.envrc` is re-approved with
+  `direnv allow`, also on rollback.
+- `--orca-runtime-read` (off by default): the Orca runtime file becomes readable in every company's
+  sandbox (an `allowRead` for that one file, write and Edit denied; the rest of the folder stays
+  denied). The user-level `Read(...)` deny for the folder is not changed, so the Read tool stays
+  blocked; Bash can read it. The file holds the runtime's auth token, and the Orca CLI also needs
+  the runtime socket or its local websocket, which stay closed.
+
+- `--gh-actions-logs`: every company whose sandbox allows `github.com` also allows
+  `results-receiver.actions.githubusercontent.com`, where `api.github.com` redirects `gh run view --log`,
+  `--log-failed` and `--job <id> --log`. Job logs fetched with `gh api .../jobs/<id>/logs` redirect to
+  `*.blob.core.windows.net`, which stays closed.
+
+- `--worktree-git`: session-only git defaults in the launcher (`GIT_CONFIG_COUNT`):
+  `branch.autoSetupMerge=false` and `push.default=current`. With `.git/config` read-only, git can't
+  record an upstream, so `git worktree add -b x origin/y` (exit 255) and `git checkout -b x origin/y`
+  used to fail. Now they create the branch without one, and `git push` pushes it under the same name.
+  `git push -u` still pushes and exits 0. It only warns that it can't record the upstream.
+  `git branch -u` and `--track` still fail. Use `git pull origin <branch>` for pulls.
+  The per-worktree `.git/worktrees/<n>/config.worktree` denyWrite is kept only in repositories
+  with `extensions.worktreeConfig` on. Without that setting git never reads those files, and a
+  session can't turn it on because extensions are read only from the locked `.git/config`. Stale
+  entries are removed, since they blocked `git worktree prune` and re-adding that name. The Edit
+  denies and `.git/config`, `.git/hooks`, `.git/modules` and `.git/config.worktree` stay as they are.
+
+- `--husky-scope`: `.husky` (git hooks that run outside the sandbox) is denied at repository roots
+  only. The user-level `Edit(//**/.husky/**)` also matched `node_modules/**/.husky`, so `pnpm install`
+  failed with EPERM. Each company gets `Edit(//<checkout>/.husky/**)` for its main checkouts and
+  `Edit(//<folder>/*/.husky/**)` for each folder that holds linked worktrees, so a new worktree in a
+  known folder is covered without a re-run. Re-run after cloning a repository elsewhere.
+  `lib/generate.py` writes the same rules for `install.sh` (with `--scan`).
+
+- `--env-templates`: the company `Edit(**/.env.*)` / `Edit(**/.env*)` wildcard denies (they blocked
+  `.env.example`) become one explicit list, the same in every company: `.env`, `.env.local`,
+  `.env.*.local`, `.env.production`, `.env.prod`, `.env.development`, `.env.dev`, `.env.staging`,
+  `.env.stage`, `.env.test`, `.env.qa`, `.env.preview`, `.env.ci`, `.env.keys`, `.env.vault`.
+  `.env.example`, `*.example` and `*.sample` are writable. The dry run lists `Read(./.env.*)` /
+  `Edit(./.env.*)` rules committed in repositories (the Crisol scaffold template adds them): those
+  still block `.env.example` in that repository, including `git status` with EPERM, and need a fix
+  in the repository (repository files are never changed).
+
+- `--nested-envrc`: direnv loads only the nearest `.envrc`, so a `.envrc` inside a company folder that
+  lacks the company exports gave sessions started below it no company settings. Each such file gets
+  the missing `CLAUDE_COMPANY_SETTINGS` / `GH_CONFIG_DIR` / `GLAB_CONFIG_DIR` export lines of the
+  company `.envrc` appended (its own lines are kept, then `direnv allow`, also on rollback). Files
+  that use `source_up`, files under `node_modules` and similar, and files committed in a repository
+  are reported, not changed. A file that points `CLAUDE_COMPANY_SETTINGS` at another company is a
+  warning. No `.envrc` is ever deleted.
+
+**Built-in Claude Code sandbox limits (same in every company, not set by these settings):**
+- No writes under `.claude/skills`, `.claude/agents` or `.claude/commands` in the project, and
+  `allowWrite` can't open them. A write-mode `crisol-sync` must run outside the session
+  (`crisol-sync --check` works). The same applies to `lessons.md` and other files kept under
+  `.claude/skills`.
+- `diff -`, `diff /dev/fd/0` and `diff <(...)` fail with "Operation not permitted" even with no rules.
+  Use `git diff --no-index -- - FILE`, `cmp - FILE`, or write to `$TMPDIR` and diff two files.
+- `excludedCommands` matches the whole command only. `cd DIR && orca-session ...`, `;`, pipes,
+  redirects (`2>&1` too), env prefixes and `$(...)` keep the helper in the sandbox, where it can't
+  read the Orca runtime and says so. Run it by its full path as its own Bash call and pass folders
+  as arguments.
+- A new entry under `.git/worktrees/` can't be created once the repository has a worktree, so
+  `git worktree add` fails there with "could not create directory of .git/worktrees/<n>".
+  Use `orca-session create` (it runs outside the sandbox, own company only, and asks each time),
+  or add the worktree outside the session. `git worktree prune` works.
+- Crisol `state.json` denies committed in a repository's `.claude/settings.json` also become
+  sandbox denies, so `crisol-state` can't write. Remove them in the repository. Crisol's
+  `guard-artifacts.sh` hook still blocks direct Edit/Write of `state.json`.
+
+- `--orca-helper`: installs `lib/orca-session.in` as `~/.claude/company-bin/<co>/orca-session` (mode 555)
+  for every company; see below. `--helper-python` (default `/usr/bin/python3`) and `--orca-cli`
+  (default `/Applications/Orca.app/Contents/Resources/bin/orca`) are written into each copy.
+
+### Orca worktrees and sessions: `lib/orca-session.in`
+
+Company sessions can't read the Orca folder (it holds the runtime's auth token) and can't reach its
+socket, so they can't drive Orca. `orca-session` gives them three fixed actions for their own
+company only:
+
+```
+orca-session list [REPO]
+orca-session create REPO NAME [--base REF] [--brief TEXT | --brief-file FILE]
+orca-session open WORKTREE [--brief TEXT | --brief-file FILE]
+```
+
+- REPO must be a git repository registered in Orca, WORKTREE one of its worktrees, FILE a text file,
+  all inside the company's own folders after resolving symlinks (longest root wins, so a parent
+  company can't reach a nested one). The repository's Orca worktree base folder must be inside the
+  company too, and a path Orca reports outside it is flagged.
+- `create` runs `orca worktree create --name=... --repo=path:... --no-parent --setup=skip`; with a brief
+  it adds `--agent=claude --surface=terminal --prompt=<brief>`. `open` runs
+  `orca agent launch --agent=claude --surface=terminal --worktree=path:... [--prompt=...]`. Values are
+  passed as `--flag=value`, so a brief can't inject flags. No other Orca command, flag or option.
+- The Orca CLI runs with a fixed environment (HOME, USER, LOGNAME, PATH, LANG; no `ORCA_*`,
+  `NODE_OPTIONS` or tokens) from `/`. The helper reads the runtime file only to redact the token
+  from anything it prints.
+- It refuses to run unless `CLAUDE_COMPANY` (set by the launcher) is its own company.
+
+**How it gets past the sandbox.** Each company's settings list the helper's absolute path in
+`sandbox.excludedCommands`. On Claude Code 2.1.330 that runs exactly `<path>` and `<path> <args>` outside
+the sandbox; checked on macOS: the bare name, compound commands (`&&`, `;`, `|`), redirects, `$( )`,
+backticks and env prefixes all stay sandboxed. Other companies don't list the path, so another
+company's helper runs sandboxed and fails. An `ask` rule for the path and for the bare name makes
+Claude ask before every run (ask beats allow, and "don't ask again" can't skip it). Sessions can't
+change the helper: `~/.claude/company-bin` is in the sandbox `denyWrite` and has an `Edit(...)` deny.
+Tests: `tests/test-session-fixes.sh` (fake Orca CLI).
+
+### Bitbucket pipelines: `lib/bb-pipelines`
+
+A read-only Pipelines viewer for sessions: `bb-pipelines <repo> [n]`, `bb-pipelines <repo> steps <build>`,
+`bb-pipelines <repo> log <build> [step]`. It sends GET requests only (options are refused), passes the
+credentials to curl on a file descriptor rather than the command line, and does not forward them on
+redirects. It needs `BITBUCKET_EMAIL` (Atlassian account email) and `BITBUCKET_TOKEN` (an API token
+with `read:repository:bitbucket` and `read:pipeline:bitbucket`), and the sandbox must allow
+`api.bitbucket.org`. Set `DEFAULT_WORKSPACE` in the installed copy (or export `BITBUCKET_WORKSPACE`)
+and install it with `--company-bin`:
+
+```
+mkdir -p company-bin/<co> && sed 's/^DEFAULT_WORKSPACE=.*/DEFAULT_WORKSPACE="<workspace>"/' lib/bb-pipelines > company-bin/<co>/bb-pipelines
+echo '{"<co>": [["BITBUCKET_EMAIL", "bitbucket-user"], ["BITBUCKET_USERNAME", "bitbucket-username"]]}' > exports.json
+python3 scripts/session-fixes.py --company-bin company-bin --envrc-exports exports.json   # dry run first
+```
+
+The policy file has the same shape as `ci_jobs`:
+`{"<co>": {"no_prompt_repos": ["apps/*"], "prompt_repos": ["*infra*", "*gitops*"]}}`.
+`"*"` in `no_prompt_repos` is refused.
+
+Checks and warnings in the dry run:
+- each company's git hosts, whether its gitconfig has a credential helper (a company without one
+  gets a no-op include), and whether a `Bash(aws*)` deny is in place;
+- absolute `core.hooksPath` and `include.path` values in each repository's config files;
+- repository-level deny rules for merges, CI or `state.json` (reported, never changed).
+
+Each changed file is backed up as `<file>.bak-sessfix-<ts>` and listed in
+`~/.claude/session-fixes/<ts>.json`, which `rollback <ts>` reads. A second run reports 0 changes.
+Re-run it after cloning a repository or adding a worktree. Tests: `tests/test-session-fixes.sh`.
 
 ## Repository rules this template cannot change
 
@@ -122,7 +327,11 @@ A repository's committed `.claude/settings.json` loads in every session started 
   script, the sanctioned writer) from writing `state.json`. Remove such rules in the repository
   and keep the restriction in a PreToolUse hook on Edit/Write instead (Crisol's
   `guard-artifacts.sh` already does this).
+- **`Read(./.env.*)` / `Edit(./.env.*)` there become sandbox denies too**, and they match `.env.*`
+  files at any depth in the repository, not only at its root. They block `.env.example`, and
+  `git status` fails with "Operation not permitted" on such files. Deny the secret names instead (the list under
+  `--env-templates`).
 
-The baseline `Edit(//**/.claude/settings*.json)`, `.envrc` and `.husky/**` denies work the same
-way. They are write denies everywhere, so extracting an archive of a repository that contains
+The baseline `Edit(//**/.claude/settings*.json)` and `.envrc` denies, and the per-repository
+`.husky` denies, work the same way. They are write denies everywhere, so extracting an archive of a repository that contains
 `.claude/settings.json` into the scratchpad fails. Use `git clone` or `git worktree add` instead.

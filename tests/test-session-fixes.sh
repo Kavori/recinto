@@ -1,0 +1,731 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016,SC2015,SC2088  # literal $ and ~ in jq programs and hook commands; A && B || C on purpose
+# Offline end-to-end test of session-fixes.py in a throwaway HOME laid out like the Mac:
+# several companies, a nested company, worktrees, worktreeConfig, absolute hooksPath targets,
+# an existing ci_jobs policy, and a company without a token. Touches nothing outside a temp folder.
+#   tests/test-session-fixes.sh
+set -uo pipefail
+R="$(cd "$(dirname "$0")/.." && pwd)"; FX="$R/tests/fixtures/session-fixes"; S="$R/scripts/session-fixes.py"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+pass=0; fail=0
+ok()  { printf '  PASS  %s\n' "$*"; pass=$((pass+1)); }
+bad() { printf '  FAIL  %s\n' "$*"; fail=$((fail+1)); }
+chk() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
+
+mkdir -p "$T/real"; ln -s "$T/real" "$T/home"   # HOME behind a symlink, like /var -> /private/var on macOS
+export HOME="$T/home" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GITLAB_TOKEN BITBUCKET_TOKEN BITBUCKET_EMAIL BITBUCKET_USERNAME BITBUCKET_WORKSPACE COMPANY_ISOLATION_ID CLAUDE_COMPANY_SETTINGS || true
+P="$HOME/Documents/projects.nosync"; K="$P/acme"; C="$K/globex"; B="$K/initech"; CI="$P/umbrella"; PE="$P/personal"; HO="$P/hooli"
+G="$HOME/.config/git/company"
+mkdir -p "$HOME/.claude" "$G" "$HOME/elsewhere" "$HOME/orca/workspaces/sdk.js"
+printf '[user]\n\tname = t\n\temail = t@example.com\n' > "$HOME/.gitconfig"
+mkrepo() { mkdir -p "$1" && git -C "$1" init -q -b main && git -C "$1" commit -q --allow-empty -m init; }
+for d in "$K" "$C" "$B" "$CI" "$PE" "$HO"; do mkdir -p "$d/.claude"; : > "$d/.mcp.json"; done
+cp "$FX/globex.settings.json" "$C/.claude/settings.json"
+for co in acme initech umbrella personal hooli; do echo '{"sandbox":{"network":{"allowedDomains":["github.com"]}}}' > "$T/$co.json"; done
+cp "$T/acme.json" "$K/.claude/settings.json"; cp "$T/personal.json" "$PE/.claude/settings.json"; cp "$T/hooli.json" "$HO/.claude/settings.json"
+jq '.sandbox.filesystem.denyWrite=["~/Documents/projects.nosync/acme/globex","~/Documents/projects.nosync/acme/initech"]' "$T/acme.json" > "$K/.claude/settings.json"
+echo '{"sandbox":{"network":{"allowedDomains":["gitlab.com"]}},"permissions":{"allow":["Bash(glab mr merge 3)","Bash(npm test)"]}}' > "$CI/.claude/settings.json"
+echo '{"sandbox":{"network":{"allowedDomains":["gitlab.com"]}}}' > "$B/.claude/settings.json"
+jq '.hooks.PreToolUse=[{matcher:"Bash",hooks:[{type:"command",command:"python3 \"$HOME/.claude/hooks/company-guard.py\"",onFailure:"block"}]}]
+    | .permissions.allow=["Bash(gh pr merge *)","Bash(npm test)"]' "$FX/user.settings.json" > "$HOME/.claude/settings.json"
+cp "$FX/company-launch.zsh" "$HOME/.claude/company-launch.zsh"
+cp "$FX/globex.gitconfig" "$FX/token-helper.sh" "$G/"; chmod 755 "$G/token-helper.sh"
+sed 's/globex-group/umbrella-corp/g; s/globex/umbrella/g' "$FX/globex.gitconfig" > "$G/umbrella.gitconfig"
+sed 's#gitlab.com/globex-group#github.com/Acme#g; s#gitlab.com:globex-group#github.com:Acme#g; s#gitlab.com"#github.com"#' "$FX/globex.gitconfig" > "$G/acme.gitconfig"
+printf '# initech: token not set up yet\n' > "$G/initech.gitconfig"
+# repos
+mkrepo "$C/repos/backend/core"; mkrepo "$C/repos/infrastructure/gitops"
+mkrepo "$K/tools/repos/cli"; mkrepo "$K/shop/repos/web"; mkrepo "$K/internal/repos/website"
+git -C "$K/internal/repos/website" config core.hooksPath "$K/website/.git/hooks"
+mkrepo "$B/repos/frontend/app"; mkrepo "$B/repos/infrastructure/stacks"
+mkrepo "$CI/platform/repos/app"; mkrepo "$CI/platform/repos/sdk.js"; mkrepo "$CI/psc/repos/infra"; mkrepo "$CI/psc/repos/misc"
+git -C "$CI/platform/repos/app" config core.hooksPath .husky
+git -C "$CI/platform/repos/sdk.js" config extensions.worktreeConfig true
+git -C "$CI/platform/repos/sdk.js" config core.hooksPath "$P/UMBRELLA/sdk/.git/hooks"
+git -C "$CI/platform/repos/sdk.js" remote add origin https://gitlab.com/umbrella-corp/sdk.js.git
+git -C "$CI/psc/repos/infra" remote add origin https://gitlab.com/umbrella-corp/psc/infra.git
+git -C "$CI/platform/repos/sdk.js" worktree add -q "$HOME/orca/workspaces/sdk.js/w1" -b w1
+git -C "$CI/platform/repos/sdk.js" worktree add -q "$CI/platform/worktrees/sdk/w2" -b w2
+mkrepo "$PE/hobby/repos/backend-go"
+git -C "$PE/hobby/repos/backend-go" config core.hooksPath "$PE/oldfolder/backend-go/.git/hooks"
+mkrepo "$HO/client/repos/payments"; mkrepo "$HO/client/repos/payments/reference/example"
+git -C "$C/repos/backend/core" config core.hooksPath "$P/globex/globex-old/.git/hooks"
+mkdir -p "$CI/platform/repos/app/node_modules/dep"; git -C "$CI/platform/repos/app/node_modules/dep" init -q
+mkdir -p "$CI/psc/repos/infra/.claude"
+printf '{"permissions":{"deny":["Bash(glab mr merge*)","Edit(**/docs/ai/features/*/state.json)"]}}\n' > "$CI/psc/repos/infra/.claude/settings.json"
+# Write denies: dead ones in user/company settings, committed ones in repos (one in a backup folder)
+jq '.permissions.deny += ["Write(~/.npmrc)"]' "$HOME/.claude/settings.json" > "$T/u" && mv "$T/u" "$HOME/.claude/settings.json"
+jq '.permissions.deny = ["Write(~/.company-env/**)"]' "$K/.claude/settings.json" > "$T/k" && mv "$T/k" "$K/.claude/settings.json"
+mkdir -p "$CI/platform/repos/sdk.js/.claude/.crisol-pre-migration-1/.claude"
+printf '{"permissions":{"deny":["Write(./.env.*)","Write(./local.yaml)","Write(./local.yml)","Write(**/docs/ai/features/*/state.json)"]}}\n' > "$CI/platform/repos/sdk.js/.claude/settings.json"
+printf '{"permissions":{"deny":["Write(./old-secret.txt)"]}}\n' > "$CI/platform/repos/sdk.js/.claude/.crisol-pre-migration-1/.claude/settings.json"
+mkdir -p "$K/tools/repos/cli/.claude"; printf '{"permissions":{"deny":["Write(.env.local)"]}}\n' > "$K/tools/repos/cli/.claude/settings.json"
+mkdir -p "$C/repos/backend/core/.claude"
+# SSH remotes: hooli (no gh-token yet), acme (gh-token present, .envrc exports GH_TOKEN)
+git -C "$HO/client/repos/payments" remote add origin git@github.com:hooli-gh/payments.git
+git -C "$K/tools/repos/cli" remote add origin git@github.com:partner-org/cli.git
+git -C "$K/shop/repos/web" remote add origin git@github.com:Acme/web.git
+mkdir -p "$HOME/.company-env/acme" "$HOME/.company-env/hooli"; : > "$HOME/.company-env/acme/gh-token"
+printf '[ -f "$E/gh-token" ] && export GH_TOKEN="$(cat "$E/gh-token")"\n' > "$K/.envrc"; cp "$K/.envrc" "$HO/.envrc"
+printf '{"hooli":{"github.com":["hooli-gh"]},"acme":{"github.com":["partner-org"]}}\n' > "$T/https.json"
+# SessionStart preamble hook
+mkdir -p "$HOME/.claude/hooks"
+printf '#!/bin/bash\n# SessionStart hook: personal-memory preamble\n\necho '"'"'{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"personal-memory"}}'"'"'\n' > "$HOME/.claude/hooks/memory-preamble.sh"
+chmod 755 "$HOME/.claude/hooks/memory-preamble.sh"
+MAP="$HOME/.claude/company-map.json"
+jq -n --arg P "$P" --arg H "$HOME" '{companies:{
+  umbrella:{roots:[$P+"/umbrella",$H+"/orca/workspaces/sdk.js"],settings:($P+"/umbrella/.claude/settings.json")},
+  hooli:{roots:[$P+"/hooli"],settings:($P+"/hooli/.claude/settings.json")},
+  acme:{roots:[$P+"/acme"],settings:($P+"/acme/.claude/settings.json")},
+  globex:{roots:[$P+"/acme/globex"],settings:($P+"/acme/globex/.claude/settings.json"),
+    ci_jobs:{no_prompt_repos:["repos/backend/*"],prompt_repos:["repos/infrastructure/*","*gitops*"]}},
+  initech:{roots:[$P+"/acme/initech"],settings:($P+"/acme/initech/.claude/settings.json")},
+  personal:{roots:[$P+"/personal"],settings:($P+"/personal/.claude/settings.json")}}}' > "$MAP"
+POL="$FX/ci-policy.json"
+snap() { { find "$HOME/.claude" "$P" "$G" "$HOME/.cache" \( -name 'settings.json' -path '*/.claude/*' -o -name 'company-map.json' -o -name 'company-launch.zsh' -o -name 'ci-guard.py' -o -name '*.gitconfig' -o -name 'memory-preamble.sh' -o -name 'config.yml' \) 2>/dev/null | sort; find "$HOME/.claude" "$P" "$G" "$HOME/.cache" \( -name 'settings.json' -path '*/.claude/*' -o -name 'company-map.json' -o -name 'company-launch.zsh' -o -name 'ci-guard.py' -o -name '*.gitconfig' -o -name 'memory-preamble.sh' -o -name 'config.yml' \) 2>/dev/null | sort | xargs cat 2>/dev/null; } | cksum; }
+orig="$(snap)"
+cfg() { jq -c "$2" "$1"; }
+
+echo "[dry run]"
+out="$(python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"; rc=$?
+chk "dry run exits 0" test "$rc" = 0
+chk "dry run writes nothing" test "$(snap)" = "$orig"
+chk "dry run lists changes" grep -q 'change(s). Dry run only' <<<"$out"
+chk "warns: initech gitconfig has no helper" grep -q 'initech: .*no credential helper' <<<"$out"
+chk "warns: hooli has no company gitconfig" grep -q 'hooli: no company gitconfig' <<<"$out"
+chk "warns: umbrella sdk.js hooksPath inside umbrella (case-folded)" grep -q 'umbrella: .*sdk.js: core.hookspath=.*UMBRELLA.*inside umbrella' <<<"$out"
+chk "warns: globex core hooksPath outside every company folder" grep -q 'globex: .*outside every company folder' <<<"$out"
+chk "reports repo-level state.json deny, leaves it" grep -q 'state.json' <<<"$out"
+
+echo "[apply]"
+out="$(APPLY=1 python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"; rc=$?
+chk "apply exits 0" test "$rc" = 0
+ts="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$out")"
+chk "apply prints rollback ts" test -n "$ts"
+chk "manifest written" test -s "$HOME/.claude/session-fixes/$ts.json"
+U="$HOME/.claude/settings.json"
+chk "user: merge denies" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Bash(glab mr merge*)" or .=="Bash(gh pr merge*)")]|length')" = 2
+chk "user: merge allow removed, other allow kept" test "$(cfg "$U" '.permissions.allow')" = '["Bash(npm test)"]'
+chk "user: dead Write deny converted to Edit" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Write(~/.npmrc)" or .=="Edit(~/.npmrc)")]')" = '["Edit(~/.npmrc)"]'
+chk "user: ci-guard hook once, onFailure block" test "$(cfg "$U" '[.hooks.PreToolUse[].hooks[]|select(.command|test("ci-guard.py"))|.onFailure]')" = '["block"]'
+chk "user: company guard hook kept" test "$(cfg "$U" '[.hooks.PreToolUse[].hooks[]|select(.command|test("company-guard.py"))]|length')" = 1
+chk "ci-guard.py installed 755" test -x "$HOME/.claude/hooks/ci-guard.py"
+chk "map: globex ci_jobs kept as is" test "$(cfg "$MAP" '.companies.globex.ci_jobs.no_prompt_repos')" = '["repos/backend/*"]'
+chk "map: umbrella ci_jobs set" test "$(cfg "$MAP" '.companies.umbrella.ci_jobs.prompt_repos|index("psc/repos/infra")')" != null
+chk "map: initech ci_jobs set" test "$(cfg "$MAP" '.companies.initech.ci_jobs.no_prompt_repos[0]')" = '"repos/frontend/*"'
+chk "map: acme, hooli, personal get no ci_jobs" test "$(cfg "$MAP" '[.companies.acme.ci_jobs,.companies.hooli.ci_jobs,.companies.personal.ci_jobs]')" = '[null,null,null]'
+CS="$CI/.claude/settings.json"; KS="$K/.claude/settings.json"; PS="$PE/.claude/settings.json"; IS="$HO/.claude/settings.json"; BS="$B/.claude/settings.json"; CRS="$C/.claude/settings.json"
+t='~/Documents/projects.nosync'
+aw() { jq -e --arg p "$2" '.sandbox.filesystem.allowWrite|index($p)' "$1"; }
+dw() { jq -e --arg p "$2" '.sandbox.filesystem.denyWrite|index($p)' "$1"; }
+chk "umbrella: sdk.js .git writable" aw "$CS" "$t/umbrella/platform/repos/sdk.js/.git"
+for x in hooks config config.worktree modules worktrees/w1/config.worktree worktrees/w2/config.worktree; do
+  chk "umbrella: sdk.js .git/$x denied" dw "$CS" "$t/umbrella/platform/repos/sdk.js/.git/$x"; done
+chk "umbrella: absolute hooksPath target denied (as written)" dw "$CS" "$t/UMBRELLA/sdk/.git/hooks"
+chk "umbrella: absolute hooksPath target denied (folder case)" dw "$CS" "$t/umbrella/sdk/.git/hooks"
+chk "umbrella: node_modules repo skipped" sh -c "! jq -e '.sandbox.filesystem.allowWrite[]|select(test(\"node_modules\"))' '$CS'"
+chk "umbrella: merge allow removed, npm test kept" test "$(cfg "$CS" '.permissions.allow')" = '["Bash(npm test)"]'
+chk "umbrella: network untouched" test "$(cfg "$CS" '.sandbox.network.allowedDomains')" = '["gitlab.com"]'
+chk "acme: own repos writable (cli, web)" sh -c "jq -e '.sandbox.filesystem.allowWrite|index(\"$t/acme/tools/repos/cli/.git\") and index(\"$t/acme/shop/repos/web/.git\")' '$KS'"
+chk "acme: nested globex/initech repos not added" sh -c "! jq -e '.sandbox.filesystem.allowWrite[]|select(test(\"globex|initech\"))' '$KS'"
+chk "acme: nested company denies kept" dw "$KS" "$t/acme/globex"
+chk "acme: website hooksPath target denied" dw "$KS" "$t/acme/website/.git/hooks"
+chk "personal: hobby hooksPath target denied" dw "$PS" "$t/personal/oldfolder/backend-go/.git/hooks"
+chk "hooli: nested reference repo also listed" aw "$IS" "$t/hooli/client/repos/payments/reference/example/.git"
+chk "initech: own repos writable" aw "$BS" "$t/acme/initech/repos/infrastructure/stacks/.git"
+chk "globex: repos writable, other settings kept" sh -c "jq -e '.sandbox.network.allowedDomains|index(\"gitlab.com\")' '$CRS' && jq -e '.sandbox.filesystem.allowWrite|index(\"$t/acme/globex/repos/backend/core/.git\")' '$CRS'"
+chk "globex: outside-folder hooksPath not added" sh -c "! jq -e '.sandbox.filesystem.denyWrite[]|select(test(\"globex-old\"))' '$CRS'"
+chk "repo-level state.json deny untouched" grep -q 'state.json' "$CI/psc/repos/infra/.claude/settings.json"
+L="$HOME/.claude/company-launch.zsh"
+chk "launcher: include block once" test "$(grep -c 'GIT_CONFIG_VALUE_0=' "$L")" = 1
+chk "launcher: zsh -n" zsh -n "$L"
+for f in "$U" "$MAP" "$CS" "$KS" "$PS" "$IS" "$BS" "$CRS"; do chk "valid JSON $(basename "$(dirname "$(dirname "$f")")")/$(basename "$f")" jq -e . "$f"; done
+
+echo "[tool-permission denies]"
+for f in "$CS" "$KS" "$PS" "$IS" "$BS" "$CRS"; do
+  chk "$(basename "$(dirname "$(dirname "$f")")"): Edit denies for .git internals (relative and //**)" sh -c "jq -e '.permissions.deny as \$d | all([\"Edit(**/.git/hooks/**)\",\"Edit(**/.git/config)\",\"Edit(**/.git/config.worktree)\",\"Edit(**/.git/modules/**)\",\"Edit(//**/.git/hooks/**)\",\"Edit(//**/.git/worktrees/*/config.worktree)\"][]; IN(\$d[]))' '$f'"
+  chk "$(basename "$(dirname "$(dirname "$f")")"): no Write(...) deny left, no rule on plain source" sh -c "! jq -e '.permissions.deny[]|select(startswith(\"Write(\") or test(\"src|\\\\*\\\\*/\\\\*\\\\*\\\\)\"))' '$f'"
+done
+chk "acme: dead company Write deny converted" jq -e '.permissions.deny|index("Edit(~/.company-env/**)")' "$KS"
+chk "umbrella: repo Write denies mirrored as Edit(**/...)" sh -c "jq -e '.permissions.deny as \$d | all([\"Edit(**/.env.*)\",\"Edit(**/local.yaml)\",\"Edit(**/local.yml)\"][]; IN(\$d[]))' '$CS'"
+chk "umbrella: state.json Write deny not mirrored" sh -c "! jq -e '.permissions.deny[]|select(test(\"state.json\"))' '$CS'"
+chk "umbrella: backup-folder settings ignored" sh -c "! jq -e '.permissions.deny|index(\"Edit(**/old-secret.txt)\")' '$CS'"
+chk "acme: Write(.env.local) mirrored" jq -e '.permissions.deny|index("Edit(**/.env.local)")' "$KS"
+chk "acme: nested companies' repo rules not mirrored into acme" sh -c "! jq -e '.permissions.deny|index(\"Edit(**/.env.*)\")' '$KS'"
+chk "umbrella: hooksPath target Edit-denied" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/umbrella/sdk/.git/hooks/**)")' "$CS"
+chk "repo settings files unchanged" grep -q 'Write(./local.yaml)' "$CI/platform/repos/sdk.js/.claude/settings.json"
+echo "[gh config dir]"
+for co in umbrella hooli acme globex initech personal; do
+  chk "$co: gh config.yml seeded, 600, no token" sh -c "test -f '$HOME/.cache/gh-company/$co/config.yml' && ! grep -qi 'oauth_token\|ghp_' '$HOME/.cache/gh-company/$co/config.yml' && test \"\$(stat -c %a '$HOME/.cache/gh-company/$co/config.yml' 2>/dev/null || stat -f %Lp '$HOME/.cache/gh-company/$co/config.yml')\" = 600"
+done
+chk "hooli: gh dir in allowWrite" jq -e '.sandbox.filesystem.allowWrite|index("~/.cache/gh-company/hooli")' "$IS"
+chk "launcher: GH_CONFIG_DIR and CLAUDE_COMPANY once" sh -c "test \$(grep -c 'gh-company/\$co' '$L') = 1 && test \$(grep -c 'CLAUDE_COMPANY=' '$L') = 1"
+echo "[https orgs]"
+o="$(python3 "$S" --https-orgs "$T/https.json" 2>&1)"
+chk "hooli hooli-gh pending: no gh-token" grep -q 'hooli: github.com:hooli-gh (1 repo(s)): PENDING: no gh-token' <<<"$o"
+chk "hooli gitconfig untouched (no hooli-gh rewrite)" test ! -e "$G/hooli.gitconfig"
+SG="$G/acme.session.gitconfig"
+chk "acme partner-org added to the session-only file" grep -q 'partner-org/' "$SG"
+chk "acme.gitconfig (loaded outside sessions) has no partner-org rule" sh -c "! grep -q partner-org '$G/acme.gitconfig'"
+chk "acme own org reported as configured" grep -q 'acme: github.com:Acme (1 repo(s)): HTTPS already configured' <<<"$o"
+chk "acme partner-org rewritten under the session include" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$SG' git ls-remote --get-url git@github.com:partner-org/x.git | grep -q '^https://github.com/partner-org/x.git'"
+chk "acme partner-org helper reads GH_TOKEN, no token in file" sh -c "grep -q 'token-helper.sh GH_TOKEN x-access-token' '$SG' && ! grep -qE 'ghp_|github_pat_' '$SG'"
+chk "outside a session (company gitconfig only) partner-org stays on SSH" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/acme.gitconfig' git ls-remote --get-url git@github.com:partner-org/x.git | grep -q '^git@github.com:partner-org/x.git'"
+chk "acme session gitconfig has one github.com reset" test "$(grep -c '^\[credential "https://github.com"\]' "$SG")" = 1
+echo "[idempotent]"
+out2="$(APPLY=1 python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"
+chk "second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$out2"
+
+echo "[launcher per company]"
+mkdir -p "$HOME/bin"; printf '#!/bin/sh\nenv | grep -E "^(GIT_CONFIG_(COUNT|KEY_|VALUE_)|CLAUDE_COMPANY=|GH_CONFIG_DIR=|PATH=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
+sess() { zsh -c "export PATH='$HOME/bin:$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$1' claude"; }
+for co in umbrella acme initech globex; do
+  s="$(jq -r --arg c "$co" '.companies[$c].settings' "$MAP")"
+  chk "$co session gets its own gitconfig" sh -c "test \"\$(zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$s' claude\" | grep VALUE_0)\" = 'GIT_CONFIG_VALUE_0=$G/$co.gitconfig'"
+done
+chk "hooli session (no gitconfig): no include" test -z "$(sess "$IS" 2>&1 | grep GIT_CONFIG_)"
+chk "calling shell keeps no GIT_CONFIG_*" test -z "$(zsh -c "source '$L'; CLAUDE_COMPANY_SETTINGS='$CS' claude >/dev/null 2>&1; env | grep ^GIT_CONFIG_COUNT")"
+chk "umbrella session: scratchpad clone URL rewritten for umbrella org only" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/umbrella.gitconfig' git ls-remote --get-url git@gitlab.com:umbrella-corp/x.git | grep -q '^https://gitlab.com/umbrella-corp/x.git' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/umbrella.gitconfig' git ls-remote --get-url git@gitlab.com:globex-group/x.git | grep -q '^git@'"
+
+echo "[preamble gate]"
+PH="$HOME/.claude/hooks/memory-preamble.sh"
+for co in umbrella hooli acme globex initech; do
+  chk "$co session: no personal preamble, exit 0" sh -c "out=\$(CLAUDE_COMPANY=$co '$PH'); test \$? = 0 && test -z \"\$out\""
+done
+chk "personal session: preamble kept" sh -c "CLAUDE_COMPANY=personal '$PH' | grep -q personal-memory"
+chk "unwrapped session: preamble kept" sh -c "env -u CLAUDE_COMPANY -u CLAUDE_COMPANY_SETTINGS '$PH' | grep -q personal-memory"
+chk "company .envrc without launcher (hooli): no preamble" sh -c "test -z \"\$(env -u CLAUDE_COMPANY CLAUDE_COMPANY_SETTINGS='$IS' '$PH')\""
+printf '#!/bin/sh\necho hooli-own\n' > "$HOME/.claude/hooks/memory-preamble-hooli.sh"; chmod 755 "$HOME/.claude/hooks/memory-preamble-hooli.sh"
+chk "company's own preamble used when present" test "$(CLAUDE_COMPANY=hooli "$PH")" = hooli-own
+rm -f "$HOME/.claude/hooks/memory-preamble-hooli.sh"
+chk "launched session exports CLAUDE_COMPANY and GH_CONFIG_DIR" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^CLAUDE_COMPANY=hooli' && zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^GH_CONFIG_DIR=$HOME/.cache/gh-company/hooli'"
+chk "acme session: company gitconfig then session gitconfig" test "$(sess "$KS" | grep -E '^GIT_CONFIG_(COUNT|VALUE_)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=2|GIT_CONFIG_VALUE_0=$G/acme.gitconfig|GIT_CONFIG_VALUE_1=$G/acme.session.gitconfig|"
+chk "hooli session (no session file yet): no session gitconfig" test "$(sess "$IS" | grep -c 'session.gitconfig')" = 0
+chk "session gitconfig appended after a caller's GIT_CONFIG entries" test "$(zsh -c "export PATH='$HOME/bin:$PATH' GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude" | grep -E '^GIT_CONFIG_(COUNT|KEY_1|VALUE_1)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=2|GIT_CONFIG_KEY_1=include.path|GIT_CONFIG_VALUE_1=$G/acme.session.gitconfig|"
+echo "[ci-guard]"
+H="$HOME/.claude/hooks/ci-guard.py"
+ci() {  # ci <cwd> <command> [settings] -> allow|ask|deny|none
+  local o; o="$(jq -nc --arg c "$1" --arg x "$2" '{tool_name:"Bash",cwd:$c,tool_input:{command:$x}}' \
+    | CLAUDE_COMPANY_SETTINGS="${3:-}" python3 "$H" "$MAP")"
+  [ -z "$o" ] && echo none || jq -r .hookSpecificOutput.permissionDecision <<<"$o"; }
+chk "umbrella app repo (sdk.js): trigger allowed" test "$(ci "$CI/platform/repos/sdk.js" 'glab ci trigger 12' "$CS")" = allow
+chk "umbrella worktree in orca of sdk.js: trigger allowed" test "$(ci "$HOME/orca/workspaces/sdk.js/w1" 'glab ci trigger 12' "$CS")" = allow
+chk "umbrella infra repo: ask" test "$(ci "$CI/psc/repos/infra" 'glab ci trigger 12' "$CS")" = ask
+chk "umbrella unlisted repo (misc): ask" test "$(ci "$CI/psc/repos/misc" 'glab ci trigger 12' "$CS")" = ask
+chk "umbrella -R infra remote: ask" test "$(ci "$HOME/elsewhere" 'glab ci trigger 1 -R umbrella-corp/psc/infra' "$CS")" = ask
+chk "initech app: allow" test "$(ci "$B/repos/frontend/app" 'glab ci trigger 3' "$BS")" = allow
+chk "initech infrastructure/stacks: ask" test "$(ci "$B/repos/infrastructure/stacks" 'glab ci trigger 3' "$BS")" = ask
+chk "globex backend still allowed" test "$(ci "$C/repos/backend/core" 'glab ci trigger 3' "$CRS")" = allow
+chk "globex gitops still asks" test "$(ci "$C/repos/infrastructure/gitops" 'glab ci trigger 3' "$CRS")" = ask
+chk "acme (no ci_jobs): gh workflow run asks" test "$(ci "$K/tools/repos/cli" 'gh workflow run x.yml' "$KS")" = ask
+chk "umbrella session in a initech repo: ask" test "$(ci "$B/repos/frontend/app" 'glab ci trigger 3' "$CS")" = ask
+chk "piped trigger: ask" test "$(ci "$CI/platform/repos/sdk.js" 'glab ci trigger 1 | cat' "$CS")" = ask
+echo "[ci-guard: read-only gh/glab in loops and subshells]"
+while IFS= read -r c; do
+  chk "no prompt (reads only): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+for r in a b; do gh pr list -R "$r"; gh run list -L 5; done
+for d in repos/*; do (cd "$d" && gh run list -L 3 && gh pr checks 4); done
+echo "$(gh pr list)"; gh run list
+x=$(gh run list --json databaseId -q '.[0].databaseId'); gh run view "$x" --log-failed
+bash -c 'gh run list; gh pr status'
+while read -r r; do glab ci list -R "$r" --status running; glab mr view 1 -R "$r"; done < repos.txt
+if gh run list -L 1 | grep -q failed; then gh run view --log-failed; fi
+for x in a; do gh pr list; done; git push origin gh-pages
+gh run list --json databaseId | jq -r ".[].databaseId" | while read -r id; do gh run view "$id"; done
+for r in enelcl-checkout-ui-custom enelcl-checkout-orchestrator; do git -C "repos/$r" fetch --dry-run origin; (cd "repos/$r" && gh pr list -L 5 && gh run list -L 5); done
+X
+chk "no prompt: newline-separated reads" test "$(ci "$HO" "$(printf 'for r in a; do gh pr list; done\ngh run list -L 2')" "$IS")" = none
+while IFS= read -r c; do
+  chk "still asks: $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+for c in "gh pr list" "gh run list"; do eval "$c"; done
+for r in a b; do gh run rerun 5 -R "$r"; done
+for r in a b; do gh workflow run deploy.yml -R "$r"; done
+bash -c "$CMD"; for r in a; do gh run list; done
+GH=gh; $GH run list
+for r in a; do ${T} run list; gh pr list; done
+ls | xargs gh run rerun
+ls | xargs -n1 gh run list
+for r in a; do gh $SUB list; gh run list; done
+echo "$(gh workflow run deploy.yml)"
+for r in a b; do gh api -X POST repos/x/actions/runs/1/rerun; done
+echo `gh run list`
+for i in 1; do gh run list; done; sh -c 'gh workflow run x'
+env gh run list; for x in a; do gh pr list; done
+for r in a; do glab ci run -R "$r"; done
+for r in a; do glab ci list; done; f() { glab job play 3; }
+perl -e "system q{gh workflow run x}"; for r in a; do gh run list; done
+python3 -c "import os; os.system('gh workflow run x')"; gh run list
+echo "gh workflow run x" | sh; for r in a; do gh pr list; done
+X
+
+
+echo "[ci-guard round 6: reads with redirects, pipes, variables and \$( ) as arguments]"
+while IFS= read -r c; do
+  chk "no prompt (read): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+gh run view 123 --log-failed > /tmp/log.txt
+gh run view 123 --log-failed 2>&1 | tail -50
+gh run view 123 --log-failed > /tmp/log.txt 2>&1
+gh run view "$id" --log-failed
+gh run view "${RUN_ID}" --log
+gh run view $id --log-failed | grep -n FAIL
+gh run view 1 --log-failed > "${TMPDIR:-/tmp}/l.txt" 2>&1; wc -l < "${TMPDIR:-/tmp}/l.txt"
+gh run view 1 --log &> "$TMPDIR/l"; tail -n 5 < "$TMPDIR/l"
+gh run view $(gh run list -L1 --json databaseId -q '.[0].databaseId') --log-failed
+gh run view "$(gh run list -L1 --json databaseId -q '.[0].databaseId')" --log-failed | grep -n FAIL
+id=$(gh run list -L1 --json databaseId -q '.[0].databaseId'); gh run view "$id" --log-failed
+gh run view --job 456 --log | grep -i error
+gh run view --job "$job" --log-failed > failed.txt
+gh run view 123 --json jobs | jq '.jobs[] | select(.conclusion=="failure")'
+gh run list -L 5 --json databaseId,conclusion | jq '.[]'
+gh run list -L 5 < /dev/null
+gh pr checks 12 | head
+gh pr diff 12 > /tmp/pr.diff
+gh pr view "$pr" --comments | head -40
+glab ci view 123 2>&1 | head
+glab ci list --status failed | head
+glab ci trace 789 | tail -100
+glab ci trace "$job" > job.log 2>&1
+glab mr list < /dev/null
+glab mr view "$(glab mr list -o json | jq -r '.[0].iid')"
+glab job trace 789 | tail
+gh api repos/acme/app/actions/runs/1/logs > logs.zip
+gh api "repos/o/r/actions/jobs/$job/logs" | tail -80
+gh api -X GET repos/o/r/actions/runs -f status=failure --jq '.workflow_runs[].id'
+gh api --method=GET repos/o/r/actions/runs/1/jobs | jq '.jobs[].name'
+gh api repos/o/r/actions/runs --paginate -q '.workflow_runs[] | .id'
+glab api projects/1/pipelines/2/jobs | jq '.[].name'
+X
+while IFS= read -r c; do
+  chk "still asks: $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+gh run cancel 5
+gh run delete 5
+gh run cancel "$id"
+gh run rerun 5 --failed > /tmp/x
+gh run rerun "$(gh run list -L1 --json databaseId -q '.[0].databaseId')" --failed
+gh run view 1 && gh run rerun 1
+gh workflow run x.yml | cat
+gh workflow run deploy.yml 2>&1
+glab ci retry 5 | cat
+glab ci trigger 3 2>&1
+glab ci cancel 3
+glab job play 3 | head
+gh api -X POST repos/o/r/actions/runs/1/rerun
+gh api -XPOST repos/o/r/actions/runs/1/rerun
+gh api --method=POST repos/o/r/actions/runs/1/cancel
+gh api repos/o/r/actions/workflows/x/dispatches -f ref=main
+gh api repos/o/r/actions/runs/1/rerun --input body.json
+gh api --method PATCH repos/o/r -f name=x
+gh api graphql -f query='mutation { x }'
+gh api graphql -X GET -f query='{ viewer { login } }'
+glab api -X POST projects/1/pipeline
+glab api projects/1/jobs/2/play -F x=1
+gh run view 1 | gh api -X DELETE repos/o/r/actions/runs/1
+eval "gh run view 1 --log-failed"
+echo `gh run list`
+$GH run view 1 --log
+$(echo gh) run view 1 --log
+ls | xargs gh run view
+env gh run view 1 --log
+find . -name x -exec gh run view {} \;
+python3 -c "import os; os.system('gh run view 1')"
+node -e "require('child_process').execSync('gh run view 1')"
+bash -c "$X"; gh run view 1
+gh $SUB view 1 --log
+gh run list > "$TMPDIR/x"; $CMD
+gh pr list 2>&1 | head; ${GH:-gh} run view 1
+gh api $ARGS
+gh api repos/o/r/actions/jobs/$job/logs
+X
+echo "[options and rollback]"
+chk "--no-* everything: 0 changes" sh -c "python3 '$S' --no-merge-deny --no-ci-hook --no-git-write --no-git-include | grep -q '^0 change(s)'"
+chk "--company limits the scope" sh -c "python3 '$S' --company hooli | grep -q '== session fixes for hooli '"
+chk "unknown company stops" sh -c "! python3 '$S' --company nope"
+chk "'*' no-prompt policy refused" sh -c "echo '{\"hooli\":{\"no_prompt_repos\":[\"*\"]}}' > '$T/bad.json'; ! python3 '$S' --ci-policy '$T/bad.json'"
+o="$(python3 "$S" rollback "$ts" 2>&1)"
+chk "rollback dry run lists restores and the new hook" sh -c "grep -q '^< restore' <<'X'
+$o
+X
+grep -q '^- remove .*ci-guard.py' <<'X'
+$o
+X"
+APPLY=1 python3 "$S" rollback "$ts" >/dev/null 2>&1
+chk "rollback restores every file and removes the hook" test "$(snap)" = "$orig"
+chk "rollback removes backups" test -z "$(find "$HOME" -name '*.bak-sessfix-*')"
+
+echo "[round 3: company tools, .envrc exports, orca runtime file]"
+printf 'E="$HOME/.company-env/hooli"\n[ -f "$E/bitbucket-token" ] && export BITBUCKET_TOKEN="$(cat "$E/bitbucket-token")"\n# tail comment\n' > "$HO/.envrc"
+kenv="$(cksum < "$K/.envrc")"
+printf '{"hooli":[["BITBUCKET_EMAIL","bitbucket-user"],["BITBUCKET_USERNAME","bitbucket-username"]]}\n' > "$T/ex.json"
+mkdir -p "$T/company-bin/hooli"; sed 's/^DEFAULT_WORKSPACE=.*/DEFAULT_WORKSPACE="acme-ws"/' "$R/lib/bb-pipelines" > "$T/company-bin/hooli/bb-pipelines"
+O3=(--company-bin "$T/company-bin" --envrc-exports "$T/ex.json" --orca-runtime-read)
+chk "dry run without the flag: orca file not opened" sh -c "python3 '$S' | grep -q 'not opened (no --orca-runtime-read)'"
+o3="$(python3 "$S" "${O3[@]}" 2>&1)"
+chk "round 3 dry run writes nothing" test "$(snap)" = "$orig"
+chk "round 3 dry run warns the Read tool stays blocked" grep -q 'Read tool stays blocked' <<<"$o3"
+before3="$(snap)"; envrc0="$(cat "$HO/.envrc")"
+o3="$(APPLY=1 python3 "$S" "${O3[@]}" 2>&1)"
+ts3="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o3")"
+chk "round 3 apply prints rollback ts" test -n "$ts3"
+BB="$HOME/.claude/company-bin/hooli/bb-pipelines"
+chk "bb-pipelines installed for hooli, executable" test -x "$BB"
+chk "no company-bin for companies without tools" test ! -e "$HOME/.claude/company-bin/acme"
+chk "launcher: zsh -n after company-bin block" zsh -n "$L"
+chk "hooli session PATH starts with its company-bin" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^PATH=$HOME/.claude/company-bin/hooli:'"
+chk "acme session PATH has no company-bin" sh -c "! zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude\" | grep -q 'company-bin'"
+chk "calling shell PATH unchanged" sh -c "! zsh -c \"source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude >/dev/null 2>&1; echo \\\$PATH\" | grep -q company-bin"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: Edit deny on company-bin" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)")]|length')" = 1
+  chk "$co: orca runtime file readable (allowRead, one file)" test "$(cfg "$f" '[.sandbox.filesystem.allowRead[]|select(test("Application Support/orca"))]')" = '["~/Library/Application Support/orca/orca-runtime.json"]'
+  chk "$co: orca runtime file write and Edit denied" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/Library/Application Support/orca/orca-runtime.json")), (.permissions.deny[]|select(.=="Edit(~/Library/Application Support/orca/orca-runtime.json)"))]|length')" = 2
+done
+chk "user: orca folder denyRead and Read deny kept" test "$(cfg "$U" '[(.sandbox.filesystem.denyRead[]|select(.=="~/Library/Application Support/orca")), (.permissions.deny[]|select(.=="Read(~/Library/Application Support/orca/**)"))]|length')" = 2
+chk "hooli .envrc: BITBUCKET_EMAIL and BITBUCKET_USERNAME once each" test "$(grep -c 'export BITBUCKET_EMAIL=\|export BITBUCKET_USERNAME=' "$HO/.envrc")" = 2
+chk "hooli .envrc: exports placed after the token line, comment kept last" test "$(sed -n '3p;5p' "$HO/.envrc" | tr '\n' '|')" = '[ -f "$E/bitbucket-user" ] && export BITBUCKET_EMAIL="$(cat "$E/bitbucket-user")"|# tail comment|'
+chk "acme .envrc unchanged" test "$(cksum < "$K/.envrc")" = "$kenv"
+chk "envrc without files: nothing exported" test -z "$(bash -c "source '$HO/.envrc'; echo \${BITBUCKET_EMAIL:-}\${BITBUCKET_USERNAME:-}")"
+printf 'me@example.com' > "$HOME/.company-env/hooli/bitbucket-user"
+chk "envrc with bitbucket-user: BITBUCKET_EMAIL set, username unset" test "$(bash -c "source '$HO/.envrc'; echo \${BITBUCKET_EMAIL:-}/\${BITBUCKET_USERNAME:-}")" = "me@example.com/"
+rm -f "$HOME/.company-env/hooli/bitbucket-user"
+chk "round 3 second run: 0 changes" sh -c "python3 '$S' $(printf "'%s' " "${O3[@]}") | grep -q '^0 change(s)'"
+APPLY=1 python3 "$S" rollback "$ts3" >/dev/null 2>&1
+chk "round 3 rollback restores settings, launcher, map" test "$(snap)" = "$before3"
+chk "round 3 rollback restores .envrc" test "$(cat "$HO/.envrc")" = "$envrc0"
+chk "round 3 rollback removes the installed tool" test ! -e "$BB"
+
+echo "[round 5: orca-session helper]"
+FO="$T/fakeorca"; mkdir -p "$FO" "$T/orcadir"
+RT="$T/orcadir/orca-runtime.json"; printf '{"pid":1,"authToken":"TOKEN-SECRET-123"}\n' > "$RT"
+cat > "$FO/orca" <<X
+#!/bin/bash
+printf '%s\n' "\$@" > "$FO/args"; env | sort > "$FO/env"
+mode="\$(cat "$FO/mode" 2>/dev/null)"
+if [ "\$mode" = fail ]; then echo '{"ok":false,"error":{"code":"x","message":"auth failed for token TOKEN-SECRET-123"}}'; exit 1; fi
+case "\$1 \$2" in
+  "repo list") cat "$FO/repos.json";;
+  "worktree list") cat "$FO/wts.json";;
+  "worktree create") n=""; for a in "\$@"; do case "\$a" in --name=*) n="\${a#--name=}";; esac; done
+    if [ "\$mode" = badpath ]; then p="/tmp/elsewhere/\$n"; else p="$HO/client/worktrees/\$n"; fi
+    echo "{\"ok\":true,\"result\":{\"worktree\":{\"path\":\"\$p\",\"branch\":\"\$n\"}}}";;
+  "agent launch") echo '{"ok":true,"result":{"orcaSessionId":"s-1","terminalHandle":"term_1"}}';;
+  *) echo '{"ok":false,"error":{"message":"unexpected"}}'; exit 1;;
+esac
+X
+chmod 755 "$FO/orca"
+cat > "$FO/repos.json" <<X
+{"ok":true,"result":{"repos":[
+ {"kind":"git","path":"$HO/client/repos/payments","worktreeBasePath":"$HO/client/worktrees"},
+ {"kind":"git","path":"$HO/client/repos/nobase"},
+ {"kind":"git","path":"$HO/client/repos/outbase","worktreeBasePath":"$HOME/orca/workspaces"},
+ {"kind":"folder","path":"$HO/client"},
+ {"kind":"git","path":"$K/tools/repos/cli","worktreeBasePath":"$K/tools/worktrees"},
+ {"kind":"git","path":"$C/repos/backend/core","worktreeBasePath":"$C/worktrees"}]}}
+X
+cat > "$FO/wts.json" <<X
+{"ok":true,"result":{"worktrees":[
+ {"path":"$HO/client/repos/payments","branch":"main","displayName":"payments","isMainWorktree":true},
+ {"path":"$HO/client/worktrees/feat-a","branch":"feat-a","displayName":"feat-a"},
+ {"path":"$K/tools/worktrees/k1","branch":"k1","displayName":"k1"},
+ {"path":"$C/worktrees/c1","branch":"c1","displayName":"c1"}]}}
+X
+O5=(--orca-helper --helper-python "$(command -v python3)" --orca-cli "$FO/orca" --orca-file "$RT")
+before5="$(snap)"
+o5="$(python3 "$S" "${O5[@]}" 2>&1)"
+chk "round 5 dry run writes nothing" test "$(snap)" = "$before5"
+chk "round 5 dry run lists the helper per company" test "$(grep -c '(excluded from the sandbox only as this exact path' <<<"$o5")" = 6
+chk "--helper-python must be absolute" sh -c "! python3 '$S' --orca-helper --helper-python python3"
+o5="$(APPLY=1 python3 "$S" "${O5[@]}" 2>&1)"
+ts5="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o5")"
+chk "round 5 apply prints rollback ts" test -n "$ts5"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"; h="$HOME/.claude/company-bin/$co/orca-session"
+  chk "$co: helper installed, mode 555" test "$(stat -c %a "$h" 2>/dev/null || stat -f %Lp "$h")" = 555
+  chk "$co: helper bakes its company and python -I" sh -c "grep -q '^COMPANY = \"$co\"$' '$h' && head -1 '$h' | grep -q '^#!/.*python3 -I$'"
+  chk "$co: excludedCommands = exact helper path only" test "$(cfg "$f" '.sandbox.excludedCommands')" = "[\"$h\",\"$h *\"]"
+  chk "$co: ask rules for full path and bare name" test "$(cfg "$f" "[.permissions.ask[]|select(.==\"Bash($h*)\" or .==\"Bash(orca-session*)\")]|length")" = 2
+  chk "$co: sandbox denyWrite and Edit deny on company-bin" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/.claude/company-bin")), (.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)"))]|length')" = 2
+  chk "$co: orca folder not opened" test "$(cfg "$f" '[.sandbox.filesystem.allowRead[]?|select(test("orca"))]|length')" = 0
+done
+chk "acme session PATH now starts with its company-bin" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude\" | grep -q '^PATH=$HOME/.claude/company-bin/acme:'"
+chk "launcher: one company-bin block" test "$(grep -c 'company-bin/\$co' "$L")" = 1
+HI="$HOME/.claude/company-bin/hooli/orca-session"; HK="$HOME/.claude/company-bin/acme/orca-session"
+osi() { (cd "$HO" && env CLAUDE_COMPANY=hooli "$HI" "$@"); }
+fresh() { rm -f "$FO/args" "$FO/env"; echo "${1:-}" > "$FO/mode"; }
+fresh; chk "no CLAUDE_COMPANY: refused" sh -c "! env -u CLAUDE_COMPANY '$HI' list 2>&1 | grep -q enel; ! env -u CLAUDE_COMPANY '$HI' list >/dev/null 2>&1"
+chk "other company's helper (acme session runs hooli's): refused" sh -c "CLAUDE_COMPANY=acme '$HI' list 2>&1 | grep -q \"this is hooli's tool\""
+chk "refusals never reached Orca" test ! -e "$FO/args"
+fresh; o="$(osi list 2>&1)"
+chk "hooli list: own worktrees only" test "$(printf '%s\n' "$o" | cut -f1 | tr '\n' '|')" = "$HO/client/repos/payments|$HO/client/worktrees/feat-a|"
+chk "acme list hides nested globex worktrees" test "$(cd "$K" && CLAUDE_COMPANY=acme "$HK" list 2>&1 | cut -f1 | tr '\n' '|')" = "$K/tools/worktrees/k1|"
+fresh; osi list client/repos/payments >/dev/null 2>&1
+chk "list REPO passes a path selector (relative path resolved)" grep -qx -- "--repo=path:$HO/client/repos/payments" "$FO/args"
+fresh; o="$(osi create client/repos/payments t1 --base main 2>&1)"
+chk "create: fixed args only" test "$(tr '\n' ' ' < "$FO/args")" = "worktree create --name=t1 --repo=path:$HO/client/repos/payments --no-parent --setup=skip --base-branch=main --json "
+chk "create: prints the new path" grep -q "^path: $HO/client/worktrees/t1$" <<<"$o"
+fresh; osi create client/repos/payments t2 --brief '--run-hooks; rm -rf ~' >/dev/null 2>&1
+chk "create with brief: claude terminal, prompt as one --prompt= value" sh -c "grep -qx -- '--agent=claude' '$FO/args' && grep -qx -- '--surface=terminal' '$FO/args' && grep -qx -- '--prompt=--run-hooks; rm -rf ~' '$FO/args' && ! grep -qx -- '--run-hooks' '$FO/args'"
+fresh; (cd "$HO" && ORCA_CLI_COMMAND=/tmp/x NODE_OPTIONS=--inspect GH_TOKEN=ghp_x ORCA_PAIRING_CODE=p CLAUDE_COMPANY=hooli "$HI" list >/dev/null 2>&1)
+envn="$(cut -d= -f1 "$FO/env" | grep -vE '^(_|PWD|SHLVL|OLDPWD|__CF_USER_TEXT_ENCODING|__PYVENV_LAUNCHER__)$' | sort | tr '\n' ' ')"
+chk "child env is fixed (no token, ORCA_*, NODE_OPTIONS, GH_TOKEN): $envn" sh -c "test '$envn' = 'HOME LANG LOGNAME PATH USER ' && ! grep -q TOKEN-SECRET '$FO/env'"
+fresh fail; o="$(osi list 2>&1)"
+chk "Orca error text is redacted (token never printed)" sh -c "grep -q 'auth failed for token <redacted>' <<'Y'
+$o
+Y
+! grep -q TOKEN-SECRET <<'Y'
+$o
+Y"
+fresh badpath; chk "Orca path outside the company: loud failure" sh -c "! (cd '$HO' && CLAUDE_COMPANY=hooli '$HI' create client/repos/payments t3 2>&1 | grep -q WARNING) && false || (cd '$HO' && CLAUDE_COMPANY=hooli '$HI' create client/repos/payments t3 2>&1 | grep -q 'WARNING: Orca reported a path outside')"
+mkdir -p "$HO/client/links"; ln -sfn "$K/tools/repos/cli" "$HO/client/links/cli"
+for bad in "create $K/tools/repos/cli x" "create client/links/cli x" "create $C/repos/backend/core x" "open $K/tools/worktrees/k1" \
+           "create client/repos/nobase x" "create client/repos/outbase x" "create client/repos/payments ../x" "create client/repos/payments -x" \
+           "create client/repos/payments x --base a..b" "create client/repos/payments x --run-hooks" "create client/repos/payments x --setup=run" \
+           "create client/repos/payments x --brief-file $HOME/.ssh/id_rsa" "create client/repos/payments x --brief-file client/repos/payments/.git/config" \
+           "open $HO/client/worktrees/missing" "list --json" "rm $HO/client/worktrees/feat-a" "worktree rm --worktree=path:$HO/client/worktrees/feat-a" \
+           "automations list" "plugin test x" "terminal send --text x" "status"; do
+  fresh
+  # shellcheck disable=SC2086
+  chk "refused: $bad" sh -c "cd '$HO' && ! CLAUDE_COMPANY=hooli '$HI' $bad >/dev/null 2>&1 && { test ! -e '$FO/args' || ! grep -qx 'create' '$FO/args' && ! grep -qx 'launch' '$FO/args'; }"
+done
+printf 'Fix the README typo.\n' > "$HO/client/brief.md"
+fresh; osi open client/worktrees/feat-a --brief-file client/brief.md >/dev/null 2>&1
+chk "open with brief file: agent launch on that worktree, file text as prompt" test "$(tr '\n' '|' < "$FO/args")" = "agent|launch|--agent=claude|--surface=terminal|--worktree=path:$HO/client/worktrees/feat-a|--prompt=Fix the README typo.||--json|"
+chmod 000 "$RT"; fresh
+chk "runtime file unreadable: tells to run by full path" sh -c "cd '$HO' && CLAUDE_COMPANY=hooli '$HI' list 2>&1 | grep -q 'Run it by its full path, $HI, as the whole Bash command'"
+chmod 600 "$RT"
+o5b="$(APPLY=1 python3 "$S" "${O5[@]}" 2>&1)"
+chk "round 5 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o5b"
+APPLY=1 python3 "$S" rollback "$ts5" >/dev/null 2>&1
+chk "round 5 rollback restores settings, launcher, map" test "$(snap)" = "$before5"
+chk "round 5 rollback removes the helpers" test -z "$(find "$HOME/.claude/company-bin" -name orca-session 2>/dev/null)"
+rm -rf "$HO/client/links" "$HO/client/brief.md"
+
+echo "[round 6: GitHub Actions log host]"
+before6="$(snap)"
+o6="$(python3 "$S" --gh-actions-logs 2>&1)"
+chk "round 6 dry run writes nothing" test "$(snap)" = "$before6"
+o6="$(APPLY=1 python3 "$S" --gh-actions-logs 2>&1)"
+ts6="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o6")"
+chk "round 6 apply prints rollback ts" test -n "$ts6"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  if jq -e '.sandbox.network.allowedDomains|index("github.com")' "$f" >/dev/null; then
+    chk "$co (github.com allowed): results-receiver added once" test "$(cfg "$f" '[.sandbox.network.allowedDomains[]|select(.=="results-receiver.actions.githubusercontent.com")]|length')" = 1
+  else
+    chk "$co (no github.com): no log host" test "$(cfg "$f" '[.sandbox.network.allowedDomains[]?|select(test("actions.githubusercontent|blob.core"))]|length')" = 0
+  fi
+  chk "$co: no blob.core.windows.net wildcard" test "$(cfg "$f" '[.sandbox.network.allowedDomains[]?|select(test("blob.core"))]|length')" = 0
+done
+chk "round 6 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPLY=1 python3 "$S" --gh-actions-logs 2>&1)"
+APPLY=1 python3 "$S" rollback "$ts6" >/dev/null 2>&1
+chk "round 6 rollback restores everything" test "$(snap)" = "$before6"
+
+echo "[round 7: worktree add/prune and branches without upstream (--worktree-git)]"
+TB="$PE/hobby/repos/backend-go"; HJ="$CI/platform/repos/sdk.js"
+git -C "$TB" worktree add -q "$PE/hobby/worktrees/tb/live1" -b live1
+APPLY=1 python3 "$S" >/dev/null 2>&1
+chk "without --worktree-git: live worktree's config.worktree denied (old rule)" test "$(cfg "$PS" '[.sandbox.filesystem.denyWrite[]|select(test("backend-go/.git/worktrees/live1/config.worktree$"))]|length')" = 1
+jq '.sandbox.filesystem.denyWrite += ["~/Documents/projects.nosync/personal/hobby/repos/backend-go/.git/worktrees/gone/config.worktree"]' "$PS" > "$T/p" && mv "$T/p" "$PS"
+jq '.sandbox.filesystem.denyWrite += ["~/Documents/projects.nosync/umbrella/platform/repos/sdk.js/.git/worktrees/gone/config.worktree"]' "$CS" > "$T/c" && mv "$T/c" "$CS"
+before7="$(snap)"
+o7="$(python3 "$S" --worktree-git 2>&1)"
+chk "round 7 dry run writes nothing" test "$(snap)" = "$before7"
+chk "dry run reports dropped entries" grep -q 'dropped denyWrite ~/Documents/projects.nosync/personal/hobby/repos/backend-go/.git/worktrees/gone/config.worktree' <<<"$o7"
+o7="$(APPLY=1 python3 "$S" --worktree-git 2>&1)"
+ts7="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o7")"
+chk "round 7 apply prints rollback ts" test -n "$ts7"
+chk "worktreeConfig off (backend-go): no worktrees/*/config.worktree denyWrite (live and stale gone)" test "$(cfg "$PS" '[.sandbox.filesystem.denyWrite[]|select(test("backend-go/.git/worktrees/"))]|length')" = 0
+for x in hooks config config.worktree modules; do
+  chk "backend-go .git/$x still denied" test "$(jq --arg x "hobby/repos/backend-go/.git/$x" '[.sandbox.filesystem.denyWrite[]|select(endswith($x))]|length' "$PS")" = 1
+done
+chk "worktreeConfig on (sdk.js): live w1 and w2 config.worktree still denied" test "$(cfg "$CS" '[.sandbox.filesystem.denyWrite[]|select(test("sdk.js/.git/worktrees/w[12]/config.worktree$"))]|length')" = 2
+chk "worktreeConfig on (sdk.js): stale 'gone' entry dropped" test "$(cfg "$CS" '[.sandbox.filesystem.denyWrite[]|select(test("sdk.js/.git/worktrees/gone/"))]|length')" = 0
+chk "report names sdk.js as worktreeConfig on" grep -q 'sdk.js: extensions.worktreeConfig on; config.worktree of its 2 worktree(s) stays denied' <<<"$o7"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: Edit denies for .git config, hooks, modules, worktree config kept" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(**/.git/config)" or .=="Edit(**/.git/hooks/**)" or .=="Edit(**/.git/modules/**)" or .=="Edit(**/.git/worktrees/*/config.worktree)")]|length')" = 4
+  chk "$co: no state.json deny added" test "$(cfg "$f" '[.. | strings | select(test("state.json"))]|length')" = 0
+done
+chk "acme session: company gitconfig first, then branch.autoSetupMerge=false and push.default=current" test "$(sess "$KS" | grep -E '^GIT_CONFIG_(COUNT|KEY_|VALUE_)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=3|GIT_CONFIG_KEY_0=include.path|GIT_CONFIG_KEY_1=branch.autoSetupMerge|GIT_CONFIG_KEY_2=push.default|GIT_CONFIG_VALUE_0=$G/acme.gitconfig|GIT_CONFIG_VALUE_1=false|GIT_CONFIG_VALUE_2=current|"
+chk "hooli session (no gitconfig): only the two defaults" test "$(sess "$IS" | grep -E '^GIT_CONFIG_(COUNT|KEY_)' | tr '\n' '|')" = "GIT_CONFIG_COUNT=2|GIT_CONFIG_KEY_0=branch.autoSetupMerge|GIT_CONFIG_KEY_1=push.default|"
+chk "calling shell keeps no GIT_CONFIG_* (round 7)" test -z "$(zsh -c "source '$L'; CLAUDE_COMPANY_SETTINGS='$CS' claude >/dev/null 2>&1; env | grep ^GIT_CONFIG_COUNT")"
+GD="GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=branch.autoSetupMerge GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=push.default GIT_CONFIG_VALUE_1=current"
+git -C "$TB" remote add origin https://github.com/someone/backend-go.git; git -C "$TB" update-ref refs/remotes/origin/main HEAD
+chmod a-w "$TB/.git/config"
+mkdir -p "$TB/.git/config.lock" 2>/dev/null   # a directory named config.lock makes every config write fail, like the sandbox
+# shellcheck disable=SC2086
+chk "config locked, defaults on: worktree add -b x origin/main works" env $GD git -C "$TB" worktree add -q "$PE/hobby/worktrees/tb/zz" -b zz origin/main
+chk "config locked, defaults off: worktree add -b y origin/main fails (the reported error)" sh -c "! git -C '$TB' worktree add -q '$PE/hobby/worktrees/tb/yy' -b yy origin/main 2>/dev/null"
+# shellcheck disable=SC2086
+chk "config locked: git worktree remove + prune work" sh -c "env $GD git -C '$TB' worktree remove --force '$PE/hobby/worktrees/tb/zz' && env $GD git -C '$TB' worktree prune && ! git -C '$TB' worktree list | grep -q '/zz '"
+rmdir "$TB/.git/config.lock"; chmod u+w "$TB/.git/config"; git -C "$TB" remote remove origin
+git -C "$TB" branch -D zz yy >/dev/null 2>&1
+chk "round 7 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPLY=1 python3 "$S" --worktree-git 2>&1)"
+APPLY=1 python3 "$S" rollback "$ts7" >/dev/null 2>&1
+chk "round 7 rollback restores everything" test "$(snap)" = "$before7"
+git -C "$TB" worktree remove --force "$PE/hobby/worktrees/tb/live1"; git -C "$TB" branch -D live1 >/dev/null 2>&1
+
+echo "[round 8: .husky scope, env templates, nested .envrc]"
+HR="$(cd -P "$HOME" && pwd)"; PR="$HR/Documents/projects.nosync"
+jq '.permissions.deny += ["Edit(//**/.husky/**)"]' "$U" > "$T/u" && mv "$T/u" "$U"
+jq '.permissions.deny += ["Edit(**/.env)","Edit(**/.env.*)","Edit(**/.env.local)","Edit(//**/.husky/**)"]' "$KS" > "$T/k" && mv "$T/k" "$KS"
+mkdir -p "$K/internal/repos/website/.claude"; printf '{"permissions":{"deny":["Read(./.env)","Read(./.env.*)"]}}\n' > "$K/internal/repos/website/.claude/settings.json"
+printf '\nexport CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"\n' "$KS" >> "$K/.envrc"
+mkdir -p "$K/aula/repos/app" "$K/up" "$K/ok" "$K/shop/repos/web/node_modules/x" "$K/wrong"
+printf 'export AWS_PROFILE=aula\n' > "$K/aula/.envrc"; printf 'source_up\nexport X=1\n' > "$K/up/.envrc"
+printf 'export CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"\n' "$KS" > "$K/ok/.envrc"
+printf 'export Y=1\n' > "$K/shop/repos/web/node_modules/x/.envrc"
+printf 'export CLAUDE_COMPANY_SETTINGS="%s"\n' "$CRS" > "$K/wrong/.envrc"
+printf 'export Z=1\n' > "$C/repos/.envrc"
+mkrepo "$K/vendor/up-src"; printf 'use flake\n' > "$K/vendor/up-src/.envrc"; git -C "$K/vendor/up-src" add .envrc; git -C "$K/vendor/up-src" commit -qm envrc
+esnap() { cat "$K/vendor/up-src/.envrc" "$K/aula/.envrc" "$K/up/.envrc" "$K/ok/.envrc" "$K/wrong/.envrc" "$C/repos/.envrc" "$K/shop/repos/web/node_modules/x/.envrc" | cksum; }
+before8="$(snap)"; ebefore8="$(esnap)"
+R8="--husky-scope --env-templates --nested-envrc"
+# shellcheck disable=SC2086
+o8="$(python3 "$S" $R8 2>&1)"
+chk "round 8 dry run writes nothing" test "$(snap)/$(esnap)" = "$before8/$ebefore8"
+chk "dry run names the shadowing .envrc" grep -q "acme: ~/Documents/projects.nosync/acme/aula/.envrc shadows the company .envrc; adds CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR" <<<"$o8"
+chk "dry run reports the committed Read(./.env.*)" grep -q 'website/.claude/settings.json: Read(./.env.\*) (blocks reading .env.example' <<<"$o8"
+# shellcheck disable=SC2086
+o8="$(APPLY=1 python3 "$S" $R8 2>&1)"
+ts8="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o8")"
+chk "round 8 apply prints rollback ts" test -n "$ts8"
+chk "user: Edit(//**/.husky/**) removed" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Edit(//**/.husky/**)")]|length')" = 0
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: no all-paths .husky deny" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(//**/.husky/**)")]|length')" = 0
+  chk "$co: every explicit secret env deny" test "$(cfg "$f" '[.permissions.deny[]|select(IN("Edit(**/.env)","Edit(**/.env.local)","Edit(**/.env.*.local)","Edit(**/.env.production)","Edit(**/.env.development)","Edit(**/.env.staging)","Edit(**/.env.test)"))]|length')" = 7
+  chk "$co: no wildcard .env.* deny" test "$(cfg "$f" '[.permissions.deny[]|select(test("\\.env(\\.\\*|\\*)\\)$"))]|length')" = 0
+  chk "$co: same env deny list as acme" test "$(cfg "$f" '[.permissions.deny[]|select(startswith("Edit(**/.env"))]|sort')" = "$(cfg "$KS" '[.permissions.deny[]|select(startswith("Edit(**/.env"))]|sort')"
+  chk "$co: no state.json deny" test "$(cfg "$f" '[.. | strings | select(test("state.json"))]|length')" = 0
+done
+chk "umbrella: root .husky of app denied" test "$(jq --arg r "Edit(//${PR#/}/umbrella/platform/repos/app/.husky/**)" '[.permissions.deny[]|select(.==$r)]|length' "$CS")" = 1
+chk "umbrella: Orca worktree folder of sdk.js covered by a * rule" test "$(jq --arg r "Edit(//${HR#/}/orca/workspaces/sdk.js/*/.husky/**)" '[.permissions.deny[]|select(.==$r)]|length' "$CS")" = 1
+chk "umbrella: worktrees/sdk folder covered by a * rule" test "$(jq --arg r "Edit(//${PR#/}/umbrella/platform/worktrees/sdk/*/.husky/**)" '[.permissions.deny[]|select(.==$r)]|length' "$CS")" = 1
+chk "no .husky rule under node_modules" test "$(jq -s '[.[].permissions.deny[]|select(test("node_modules.*husky"))]|length' "$CS" "$KS" "$PS")" = 0
+chk "acme: no .husky rule for globex's repos" test "$(cfg "$KS" '[.permissions.deny[]|select(test("globex/.*husky"))]|length')" = 0
+chk "globex: own repos' .husky denied" test "$(cfg "$CRS" '[.permissions.deny[]|select(test("globex/repos/backend/core/.husky"))]|length')" = 1
+chk "aula .envrc: company exports appended, own lines kept" test "$(cat "$K/aula/.envrc")" = "$(printf 'export AWS_PROFILE=aula\n\n# company isolation (session-fixes): exports of the company .envrc, which this .envrc shadows\nexport CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"' "$KS")"
+chk "source_up, complete, node_modules and other-company .envrc files unchanged" test "$(cat "$K/up/.envrc" "$K/ok/.envrc" "$K/shop/repos/web/node_modules/x/.envrc" "$C/repos/.envrc" | cksum)" = "$(printf 'source_up\nexport X=1\nexport CLAUDE_COMPANY_SETTINGS="%s"\nexport GH_CONFIG_DIR="$HOME/.cache/gh-company/acme"\nexport Y=1\nexport Z=1\n' "$KS" | cksum)"
+chk "a .envrc committed in a repository is reported, not changed" sh -c "grep -q 'acme/vendor/up-src/.envrc is committed in a repository' <<EOF
+$o8
+EOF
+test \"\$(cat '$K/vendor/up-src/.envrc')\" = 'use flake'"
+chk "warns about a nested .envrc pointing at another company's settings" grep -q 'acme: ~/Documents/projects.nosync/acme/wrong/.envrc points CLAUDE_COMPANY_SETTINGS at' <<<"$o8"
+chk "globex nested .envrc gets globex's exports only when its .envrc exports them" sh -c "! grep -q 'acme/.claude' '$C/repos/.envrc'"
+chk "nested .envrc in the rollback manifest" jq -e --arg f "$PR/acme/aula/.envrc" 'has($f)' "$HOME/.claude/session-fixes/$ts8.json"
+chk "aula session resolves acme settings" sh -c "cd '$K/aula/repos/app' && . '$K/aula/.envrc' && test \"\$CLAUDE_COMPANY_SETTINGS\" = '$KS'"
+# shellcheck disable=SC2086
+chk "round 8 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPLY=1 python3 "$S" $R8 2>&1)"
+git -C "$CI/platform/repos/sdk.js" worktree add -q "$CI/platform/worktrees/sdk/w3" -b w3
+# shellcheck disable=SC2086
+o8w="$(python3 "$S" $R8 2>&1)"
+nohusky() { ! grep -q '^    [+-].*husky' <<<"$o8w"; }; chk "new worktree in a covered folder: no new .husky rule" nohusky
+git -C "$CI/platform/repos/sdk.js" worktree remove --force "$CI/platform/worktrees/sdk/w3"; git -C "$CI/platform/repos/sdk.js" branch -D w3 >/dev/null 2>&1
+APPLY=1 python3 "$S" rollback "$ts8" >/dev/null 2>&1
+chk "round 8 rollback restores settings and .envrc files" test "$(snap)/$(esnap)" = "$before8/$ebefore8"
+rm -rf "$K/vendor" "$K/aula" "$K/up" "$K/ok" "$K/wrong" "$K/shop/repos/web/node_modules" "$C/repos/.envrc"
+
+echo "[ci-guard round 8: heredoc bodies are data]"
+hd_none=(
+  "cat <<'EOF'
+gh run rerun 5 and gh workflow run deploy.yml
+EOF"
+  "git commit -F - <<'EOF'
+ci: gh run rerun now asks; glab ci retry too
+EOF"
+  'git commit -m "$(cat <<'"'"'EOF'"'"'
+fix: prompt on gh run rerun
+EOF
+)"'
+  "cat > notes.md <<EOF
+Next: gh workflow run deploy.yml after review
+EOF"
+  "cat <<-EOF > x.md
+	gh run cancel 3
+	EOF"
+  "tee docs/ci.md <<'EOF' >/dev/null
+gh run rerun --failed
+EOF
+gh run list -L 3"
+)
+for c in "${hd_none[@]}"; do chk "no prompt (heredoc body is data): ${c%%$'\n'*}" test "$(ci "$HO" "$c" "$IS")" = none; done
+hd_ask=(
+  "bash <<'EOF'
+gh run rerun 5
+EOF"
+  "sh -s <<EOF
+gh workflow run x.yml
+EOF"
+  "cat <<'EOF' | sh
+gh run rerun 1
+EOF"
+  "python3 - <<'EOF'
+import os; os.system('gh workflow run x')
+EOF"
+  'cat <<EOF
+$(gh run rerun 1)
+EOF'
+  'cat <<EOF
+`gh workflow run x`
+EOF'
+  "cat <<'EOF'
+notes
+EOF
+gh run rerun 7"
+  "cat <<EOF
+gh run rerun 1"
+  "echo '<<EOF'
+gh run rerun 1
+EOF"
+  "cat <<-EOF
+	text
+	EOF
+gh workflow run deploy.yml"
+  'echo "$(bash <<'"'"'EOF'"'"'
+gh run rerun 1
+EOF
+)"'
+  "xargs -n1 gh run rerun <<EOF
+1
+EOF"
+)
+for c in "${hd_ask[@]}"; do chk "still asks (heredoc): ${c%%$'\n'*} ...$(tail -c 24 <<<"$c" | tr '\n' ' ')" test "$(ci "$HO" "$c" "$IS")" = ask; done
+chk "heredoc mentioning only reads with a shell: asks (fail safe)" test "$(ci "$HO" "$(printf 'bash <<EOF\ngh run list\nEOF')" "$IS")" = ask
+
+echo "[bb-pipelines (fake curl)]"
+BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
+cat > "$FC/curl" <<'X'
+#!/bin/bash
+printf '%s\n' "$@" > "$FAKE_ARGS"
+for a in "$@"; do case "$a" in /dev/fd/*) cat "$a" > "$FAKE_CFG";; esac; done
+url="${*: -1}"
+case "$url" in
+  *"/pipelines/?sort"*) echo '{"values":[{"build_number":42,"uuid":"{aa-1}","state":{"name":"COMPLETED","result":{"name":"FAILED"}},"target":{"ref_name":"main"},"created_on":"2026-11-23T10:00:00.000Z","duration_in_seconds":61}]}';;
+  *"/steps/?"*) echo '{"values":[{"name":"build","uuid":"{5e-1}","state":{"name":"COMPLETED","result":{"name":"SUCCESSFUL"}}},{"name":"test","uuid":"{5e-2}","state":{"name":"COMPLETED","result":{"name":"FAILED"}}}]}';;
+  *"/log") echo "LOG $url";;
+esac
+X
+chmod 755 "$FC/curl"
+bb() { PATH="$FC:$PATH" FAKE_ARGS="$T/bbargs" FAKE_CFG="$T/bbcfg" BITBUCKET_TOKEN=tok-SECRET BITBUCKET_EMAIL=me@example.com "$BBS" "$@"; }
+chk "bb-pipelines: shellcheck" shellcheck "$BBS"
+chk "bb-pipelines: lists builds" sh -c "$(declare -f bb); FC='$FC' T='$T' BBS='$BBS'; bb payments 5 | grep -q '^#42	COMPLETED	FAILED	main'"
+chk "bb-pipelines: GET to acme-ws, n in the URL" sh -c "grep -qx GET '$T/bbargs' && tail -1 '$T/bbargs' | grep -qx 'https://api.bitbucket.org/2.0/repositories/acme-ws/payments/pipelines/?sort=-created_on&pagelen=5'"
+chk "bb-pipelines: token not on the command line, only in the fd config" sh -c "! grep -q SECRET '$T/bbargs' && grep -q 'user = \"me@example.com:tok-SECRET\"' '$T/bbcfg'"
+chk "bb-pipelines: log picks the failed step" sh -c "$(declare -f bb); FC='$FC' T='$T' BBS='$BBS'; bb payments log 42 | grep -q 'steps/%7B5e-2%7D/log$'"
+for bad in "payments -X" "payments --request POST" "x/y" "payments 0" "payments 101" "payments delete 4" "payments log 42 x"; do
+  # shellcheck disable=SC2086
+  chk "bb-pipelines refuses: $bad" sh -c "$(declare -f bb); FC='$FC' T='$T' BBS='$BBS'; ! bb $bad"
+done
+chk "bb-pipelines: missing email explains the file" sh -c "BITBUCKET_TOKEN=x '$BBS' r 2>&1 | grep -q 'bitbucket-user'"
+
+
+echo "[bb-pipelines without a workspace]"
+chk "generic bb-pipelines asks for a workspace" sh -c "BITBUCKET_TOKEN=x BITBUCKET_EMAIL=y '$R/lib/bb-pipelines' r 2>&1 | grep -q 'no workspace'"
+
+echo "result: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

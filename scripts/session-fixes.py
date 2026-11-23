@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""Git and CI fixes for company sessions, applied to every company in company-map.json.
+
+For hand-built installs that keep the company map, settings and launcher under ~/.claude (the
+layout install.sh replaced). Installs made with install.sh get most of this through
+repo_git_write, ci_jobs, the git orgs and a re-run of install.sh.
+
+  python3 session-fixes.py [--company CO ...] [--ci-policy FILE]     dry run (writes nothing)
+  APPLY=1 python3 session-fixes.py ...                                apply, with backups
+  python3 session-fixes.py rollback TS                                show the restore; APPLY=1 to do it
+
+What it does (each part is idempotent; a second run reports 0 changes):
+  1. user settings: deny `glab mr merge*` and `gh pr merge*`, remove any merge allow, and make sure
+     the ci-guard PreToolUse hook (onFailure: block) is installed.
+  2. ci-guard.py installed next to the company guard (hooks dir).
+  3. company-map.json: companies.<co>.ci_jobs from --ci-policy, only for companies that have no
+     ci_jobs yet (existing policies are kept as they are).
+  4. each company's settings: allowWrite for every own repository's .git (fetch, commit from
+     worktrees), denyWrite for .git/hooks, .git/config, .git/config.worktree, .git/modules,
+     .git/worktrees/<n>/config.worktree, plus any absolute core.hooksPath or include.path target
+     that lies inside a company folder. Merge allow rules are removed.
+  5. launcher: a per-session include of ~/.config/git/company/<co>.gitconfig (GIT_CONFIG_COUNT).
+  6. gh: the launcher sets GH_CONFIG_DIR=~/.cache/gh-company/<co> for each session (~/.config/gh is
+     denied in the sandbox), the folder is seeded with a config.yml without tokens (gh reads
+     GH_TOKEN from the env), and it is added to the company's allowWrite.
+  8. tool permissions: Edit denies for .git hooks, config, config.worktree and modules (relative
+     and //** absolute forms, so linked worktrees' gitdirs are covered). The sandbox only covers
+     Bash; Edit rules also stop the Write tool. Dead Write(...) denies in the user and company
+     settings become Edit(...). Write(...) denies committed in the company's repositories are
+     mirrored as Edit(**/<path>) at company level (except state.json rules); repo files are not changed.
+  9. SessionStart preamble hook (--preamble-hook, default ~/.claude/hooks/memory-preamble.sh): gated
+     so company sessions other than personal get no personal-memory preamble (they run
+     memory-preamble-<co>.sh instead when it exists). The launcher exports CLAUDE_COMPANY=<co>.
+  7. --https-orgs FILE ({"<co>": {"github.com": ["Org"]}}): SSH remotes of those orgs use HTTPS
+     with the company token inside Claude sessions only: insteadOf + a credential helper that reads
+     the token env var go to ~/.config/git/company/<co>.session.gitconfig, which the launcher adds
+     as one more GIT_CONFIG_COUNT entry. ~/.gitconfig never includes it (its includeIf entries load
+     <co>.gitconfig), so git outside sessions keeps using SSH. <co>.gitconfig is not changed. Added only when the company already has the token file in
+     ~/.company-env/<co>/, its .envrc exports the variable, the sandbox allows the host, and no
+     other company's gitconfig claims the org. Otherwise it is reported as pending.
+     SSH remotes of every company are listed with their status.
+
+  10. --company-bin DIR: DIR/<co>/<tool> files are installed in ~/.claude/company-bin/<co>/ (sessions
+     can read and run them, not change them: Edit(~/.claude/company-bin/**) deny in every company),
+     and the launcher puts that folder first on PATH for the company's sessions.
+  11. --envrc-exports FILE ({"<co>": [["VAR", "file"], ...]}): the company .envrc exports VAR from
+     ~/.company-env/<co>/<file> only when that file exists. Changed .envrc files are re-allowed with
+     `direnv allow` (also on rollback).
+  12. --orca-runtime-read (off by default): the Orca runtime file (--orca-file) becomes readable in
+     every company's sandbox (allowRead for that one file; write and Edit denied). The rest of the
+     folder stays denied. The user-level Read(...) deny for the folder is left as it is, so the
+     Read tool stays blocked there; Bash can read the file.
+  13. --orca-helper: installs orca-session (from orca-session.in next to this script or in ../lib) as
+     ~/.claude/company-bin/<co>/orca-session for every company. It lists Orca worktrees, creates one,
+     or opens a Claude session (brief as the opening prompt), only for repositories inside that
+     company's folders, through the Orca CLI with a clean environment; nothing else is passed on.
+     The company settings get: sandbox.excludedCommands for that exact absolute path (Claude Code runs
+     only that plain command outside the sandbox; compound commands, pipes, redirects, $(...), env
+     prefixes and the bare name stay sandboxed), an ask rule for it and for the bare name (Claude asks
+     every time), denyWrite + Edit deny for ~/.claude/company-bin. The Orca folder stays denied for
+     everything else; the helper reads the runtime file itself and never prints the auth token.
+
+  14. --gh-actions-logs: every company whose sandbox allows github.com also gets the host that serves
+     GitHub Actions run logs (gh run view --log / --log-failed / --job --log: api.github.com answers
+     302 to results-receiver.actions.githubusercontent.com). Job logs fetched with `gh api
+     .../jobs/<id>/logs` go to *.blob.core.windows.net, which stays closed.
+
+  15. --worktree-git: git worktree add / prune and new branches work in sessions while .git/config,
+     hooks and modules stay locked. The launcher adds two session-only git settings
+     (GIT_CONFIG_COUNT): branch.autoSetupMerge=false, so `git worktree add -b x origin/y` and
+     `git checkout -b x origin/y` don't fail trying to record an upstream in .git/config, and
+     push.default=current, so `git push` pushes the current branch to the same name without a
+     recorded upstream (`push -u` still pushes and only warns that it can't record it; `branch -u`
+     and `--track` still fail). The per-worktree .git/worktrees/<n>/config.worktree denyWrite is
+     kept only in repositories with extensions.worktreeConfig on: without it git never reads those
+     files (extensions are read only from the locked .git/config), and a stale entry blocks
+     `git worktree prune` and re-adding a worktree of that name. Existing entries for other
+     repositories, and for worktrees that no longer exist, are removed.
+
+  16. --husky-scope: the hook-planting deny for .husky covers the repository roots only. The user-level
+     Edit(//**/.husky/**) (Claude Code also turns Edit denies into sandbox write denies) matched
+     node_modules/**/.husky too, so pnpm/npm installs failed with EPERM. Every company instead gets
+     Edit(//<checkout>/.husky/**) for each main checkout and Edit(//<folder>/*/.husky/**) for each
+     folder that holds linked worktrees (so new worktrees there are covered). Stale entries inside
+     the company's folders are removed. Re-run after adding a repository in a new place.
+  17. --env-templates: wildcard env denies (Edit(**/.env.*), also when mirrored from committed
+     Write(./.env.*)) become an explicit list of secret env files (ENV_DENY), the same in every
+     company, so .env.example / .env.sample / .env.template stay editable. Committed repo Read/Edit
+     denies on .env.* are reported, not changed (deny rules in repositories always win).
+  18. --nested-envrc: a .envrc below a company folder shadows the company .envrc (direnv loads only
+     the nearest one). When it lacks the isolation exports the company .envrc sets
+     (CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR, GLAB_CONFIG_DIR), those exact lines are appended, and the
+     file is re-allowed with `direnv allow`. Nothing is deleted. One that uses source_up is left alone;
+     one committed in a repository (an upstream project's own .envrc) is only reported.
+
+Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
+Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
+"""
+import argparse, datetime, difflib, json, os, shutil, subprocess, sys
+
+HOME = os.path.expanduser("~")
+HOME_REAL = os.path.realpath(HOME)
+SUF = "bak-sessfix"
+MERGE_DENY = ["Bash(glab mr merge*)", "Bash(gh pr merge*)"]
+PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next"}
+ANCHOR = "  extra+=(--strict-mcp-config --no-chrome)\n"
+BLOCK = ("  # this company's git rules (HTTPS + token helper for its orgs only) for every git call in\n"
+         "  # the session, also outside the company folder (scratchpad, $TMPDIR clones). local -x: only\n"
+         "  # the claude process gets it. Other companies' orgs get no helper, so no token crosses.\n"
+         "  local gcf=\"$HOME/.config/git/company/$co.gitconfig\"\n"
+         "  if [[ -r \"$gcf\" && -z \"${GIT_CONFIG_COUNT:-}\" ]]; then\n"
+         "    local -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0=\"$gcf\"\n"
+         "  fi\n")
+
+
+GH_SEED = ("# gh config for company sessions (GH_CONFIG_DIR). No tokens here: gh reads GH_TOKEN from the env.\n"
+           "version: \"1\"\ngit_protocol: https\nprompt: disabled\n")
+GH_BLOCK = ("  # gh: per-company config folder; ~/.config/gh is denied in the sandbox (token comes from GH_TOKEN)\n"
+            "  local -x GH_CONFIG_DIR=\"$HOME/.cache/gh-company/$co\"\n")
+GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
+                 for x in ("hooks/**", "config", "config.worktree", "modules/**", "worktrees/*/config.worktree")]
+SESSION_BLOCK = ("  # session-only git rules (<co>.session.gitconfig): HTTPS rewrites for this company's orgs that\n"
+                 "  # must not apply outside Claude sessions (~/.gitconfig never includes this file)\n"
+                 "  local sgcf=\"$HOME/.config/git/company/$co.session.gitconfig\"\n"
+                 "  if [[ -r \"$sgcf\" ]]; then\n"
+                 "    local gn=\"${GIT_CONFIG_COUNT:-0}\"\n"
+                 "    local -x GIT_CONFIG_COUNT=$((gn + 1)) \"GIT_CONFIG_KEY_$gn=include.path\" \"GIT_CONFIG_VALUE_$gn=$sgcf\"\n"
+                 "  fi\n")
+CO_BLOCK = "  local -x CLAUDE_COMPANY=\"$co\"   # read by SessionStart hooks (no personal preamble in company sessions)\n"
+PREAMBLE_GATE = """# company sessions: the personal-memory preamble belongs to the personal company only.
+# CLAUDE_COMPANY comes from the claude launcher; CLAUDE_COMPANY_SETTINGS from the company .envrc.
+co="${CLAUDE_COMPANY:-}"
+if [ -z "$co" ] && [ -n "${CLAUDE_COMPANY_SETTINGS:-}" ]; then
+  co="$(basename "$(dirname "$(dirname "$CLAUDE_COMPANY_SETTINGS")")")"
+fi
+if [ -n "$co" ] && [ "$co" != personal ]; then
+  own="$HOME/.claude/hooks/memory-preamble-$co.sh"
+  [ -x "$own" ] && exec "$own"
+  exit 0
+fi
+"""
+GH_ANCHOR = '  command claude "${extra[@]}" "$@"\n'
+BIN_BLOCK = ("  # company tools (~/.claude/company-bin/<co>, read-only for sessions) first on PATH\n"
+             "  [[ -d \"$HOME/.claude/company-bin/$co\" ]] && local -x PATH=\"$HOME/.claude/company-bin/$co:$PATH\"\n")
+ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
+ORCA_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
+GH_LOG_HOSTS = ["results-receiver.actions.githubusercontent.com"]
+HUSKY_ALL = "Edit(//**/.husky/**)"
+ENV_DENY = [f"Edit(**/{n})" for n in (".env", ".env.local", ".env.*.local", ".env.production", ".env.prod",
+                                      ".env.development", ".env.dev", ".env.staging", ".env.stage", ".env.test",
+                                      ".env.qa", ".env.preview", ".env.ci", ".env.keys", ".env.vault")]
+ISOLATION_EXPORTS = ("CLAUDE_COMPANY_SETTINGS", "GH_CONFIG_DIR", "GLAB_CONFIG_DIR")
+NESTED_ENVRC_HEAD = "# company isolation (session-fixes): exports of the company .envrc, which this .envrc shadows\n"
+GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only in sessions, so new branches record no\n"
+                      "  # upstream (worktree add -b / checkout -b from origin/x would fail) and git push pushes the\n"
+                      "  # current branch to the same name\n"
+                      "  local gd=\"${GIT_CONFIG_COUNT:-0}\"\n"
+                      "  local -x GIT_CONFIG_COUNT=$((gd + 2)) \"GIT_CONFIG_KEY_$gd=branch.autoSetupMerge\" \"GIT_CONFIG_VALUE_$gd=false\" \\\n"
+                      "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
+
+
+def helper_path(bin_root, co):
+    return os.path.join(bin_root, co, "orca-session")
+
+
+def orca_rules(bin_root, co):
+    """(excludedCommands, ask, denyWrite, Edit deny) for a company's orca-session."""
+    h = helper_path(bin_root, co)
+    return [h, h + " *"], [f"Bash({h}*)", "Bash(orca-session*)"], [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"]
+HOSTS = {"github.com": ("GH_TOKEN", "x-access-token", "gh-token"),
+         "gitlab.com": ("GITLAB_TOKEN", "oauth2", "gitlab-token"),
+         "bitbucket.org": ("BITBUCKET_TOKEN", "x-bitbucket-api-token-auth", "bitbucket-token")}
+
+
+def ssh_org(url):
+    """(host, org) of an SSH remote, else None."""
+    import re
+    m = re.match(r"^(?:ssh://)?git@([^:/]+)(?::\d+)?[:/]([^/]+)/", url)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def mirror(rule):
+    """Edit rule for a committed Write(path) deny, or None (state.json rules are left alone)."""
+    if not (rule.startswith("Write(") and rule.endswith(")")) or "state.json" in rule:
+        return None
+    p = rule[6:-1]
+    if p.startswith("//") or p.startswith("~/") or p.startswith("**/"):
+        return f"Edit({p})"
+    p = p[2:] if p.startswith("./") else p.lstrip("/")
+    return f"Edit(**/{p})"
+
+
+def env_wild(rule):
+    """True for an Edit/Write/Read rule on every .env.<x> file (.env.* or .env*)."""
+    import re
+    return bool(re.fullmatch(r"(Edit|Write)\((?:\./|\*\*/|/)?\.env(\.\*|\*)\)", rule))
+
+
+def husky_rule(p, pattern=False):
+    return f"Edit(//{p.lstrip('/')}{'/*' if pattern else ''}/.husky/**)"
+
+
+def checkouts(g):
+    """(main checkout, [linked worktree folders that exist]) of a .git folder."""
+    out, wt = [], os.path.join(g, "worktrees")
+    if os.path.isdir(wt):
+        for w in sorted(os.listdir(wt)):
+            try:
+                t = open(os.path.join(wt, w, "gitdir")).read().strip()
+            except OSError:
+                continue
+            d = os.path.realpath(os.path.dirname(t if os.path.isabs(t) else os.path.join(wt, w, t)))
+            if os.path.isdir(d):
+                out.append(d)
+    return os.path.dirname(g), out
+
+
+def unwrite(deny):
+    """Write(...) denies replaced by Edit(...) (Write rules never match); returns (new, converted)."""
+    out, conv = [], []
+    for x in deny or []:
+        if x.startswith("Write(") and x.endswith(")"):
+            e = "Edit(" + x[6:]
+            conv.append(x)
+            if e not in out:
+                out.append(e)
+        elif x not in out:
+            out.append(x)
+    return out, conv
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def die(msg):
+    sys.stderr.write(f"STOP: {msg}\n")
+    sys.exit(1)
+
+
+def exp(p):
+    return os.path.expanduser(p)
+
+
+def tilde(p):
+    for h in (HOME, HOME_REAL):
+        if p.startswith(h + "/"):
+            return "~/" + p[len(h) + 1:]
+    return p
+
+
+def real_loose(p):
+    """realpath of the deepest existing ancestor, plus the rest (the target may not exist)."""
+    p, rest = os.path.abspath(p), []
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p, tail = os.path.dirname(p), os.path.basename(p)
+        rest.insert(0, tail)
+    return os.path.join(os.path.realpath(p), *rest)
+
+
+def inside(p, root, fold=False):
+    a, b = (p.lower(), root.lower()) if fold else (p, root)
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def git_cfg(f, *keys):
+    """values of keys in one config FILE only (no includes, no env)."""
+    if not os.path.isfile(f):
+        return []
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    out = []
+    for k in keys:
+        r = subprocess.run(["git", "config", "--file", f, "--get-regexp", k], capture_output=True, text=True, env=env)
+        out += [(l.partition(" ")[0], l.partition(" ")[2].strip()) for l in r.stdout.splitlines() if l.strip()]
+    return out
+
+
+def load(p):
+    with open(p) as f:
+        return json.load(f)
+
+
+def dump(o):
+    return json.dumps(o, indent=2, ensure_ascii=False) + "\n"
+
+
+def addu(lst, items):
+    lst = list(lst or [])
+    for i in items:
+        if i not in lst:
+            lst.append(i)
+    return lst
+
+
+def no_merge(lst):
+    return [x for x in (lst or []) if not (x.startswith("Bash(glab mr merge") or x.startswith("Bash(gh pr merge"))]
+
+
+class Plan:
+    def __init__(self, apply, ts):
+        self.apply, self.ts, self.changes, self.manifest = apply, ts, [], {}
+
+    def stage(self, target, new_text, mode=0o644, old_obj=None, new_obj=None):
+        old_text = open(target).read() if os.path.isfile(target) else None
+        same = (old_obj == new_obj) if old_obj is not None and new_obj is not None else (old_text == new_text)
+        if same:
+            say(f"= {tilde(target)} (unchanged)")
+            return
+        self.changes.append(target)
+        if old_text is None:
+            say(f"+ {tilde(target)} ({new_text.count(chr(10))} lines, new)")
+        else:
+            say(f"~ {tilde(target)}")
+            a = dump(old_obj) if old_obj is not None else old_text
+            for l in list(difflib.unified_diff(a.splitlines(), new_text.splitlines(), lineterm="", n=1))[2:]:
+                say("    " + l)
+        if self.apply:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            b = f"{target}.{SUF}-{self.ts}"
+            if old_text is not None:
+                shutil.copy2(target, b)
+                os.chmod(b, 0o600)
+                self.manifest[target] = b
+            else:
+                self.manifest[target] = None
+            tmp = target + ".sessfix-tmp"
+            with open(tmp, "w") as f:
+                f.write(new_text)
+            os.chmod(tmp, mode if old_text is None else (os.stat(target).st_mode & 0o777))
+            os.replace(tmp, target)
+
+
+def find_git_dirs(roots, skip):
+    """main repositories (.git folders) under roots, depth <= 6, skipping nested companies."""
+    found = []
+    for r in roots:
+        if not os.path.isdir(r):
+            continue
+        base = r.rstrip("/").count("/")
+        for d, subs, _ in os.walk(r):
+            if any(inside(d, s) for s in skip):
+                subs[:] = []
+                continue
+            keep = []
+            for s in sorted(subs):
+                p = os.path.join(d, s)
+                if s == ".git":
+                    if p.count("/") - base <= 6 and not any(inside(p, x) for x in skip):
+                        found.append(p)
+                elif s not in PRUNE and not os.path.islink(p) and p.count("/") - base < 6:
+                    keep.append(s)
+            subs[:] = keep
+    out = []
+    for g in found:
+        if g not in out:
+            out.append(g)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", nargs="?", default="plan", choices=["plan", "rollback"])
+    ap.add_argument("ts", nargs="?")
+    ap.add_argument("--company", action="append", help="limit to these companies (default: all in the map)")
+    ap.add_argument("--ci-policy", help="JSON {company: {no_prompt_repos: [...], prompt_repos: [...]}}")
+    ap.add_argument("--map", default=os.path.join(HOME, ".claude/company-map.json"))
+    ap.add_argument("--user-settings", default=os.path.join(HOME, ".claude/settings.json"))
+    ap.add_argument("--launcher", default=os.path.join(HOME, ".claude/company-launch.zsh"))
+    ap.add_argument("--hooks-dir", default=os.path.join(HOME, ".claude/hooks"))
+    ap.add_argument("--gitconfig-dir", default=os.path.join(HOME, ".config/git/company"))
+    ap.add_argument("--manifest-dir", default=os.path.join(HOME, ".claude/session-fixes"))
+    ap.add_argument("--preamble-hook", default=os.path.join(HOME, ".claude/hooks/memory-preamble.sh"))
+    ap.add_argument("--https-orgs", help='JSON {"<co>": {"github.com": ["Org", ...]}}')
+    ap.add_argument("--env-dir", default=os.path.join(HOME, ".company-env"))
+    ap.add_argument("--gh-dir-root", default=os.path.join(HOME, ".cache/gh-company"))
+    ap.add_argument("--company-bin", help="folder with <co>/<tool> files to install for each company")
+    ap.add_argument("--bin-root", default=os.path.join(HOME, ".claude/company-bin"))
+    ap.add_argument("--envrc-exports", help='JSON {"<co>": [["VAR", "file in ~/.company-env/<co>"], ...]}')
+    ap.add_argument("--orca-runtime-read", action="store_true", help="let company sessions read the Orca runtime file")
+    ap.add_argument("--orca-file", default=ORCA_FILE)
+    ap.add_argument("--orca-helper", action="store_true", help="install orca-session for every company")
+    ap.add_argument("--gh-actions-logs", action="store_true", help="allow the GitHub Actions log host where github.com is allowed")
+    ap.add_argument("--worktree-git", action="store_true",
+                    help="session git defaults for branches without upstream; config.worktree deny only with extensions.worktreeConfig")
+    ap.add_argument("--husky-scope", action="store_true", help=".husky deny on repository roots only (not node_modules)")
+    ap.add_argument("--env-templates", action="store_true", help="explicit secret env denies; .env.example and templates editable")
+    ap.add_argument("--nested-envrc", action="store_true", help="add the isolation exports to .envrc files that shadow the company one")
+    ap.add_argument("--orca-cli", default=ORCA_CLI)
+    ap.add_argument("--helper-python", default="/usr/bin/python3")
+    for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
+        ap.add_argument(f"--no-{part}", action="store_true")
+    a = ap.parse_args()
+    apply = os.environ.get("APPLY") == "1"
+
+    if a.cmd == "rollback":
+        if not a.ts:
+            die("usage: session-fixes.py rollback <ts>")
+        mf = os.path.join(a.manifest_dir, f"{a.ts}.json")
+        if not os.path.isfile(mf):
+            die(f"no manifest {tilde(mf)}")
+        for t, b in load(mf).items():
+            if b:
+                say(f"< restore {tilde(t)}")
+                if apply:
+                    shutil.copy2(b, t)
+                    os.remove(b)
+                    if os.path.basename(t) == ".envrc" and shutil.which("direnv"):
+                        subprocess.run(["direnv", "allow", t], capture_output=True)
+            else:
+                say(f"- remove {tilde(t)} (new file)")
+                if apply and os.path.exists(t):
+                    os.remove(t)
+        if apply:
+            os.remove(mf)
+            say("rolled back; restart the companies' Claude sessions")
+        else:
+            say("dry run; add APPLY=1")
+        return
+
+    for t in ("git",):
+        if not shutil.which(t):
+            die(f"missing {t}")
+    for f in (a.map, a.user_settings):
+        if not os.path.isfile(f):
+            die(f"missing {f}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    hook = next((p for p in (os.path.join(here, "ci-guard.py"), os.path.join(here, "..", "lib", "ci-guard.py"))
+                 if os.path.isfile(p)), None)
+    if not a.no_ci_hook and not hook:
+        die("ci-guard.py not found next to this script or in ../lib")
+    helper_src = None
+    if a.orca_helper:
+        here = os.path.dirname(os.path.abspath(__file__))
+        helper_src = next((p for p in (os.path.join(here, "orca-session.in"), os.path.join(here, "..", "lib", "orca-session.in"))
+                           if os.path.isfile(p)), None) or die("orca-session.in not found next to this script or in ../lib")
+        if not (os.path.isabs(a.helper_python) and os.access(a.helper_python, os.X_OK)):
+            die(f"--helper-python {a.helper_python} is not an executable absolute path")
+        if not os.path.isabs(a.orca_cli):
+            die("--orca-cli must be an absolute path")
+    cmap = load(a.map)
+    comps = cmap.get("companies") or die("company map has no companies")
+    sel = a.company or list(comps)
+    for co in sel:
+        if co not in comps:
+            die(f"{co} is not in {tilde(a.map)}")
+    policy = load(a.ci_policy) if a.ci_policy else {}
+    for co, p in policy.items():
+        if co not in comps:
+            die(f"--ci-policy names {co}, which is not in the map")
+        if set(p) - {"no_prompt_repos", "prompt_repos"} or not all(
+                isinstance(v, list) and all(isinstance(x, str) and x for x in v) for v in p.values()):
+            die(f"--ci-policy {co}: only no_prompt_repos/prompt_repos lists of globs")
+        if "*" in p.get("no_prompt_repos", []):
+            die(f"--ci-policy {co}: '*' in no_prompt_repos would skip the prompt everywhere")
+    roots = {co: [os.path.realpath(exp(r)) for r in c.get("roots", [])] for co, c in comps.items()}
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    plan = Plan(apply, ts)
+    warn = []
+    say(f"== session fixes for {', '.join(sel)} ({'APPLY' if apply else 'dry run'})")
+
+    # ---- per company inspection ------------------------------------------------------------
+    say("[checks]")
+    r = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.split()
+    say(f"  git {r[2] if len(r) > 2 else '?'} (GIT_CONFIG_COUNT needs 2.31+)")
+    us = load(a.user_settings)
+    for co in sel:
+        c = comps[co]
+        sp = exp(c.get("settings", ""))
+        if not os.path.isfile(sp):
+            warn.append(f"{co}: settings file {tilde(sp)} missing; company skipped")
+            continue
+        s = load(sp)
+        hosts = (s.get("sandbox", {}).get("network", {}) or {}).get("allowedDomains", []) or []
+        gc = os.path.join(a.gitconfig_dir, f"{co}.gitconfig")
+        sections = git_cfg(gc, r"^url\..*\.insteadof$", r"^credential\..*\.helper$")
+        orgs = sorted({k.split(".", 1)[1].rsplit(".", 1)[0] for k, v in sections if k.startswith("credential.") and v})
+        if not os.path.isfile(gc):
+            warn.append(f"{co}: no company gitconfig {tilde(gc)}; sessions get no per-session git config")
+        elif not orgs:
+            warn.append(f"{co}: {tilde(gc)} has no credential helper for any org (no token configured); include is a no-op")
+        allp = (us.get("permissions", {}).get("deny", []) or []) + (s.get("permissions", {}).get("deny", []) or [])
+        aws = any(x.startswith("Bash(aws") for x in allp)
+        say(f"  {co}: git hosts {[h for h in hosts if h in ('gitlab.com', 'github.com', 'bitbucket.org')]}; "
+            f"gitconfig helpers for {orgs or 'none'}; Bash(aws*) deny {'yes' if aws else 'NO'}; "
+            f"ci_jobs {'set' if c.get('ci_jobs') else 'none (ci-guard asks)'}")
+
+    # ---- user baseline ---------------------------------------------------------------------
+    say("")
+    say("== changes")
+    if True:
+        nu = json.loads(json.dumps(us))
+        perms = nu.setdefault("permissions", {})
+        if not a.no_edit_deny:
+            perms["deny"], conv = unwrite(perms.get("deny"))
+            for x in conv:
+                fixes_report.append(f"  user: {x} -> Edit({x[6:]}")
+        if a.husky_scope and HUSKY_ALL in (perms.get("deny") or []):
+            perms["deny"] = [x for x in perms["deny"] if x != HUSKY_ALL]
+            husky_report.append(f"  user: removed {HUSKY_ALL} (it also matched node_modules/**/.husky)")
+        if not a.no_merge_deny:
+            perms["deny"] = addu(perms.get("deny"), MERGE_DENY)
+            if "allow" in perms:
+                perms["allow"] = no_merge(perms["allow"])
+        if not a.no_ci_hook:
+            pre = nu.setdefault("hooks", {}).setdefault("PreToolUse", [])
+            if not any("ci-guard.py" in json.dumps(h) for h in pre):
+                py = shutil.which("python3") or sys.executable
+                cmd = f'"{py}" "{tilde(a.hooks_dir).replace("~", "$HOME", 1)}/ci-guard.py" "{tilde(a.map).replace("~", "$HOME", 1)}"'
+                pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": cmd, "timeout": 15, "onFailure": "block"}]})
+        plan.stage(a.user_settings, dump(nu), old_obj=us, new_obj=nu)
+    if not a.no_ci_hook:
+        plan.stage(os.path.join(a.hooks_dir, "ci-guard.py"), open(hook).read(), 0o755)
+        nm = json.loads(json.dumps(cmap))
+        for co in sel:
+            if co in policy and not comps[co].get("ci_jobs"):
+                nm["companies"][co]["ci_jobs"] = {"no_prompt_repos": policy[co].get("no_prompt_repos", []),
+                                                  "prompt_repos": policy[co].get("prompt_repos", [])}
+            elif co in policy:
+                say(f"  {co}: ci_jobs already set, kept as is")
+        plan.stage(a.map, dump(nm), old_obj=cmap, new_obj=nm)
+
+    # ---- company settings ------------------------------------------------------------------
+    repo_report = []
+    for co in sel:
+        sp = exp(comps[co].get("settings", ""))
+        if not os.path.isfile(sp):
+            continue
+        s = load(sp)
+        ns = json.loads(json.dumps(s))
+        if not a.no_edit_deny:
+            pm = ns.setdefault("permissions", {})
+            pm["deny"], conv = unwrite(pm.get("deny"))
+            for x in conv:
+                fixes_report.append(f"  {co}: {x} -> Edit({x[6:]}")
+            pm["deny"] = addu(pm["deny"], GIT_EDIT_DENY)
+            skip0 = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            mirrored = []
+            company_files = {os.path.realpath(exp(c2.get("settings", ""))) for c2 in comps.values()}
+            for f in repo_settings_files(roots[co], skip0):
+                if os.path.realpath(f) in company_files:
+                    continue
+                try:
+                    d0 = load(f).get("permissions", {}).get("deny", []) or []
+                except (ValueError, OSError):
+                    continue
+                for x in d0:
+                    m = mirror(x)
+                    if m and m not in mirrored:
+                        mirrored.append(m)
+                        mirror_report.append(f"  {co}: {x} (in {tilde(f)}) -> {m}")
+            pm["deny"] = addu(pm["deny"], mirrored)
+            if a.env_templates:
+                wild = [x for x in pm["deny"] if env_wild(x)]
+                pm["deny"] = addu([x for x in pm["deny"] if not env_wild(x)], ENV_DENY)
+                for x in wild:
+                    env_report.append(f"  {co}: {x} -> explicit secret env files (templates stay editable)")
+        if not a.no_merge_deny and "allow" in ns.get("permissions", {}):
+            ns["permissions"]["allow"] = no_merge(ns["permissions"]["allow"])
+        if not a.no_git_write:
+            skip = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            gds = find_git_dirs(roots[co], skip)
+            aw, dw, drop = [], [], set()
+            for g in gds:
+                tg = tilde(g)
+                aw.append(tg)
+                dw += [f"{tg}/hooks", f"{tg}/config", f"{tg}/config.worktree", f"{tg}/modules"]
+                cfgs = [os.path.join(g, "config"), os.path.join(g, "config.worktree")]
+                wtc = any(v.lower() in ("true", "yes", "on", "1") for _, v in git_cfg(cfgs[0], r"^extensions\.worktreeconfig$"))
+                wt = os.path.join(g, "worktrees")
+                live = [w for w in sorted(os.listdir(wt)) if os.path.isdir(os.path.join(wt, w))] if os.path.isdir(wt) else []
+                for w in live:
+                    if wtc or not a.worktree_git:
+                        dw.append(f"{tg}/worktrees/{w}/config.worktree")
+                    cfgs.append(os.path.join(wt, w, "config.worktree"))
+                if a.worktree_git:
+                    pre = f"{tg}/worktrees/"
+                    for x in (ns.get("sandbox", {}).get("filesystem", {}).get("denyWrite") or []):
+                        n = x[len(pre):-len("/config.worktree")] if x.startswith(pre) and x.endswith("/config.worktree") else None
+                        if n and "/" not in n and (not wtc or n not in live):
+                            drop.add(x)
+                    wt_report.append((co, tilde(os.path.dirname(g)), wtc, len(live)))
+                for f in cfgs:
+                    for k, v in git_cfg(f, r"^core\.hookspath$", r"^include\.path$", r"^includeif\..*\.path$"):
+                        top = os.path.dirname(g)
+                        what = f"{tilde(top)}: {k}={v} (in {os.path.relpath(f, g)})"
+                        if not (v.startswith("/") or v.startswith("~")):
+                            if k == "core.hookspath" and not v.rstrip("/").startswith(".husky"):
+                                warn.append(f"{co}: {what}: relative path outside .husky; it is inside the repository")
+                            continue
+                        t = real_loose(os.path.normpath(exp(v)))
+                        owners = [o for o, rs in roots.items() for r2 in rs if inside(t, r2, fold=True)]
+                        if owners:
+                            # deny the target (as written and in the company folder's own case)
+                            canon = [t]
+                            for o in owners:
+                                for r2 in roots[o]:
+                                    if inside(t, r2, fold=True):
+                                        canon.append(r2 + t[len(r2):])
+                            for o in set(owners) | {co}:
+                                if o in sel:
+                                    plan_extra.setdefault(o, [])
+                                    plan_extra[o] += [tilde(x) for x in canon]
+                            warn.append(f"{co}: {what}: points inside {'/'.join(sorted(set(owners)))}'s folder; "
+                                        f"write denied for {', '.join(sorted({tilde(x) for x in canon}))}"
+                                        f"{'' if os.path.exists(t) else ' (target does not exist)'}")
+                        else:
+                            warn.append(f"{co}: {what}: outside every company folder (not writable by sessions)")
+            repo_report.append((co, len(gds)))
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            if drop:
+                fs["denyWrite"] = [x for x in fs.get("denyWrite") or [] if x not in drop]
+                wt_dropped.extend((co, x) for x in sorted(drop))
+            if aw:
+                fs["allowWrite"] = addu(fs.get("allowWrite"), aw)
+                fs["denyWrite"] = addu(fs.get("denyWrite"), dw)
+            pending[co] = (sp, s, ns)
+        else:
+            pending[co] = (sp, s, ns)
+    for co, (sp, s, ns) in pending.items():
+        extra = plan_extra.get(co)
+        if extra:
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), extra)
+            if not a.no_edit_deny:
+                pm = ns.setdefault("permissions", {})
+                pm["deny"] = addu(pm.get("deny"), [f"Edit({x}/**)" for x in extra])
+        if not a.no_gh_dir:
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["allowWrite"] = addu(fs.get("allowWrite"), [tilde(os.path.join(a.gh_dir_root, co))])
+        if a.company_bin:
+            pm = ns.setdefault("permissions", {})
+            pm["deny"] = addu(pm.get("deny"), [f"Edit({tilde(a.bin_root)}/**)"])
+        if a.orca_runtime_read:
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["allowRead"] = addu(fs.get("allowRead"), [a.orca_file])
+            fs["denyWrite"] = addu(fs.get("denyWrite"), [a.orca_file])
+            pm = ns.setdefault("permissions", {})
+            pm["deny"] = addu(pm.get("deny"), [f"Edit({a.orca_file})"])
+        if a.husky_scope:
+            pm = ns.setdefault("permissions", {})
+            skip_h = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            want, parents = [], []
+            for g in find_git_dirs(roots[co], skip_h):
+                top, wts = checkouts(g)
+                for w in wts:
+                    par = os.path.dirname(w)
+                    if any(inside(par, r2) for r2 in roots[co]) and not any(inside(par, x) for x in skip_h) and par not in parents:
+                        parents.append(par)
+                want.append(top)
+            rules = [husky_rule(p, True) for p in parents] + [husky_rule(t) for t in want if os.path.dirname(t) not in parents]
+            import re
+            old = pm.get("deny") or []
+            stale = []
+            for x in old:
+                m = re.fullmatch(r"Edit\(//(.+?)(/\*)?/\.husky/\*\*\)", x)
+                if x == HUSKY_ALL or (m and any(inside("/" + m.group(1), r2) for r2 in roots[co]) and x not in rules):
+                    stale.append(x)
+            pm["deny"] = addu([x for x in old if x not in stale], rules)
+            husky_report.append(f"  {co}: {len(want)} checkout(s), {len(parents)} worktree folder(s) -> {len(rules)} .husky rule(s)"
+                                + (f", {len(stale)} stale removed" if stale else ""))
+        if a.gh_actions_logs:
+            net = ns.setdefault("sandbox", {}).setdefault("network", {})
+            if "github.com" in (net.get("allowedDomains") or []):
+                net["allowedDomains"] = addu(net.get("allowedDomains"), GH_LOG_HOSTS)
+                gh_log_report.append(co)
+        if a.orca_helper:
+            ex, ask_, dw_, ed = orca_rules(a.bin_root, co)
+            sb = ns.setdefault("sandbox", {})
+            sb["excludedCommands"] = addu(sb.get("excludedCommands"), ex)
+            fs = sb.setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), dw_)
+            pm = ns.setdefault("permissions", {})
+            pm["ask"] = addu(pm.get("ask"), ask_)
+            pm["deny"] = addu(pm.get("deny"), ed)
+            if any(x.startswith("Bash(orca-session") or x.startswith(f"Bash({helper_path(a.bin_root, co)}")
+                   for x in pm.get("allow", []) or []):
+                warn.append(f"{co}: allow rule for orca-session found; the ask rule still wins")
+        plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
+
+    # ---- gh config folders -------------------------------------------------------------------
+    if not a.no_gh_dir:
+        bl = [exp(x) for x in (us.get("sandbox", {}).get("filesystem", {}) or {}).get("denyRead", []) or []]
+        for x in bl:
+            if inside(a.gh_dir_root, x):
+                warn.append(f"{tilde(a.gh_dir_root)} is under the user denyRead {tilde(x)}; gh cannot read it in sessions")
+        for co in sel:
+            if os.path.isfile(exp(comps[co].get("settings", ""))):
+                f = os.path.join(a.gh_dir_root, co, "config.yml")
+                if not os.path.exists(f):
+                    plan.stage(f, GH_SEED, 0o600)
+                else:
+                    say(f"= {tilde(f)} (exists, left as is)")
+
+    # ---- SSH remotes and HTTPS orgs ------------------------------------------------------------
+    https = load(a.https_orgs) if a.https_orgs else {}
+    for co in https:
+        if co not in comps:
+            die(f"--https-orgs names {co}, which is not in the map")
+        for h in https[co]:
+            if h not in HOSTS:
+                die(f"--https-orgs {co}: unsupported host {h}")
+    claimed = {}
+    for co in comps:
+        for k, v in git_cfg(os.path.join(a.gitconfig_dir, f"{co}.gitconfig"), r"^url\..*\.insteadof$") + \
+                git_cfg(os.path.join(a.gitconfig_dir, f"{co}.session.gitconfig"), r"^url\..*\.insteadof$"):
+            o = ssh_org(v)
+            if o:
+                claimed.setdefault(o, set()).add(co)
+    ssh_report = []
+    for co in sel:
+        sp = exp(comps[co].get("settings", ""))
+        if not os.path.isfile(sp):
+            continue
+        cdir = os.path.dirname(os.path.dirname(sp))
+        envrc = open(os.path.join(cdir, ".envrc")).read() if os.path.isfile(os.path.join(cdir, ".envrc")) else ""
+        hosts = (load(sp).get("sandbox", {}).get("network", {}) or {}).get("allowedDomains", []) or []
+        skip = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+        found = {}
+        for g in find_git_dirs(roots[co], skip):
+            for k, v in git_cfg(os.path.join(g, "config"), r"^remote\..*\.url$"):
+                o = ssh_org(v)
+                if o:
+                    found.setdefault(o, []).append(tilde(os.path.dirname(g)))
+        want = {(h, org) for h, orgs in https.get(co, {}).items() for org in orgs}
+        gcf = os.path.join(a.gitconfig_dir, f"{co}.session.gitconfig")
+        add = []
+        for o in sorted(set(found) | want):
+            h, org = o
+            n = len(found.get(o, []))
+            var, user, tf = HOSTS.get(h, (None, None, None))
+            if co in claimed.get(o, set()):
+                st = "HTTPS already configured"
+            elif claimed.get(o):
+                st = f"org belongs to {'/'.join(sorted(claimed[o]))}; left on SSH"
+            elif o not in want:
+                st = "left on SSH (not in --https-orgs)"
+            elif not var:
+                st = "unsupported host; left on SSH"
+            elif not os.path.exists(os.path.join(a.env_dir, co, tf)):
+                st = f"PENDING: no {tf} in {tilde(os.path.join(a.env_dir, co))} ({var} unset in sessions); left on SSH"
+            elif var not in envrc:
+                st = f"PENDING: .envrc does not export {var}; left on SSH"
+            elif h not in hosts:
+                st = f"PENDING: sandbox does not allow {h}; left on SSH"
+            else:
+                st = f"HTTPS with {var} (added)"
+                add.append((h, org, var, user))
+            ssh_report.append(f"  {co}: {h}:{org} ({n} repo(s)): {st}")
+        if add:
+            t = open(gcf).read() if os.path.isfile(gcf) else (
+                f"# {co}: git rules for Claude sessions only. The claude launcher adds this file with\n"
+                "# GIT_CONFIG_COUNT; ~/.gitconfig does not include it, so git outside sessions is unchanged.\n")
+            if t and not t.endswith("\n"):
+                t += "\n"
+            resets = {k for k, v in git_cfg(gcf, r"^credential\..*\.helper$") if v == ""}
+            for h, org, var, user in add:
+                t += f"# {h}/{org}: HTTPS with this company's {var} from the env (no token on disk)\n"
+                if f"credential.https://{h}.helper" not in resets:
+                    t += (f'[credential "https://{h}"]\n'
+                          "\t# empty value resets earlier helpers (Apple git's osxkeychain) for this host, so tokens are never cached\n"
+                          "\thelper =\n")
+                    resets.add(f"credential.https://{h}.helper")
+                t += (f'[url "https://{h}/{org}/"]\n\tinsteadOf = git@{h}:{org}/\n\tinsteadOf = ssh://git@{h}/{org}/\n'
+                      f'[credential "https://{h}/{org}/"]\n\thelper = !~/.config/git/company/token-helper.sh {var} {user}\n')
+            plan.stage(gcf, t, 0o644)
+
+    # ---- company tools -------------------------------------------------------------------------
+    bins = {}
+    if a.company_bin:
+        for co in sel:
+            src = os.path.join(a.company_bin, co)
+            if os.path.isdir(src):
+                for f in sorted(os.listdir(src)):
+                    if os.path.isfile(os.path.join(src, f)):
+                        bins.setdefault(co, []).append(f)
+                        plan.stage(os.path.join(a.bin_root, co, f), open(os.path.join(src, f)).read(), 0o755)
+
+    # ---- Orca helper -------------------------------------------------------------------------
+    helpers = []
+    if a.orca_helper:
+        src = open(helper_src).read()
+        if not os.path.exists(a.orca_cli):
+            warn.append(f"Orca CLI {a.orca_cli} not found; orca-session will report that it cannot run it")
+        for co in sel:
+            if not os.path.isfile(exp(comps[co].get("settings", ""))):
+                continue
+            h = helper_path(a.bin_root, co)
+            t = src
+            for k, v in (("@PYTHON@", a.helper_python), ("@COMPANY@", co), ("@MAP@", os.path.abspath(a.map)),
+                         ("@ORCA_CLI@", a.orca_cli), ("@ORCA_FILE@", exp(a.orca_file)), ("@SELF@", h)):
+                if any(c in v for c in '"\\\n'):
+                    die(f"unsupported character in {k} value {v}")
+                t = t.replace(k, v)
+            plan.stage(h, t, 0o555)
+            helpers.append((co, h))
+
+    # ---- .envrc exports ------------------------------------------------------------------------
+    envrcs = []
+    if a.envrc_exports:
+        import re
+        ex = load(a.envrc_exports)
+        for co, pairs in ex.items():
+            if co not in comps:
+                die(f"--envrc-exports names {co}, which is not in the map")
+            if co not in sel:
+                continue
+            cdir = os.path.dirname(os.path.dirname(exp(comps[co].get("settings", ""))))
+            ef = os.path.join(cdir, ".envrc")
+            if not os.path.isfile(ef):
+                warn.append(f"{co}: no {tilde(ef)}; exports not added")
+                continue
+            t = open(ef).read()
+            if not re.search(r'^E="\$HOME/\.company-env/' + re.escape(co) + '"', t, re.M):
+                warn.append(f"{co}: {tilde(ef)} does not set E=\"$HOME/.company-env/{co}\"; exports not added")
+                continue
+            for var, fn in pairs:
+                if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", var) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", fn):
+                    die(f"--envrc-exports {co}: bad entry {var} {fn}")
+                if re.search(r"\bexport " + var + "=", t):
+                    continue
+                line = f'[ -f "$E/{fn}" ] && export {var}="$(cat "$E/{fn}")"\n'
+                lines = t.splitlines(True)
+                last = max([i for i, l in enumerate(lines) if l.startswith('[ -f "$E/')], default=None)
+                if last is None:
+                    t = t + ("" if t.endswith("\n") else "\n") + line
+                else:
+                    lines.insert(last + 1, line)
+                    t = "".join(lines)
+            before = len(plan.changes)
+            plan.stage(ef, t)
+            if len(plan.changes) > before:
+                envrcs.append(ef)
+
+    # ---- nested .envrc files ------------------------------------------------------------------
+    if a.nested_envrc:
+        import re
+        for co in sel:
+            sp = exp(comps[co].get("settings", ""))
+            if not os.path.isfile(sp):
+                continue
+            cdir = os.path.realpath(os.path.dirname(os.path.dirname(sp)))
+            cef = os.path.join(cdir, ".envrc")
+            ct = open(cef).read() if os.path.isfile(cef) else ""
+            want = [l for l in ct.splitlines() if re.match(r"^export (%s)=" % "|".join(ISOLATION_EXPORTS), l)]
+            if not any(l.startswith("export CLAUDE_COMPANY_SETTINGS=") for l in want):
+                warn.append(f"{co}: {tilde(cef)} does not export CLAUDE_COMPANY_SETTINGS; nested .envrc files not checked")
+                continue
+            skip_e = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            for r in roots[co]:
+                if not os.path.isdir(r):
+                    continue
+                if not inside(r, cdir):
+                    # a root outside the company folder (Orca workspaces): which .envrc does direnv load there?
+                    d, cover = r, None
+                    while d != os.path.dirname(d):
+                        if os.path.isfile(os.path.join(d, ".envrc")):
+                            cover = os.path.join(d, ".envrc")
+                            break
+                        d = os.path.dirname(d)
+                    if cover:
+                        envrc_report.append(f"  {co}: root {tilde(r)} is covered by {tilde(cover)}")
+                    else:
+                        envrc_report.append(f"  {co}: root {tilde(r)} has no .envrc (sessions there need CLAUDE_COMPANY_SETTINGS from the caller)")
+                base = r.rstrip("/").count("/")
+                for d, subs, files in os.walk(r):
+                    if any(inside(d, x) for x in skip_e):
+                        subs[:] = []
+                        continue
+                    subs[:] = [x for x in subs if x not in PRUNE and x != ".git" and not os.path.islink(os.path.join(d, x))
+                               and d.count("/") - base < 6]
+                    if ".envrc" not in files or os.path.realpath(d) == cdir:
+                        continue
+                    ef = os.path.join(d, ".envrc")
+                    t = open(ef).read()
+                    if re.search(r"^\s*source_up\b", t, re.M):
+                        envrc_report.append(f"  {co}: {tilde(ef)} uses source_up (inherits the company .envrc)")
+                        continue
+                    tr = subprocess.run(["git", "-C", d, "ls-files", "--error-unmatch", ".envrc"], capture_output=True, text=True,
+                                        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+                    if tr.returncode == 0:
+                        warn.append(f"{co}: {tilde(ef)} is committed in a repository and shadows the company .envrc; not changed "
+                                    "(Claude sessions started there get no company settings unless the caller sets CLAUDE_COMPANY_SETTINGS)")
+                        continue
+                    other = re.findall(r'^export CLAUDE_COMPANY_SETTINGS="?([^"\n]*)"?', t, re.M)
+                    if other and os.path.realpath(exp(other[-1].replace("$HOME", HOME))) != os.path.realpath(sp):
+                        warn.append(f"{co}: {tilde(ef)} points CLAUDE_COMPANY_SETTINGS at {other[-1]}; left as is")
+                        continue
+                    miss = [l for l in want if not re.search(r"^export %s=" % re.escape(l.split("=", 1)[0][7:]), t, re.M)]
+                    if not miss:
+                        envrc_report.append(f"  {co}: {tilde(ef)} has the isolation exports")
+                        continue
+                    nt = t + ("" if t.endswith("\n") or not t else "\n") + "\n" + NESTED_ENVRC_HEAD + "\n".join(miss) + "\n"
+                    before = len(plan.changes)
+                    plan.stage(ef, nt)
+                    if len(plan.changes) > before:
+                        envrcs.append(ef)
+                    envrc_report.append(f"  {co}: {tilde(ef)} shadows the company .envrc; adds {', '.join(l.split('=', 1)[0][7:] for l in miss)}")
+
+    # ---- launcher --------------------------------------------------------------------------
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.worktree_git:
+        if not os.path.isfile(a.launcher):
+            warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
+        else:
+            t = open(a.launcher).read()
+            if not a.no_git_include and "GIT_CONFIG_VALUE_0" not in t:
+                if t.count(ANCHOR) != 1:
+                    die("launcher layout unexpected (anchor not found once)")
+                t = t.replace(ANCHOR, ANCHOR + BLOCK, 1)
+            if not a.no_git_include and "session.gitconfig" not in t:
+                if t.count(BLOCK) != 1:
+                    die("launcher layout unexpected (company git config block not found once)")
+                t = t.replace(BLOCK, BLOCK + SESSION_BLOCK, 1)
+            if a.worktree_git and "branch.autoSetupMerge" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, GIT_DEFAULTS_BLOCK + GH_ANCHOR, 1)
+            if not a.no_preamble_gate and "CLAUDE_COMPANY=" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, CO_BLOCK + GH_ANCHOR, 1)
+            if not a.no_gh_dir and "gh-company/$co" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
+            if (a.company_bin or a.orca_helper) and "company-bin/$co" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
+            plan.stage(a.launcher, t)
+
+    # ---- SessionStart preamble gate -----------------------------------------------------------
+    if not a.no_preamble_gate:
+        ph = a.preamble_hook
+        if not os.path.isfile(ph):
+            say(f"= {tilde(ph)} (not present, nothing to gate)")
+        else:
+            t = open(ph).read()
+            if "CLAUDE_COMPANY" not in t:
+                lines = t.splitlines(True)
+                i = 1 if lines and lines[0].startswith("#!") else 0
+                while i < len(lines) and lines[i].startswith("#"):
+                    i += 1
+                t = "".join(lines[:i]) + "\n" + PREAMBLE_GATE + "".join(lines[i:])
+            plan.stage(ph, t)
+
+    # ---- repo-level rules (report only) ----------------------------------------------------
+    say("")
+    say("[repositories per company]")
+    for co, n in repo_report:
+        say(f"  {co}: {n} repositories get .git write access")
+    say("[repo-level deny rules (left as they are)]")
+    hits = 0
+    for co in sel:
+        if a.no_git_write:
+            break
+        skip = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+        for g in find_git_dirs(roots[co], skip):
+            rs = os.path.join(os.path.dirname(g), ".claude/settings.json")
+            if os.path.isfile(rs):
+                try:
+                    d = load(rs).get("permissions", {}).get("deny", []) or []
+                except (ValueError, OSError):
+                    continue
+                h = [x for x in d if any(k in x for k in ("glab mr merge", "glab ci", "gh pr merge", "state.json"))]
+                if h:
+                    hits += 1
+                    say(f"  {co}: {tilde(rs)}: {'  '.join(h)}")
+    if not hits:
+        say("  none")
+    say("")
+    say("[dead Write(...) denies converted to Edit(...)]")
+    for l in fixes_report or ["  none"]:
+        say(l)
+    say("[committed repo Write(...) denies mirrored at company level (repo files unchanged)]")
+    for l in mirror_report or ["  none"]:
+        say(l)
+    say("[company tools]")
+    for co in sel:
+        if bins.get(co):
+            say(f"  {co}: {', '.join(bins[co])} in {tilde(os.path.join(a.bin_root, co))} (on the session PATH)")
+    if not bins:
+        say("  none")
+    say("[orca runtime file]")
+    if a.orca_runtime_read:
+        say(f"  readable in company sessions: {a.orca_file} (one file; write and Edit denied)")
+        if any(x.startswith("Read(") and a.orca_file.startswith(x[5:-1].rstrip("*").rstrip("/") + "/")
+               for x in (us.get("permissions", {}).get("deny", []) or [])):
+            warn.append("user permissions deny Read() on the Orca folder; the Read tool stays blocked for the runtime file (Bash can read it)")
+    else:
+        say("  not opened (no --orca-runtime-read)")
+    say("[GitHub Actions log host]")
+    if a.gh_actions_logs:
+        say(f"  {', '.join(GH_LOG_HOSTS)} for: {', '.join(gh_log_report) or 'no company allows github.com'}")
+    else:
+        say("  not added (no --gh-actions-logs)")
+    say("[worktree git]")
+    if a.worktree_git:
+        say("  sessions: branch.autoSetupMerge=false, push.default=current (launcher, GIT_CONFIG_COUNT)")
+        for co, r, wtc, n in wt_report:
+            if wtc:
+                say(f"  {co}: {r}: extensions.worktreeConfig on; config.worktree of its {n} worktree(s) stays denied")
+        for co, x in wt_dropped:
+            say(f"  {co}: dropped denyWrite {x}")
+        if not wt_dropped:
+            say("  no config.worktree denyWrite dropped")
+    else:
+        say("  not changed (no --worktree-git)")
+    say("[.husky scope]")
+    if a.husky_scope:
+        for l in husky_report or ["  no change"]:
+            say(l)
+    else:
+        say("  not changed (no --husky-scope)")
+    say("[env file denies]")
+    if a.env_templates:
+        say(f"  every company: {', '.join(x[8:-1] for x in ENV_DENY)}")
+        for l in env_report:
+            say(l)
+        for co in sel:
+            rp = [r2 for r2 in roots[co]]
+            skip_r = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            for f in repo_settings_files(rp, skip_r):
+                try:
+                    d0 = load(f).get("permissions", {}).get("deny", []) or []
+                except (ValueError, OSError):
+                    continue
+                h = [x for x in d0 if x.startswith("Read(") and (".env.*" in x or ".env*" in x)]
+                if h:
+                    say(f"  {co}: committed in {tilde(f)}: {', '.join(h)} (blocks reading .env.example; fix in the repository)")
+    else:
+        say("  not changed (no --env-templates)")
+    say("[nested .envrc]")
+    if a.nested_envrc:
+        for l in envrc_report or ["  none found"]:
+            say(l)
+    else:
+        say("  not checked (no --nested-envrc)")
+    say("[orca helper]")
+    for co, h in helpers:
+        say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
+    if not helpers:
+        say("  not installed (no --orca-helper)")
+    say("[SSH remotes]")
+    for l in ssh_report or ["  none"]:
+        say(l)
+    say("[warnings]")
+    for w in warn or ["none"]:
+        say(f"  ! {w}" if warn else "  none")
+    say("")
+    if apply:
+        if plan.manifest:
+            os.makedirs(a.manifest_dir, exist_ok=True)
+            with open(os.path.join(a.manifest_dir, f"{ts}.json"), "w") as f:
+                f.write(dump(plan.manifest))
+            for ef in envrcs:
+                if shutil.which("direnv"):
+                    r = subprocess.run(["direnv", "allow", ef], capture_output=True, text=True)
+                    say(f"direnv allow {tilde(ef)}: {'ok' if r.returncode == 0 else 'FAILED ' + r.stderr.strip()}")
+                else:
+                    say(f"direnv not found; run: direnv allow {tilde(ef)}")
+            say(f"applied ({len(plan.changes)} change(s)). rollback: APPLY=1 python3 {sys.argv[0]} rollback {ts}")
+            say("next: restart each company's Claude sessions (new terminal, cd to the company folder, claude)")
+        else:
+            say("applied (0 change(s)); nothing to roll back")
+    else:
+        say(f"{len(plan.changes)} change(s). Dry run only, nothing written. Apply with: APPLY=1 python3 {sys.argv[0]}")
+
+
+def repo_settings_files(roots_, skip):
+    """active .claude/settings.json and settings.local.json of repos and worktrees under roots_."""
+    out = []
+    for r in roots_:
+        if not os.path.isdir(r):
+            continue
+        base = r.rstrip("/").count("/")
+        for d, subs, files in os.walk(r):
+            if any(inside(d, x) for x in skip):
+                subs[:] = []
+                continue
+            if os.path.basename(d) == ".claude":
+                out += [os.path.join(d, f) for f in ("settings.json", "settings.local.json") if f in files]
+                subs[:] = []
+                continue
+            subs[:] = [x for x in subs if x not in PRUNE and x != ".git" and not os.path.islink(os.path.join(d, x))
+                       and d.count("/") - base < 7]
+    return sorted(set(out))
+
+
+plan_extra, pending, fixes_report, mirror_report, gh_log_report = {}, {}, [], [], []
+wt_report, wt_dropped = [], []
+husky_report, env_report, envrc_report = [], [], []
+
+if __name__ == "__main__":
+    main()
