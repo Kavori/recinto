@@ -70,6 +70,12 @@ RUNNERS = {"bash", "sh", "zsh", "fish", "env", "sudo", "doas", "xargs", "eval", 
            "bunx", "pnpm", "yarn", "npm", "make", "git", "docker", "kubectl", "ssh", "curl", "wget"}
 # .git parts that would let a session plant code run later outside the sandbox
 GIT_WRITE_DENY = ["hooks", "config", "config.worktree", "modules"]
+# the sandbox only covers Bash: the Edit/Write tools need permission rules for the same paths.
+# Write(...) deny rules never match (Claude Code warns "use Edit"); Edit rules also stop Write.
+# "**/" is relative to the session folder, "//**/" covers absolute paths such as a linked
+# worktree's gitdir (<main>/.git/worktrees/<name>/).
+GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
+                 for x in ("hooks/**", "config", "config.worktree", "modules/**", "worktrees/*/config.worktree")]
 SCAN_PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next", "dist", "build"}
 GUARD = f"~/{APP}/company-guard.py"
 CI_GUARD = f"~/{APP}/ci-guard.py"
@@ -377,6 +383,7 @@ def company_settings(c, cfg, home, scan):
         perms_deny += [f"Read({pat})", f"Edit({pat})"]
     perms_deny += [f"Bash({t} *)" for t in c["denied_tools"]]
     perms_deny += mcp_denies(c, cfg)
+    perms_deny += GIT_EDIT_DENY
     fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c)}
     if child:
         # a parent company's shell can neither read nor write the nested companies
@@ -406,6 +413,21 @@ def company_settings(c, cfg, home, scan):
             fs["allowWrite"] = list(gd)
             fs["denyWrite"] = fs.get("denyWrite", []) + [f"{g}/{x}" for g in gd for x in GIT_WRITE_DENY] \
                 + [f"{g}/worktrees/{w}/config.worktree" for g, ws in gd.items() for w in ws]
+            own = {(g2["host"], o) for g2 in c["git"] for o in g2["orgs"]}
+            ssh = {}
+            for g in gd:
+                try:
+                    urls = subprocess.run(["git", "config", "--file", expand(g, home) + "/config", "--get-regexp",
+                                           r"^remote\..*\.url$"], capture_output=True, text=True, timeout=5).stdout
+                except (OSError, subprocess.SubprocessError):
+                    urls = ""
+                for line in urls.splitlines():
+                    m = re.match(r"^\S+ (?:ssh://)?git@([^:/]+)(?::\d+)?[:/]([^/]+)/", line)
+                    if m and (m.group(1), m.group(2)) not in own:
+                        ssh.setdefault(f"{m.group(1)}:{m.group(2)}", []).append(g[:-5])
+            for org_key, v in sorted(ssh.items()):
+                warn_git.append(f"{co}: {len(v)} repo(s) use SSH remotes for {org_key}, which is not in this company's git orgs; "
+                                f"~/.ssh is not readable in sessions, so fetch fails there. Add the org with its token, or leave it")
             for g in gd:
                 try:
                     hp = subprocess.run(["git", "-C", expand(g, home)[:-5], "config", "--get", "core.hooksPath"],
@@ -422,6 +444,7 @@ def company_settings(c, cfg, home, scan):
                         tl = lambda x: "~" + x[len(home):] if is_under(x, home) else x
                         extra = sorted({tl(t)} | {p + t[len(e):] for p, e in hits})
                         fs["denyWrite"] += [x for x in extra if x not in fs["denyWrite"]]
+                        perms_deny += [f"Edit({x}/**)" for x in extra if f"Edit({x}/**)" not in perms_deny]
                         warn_git.append(f"{co}: {g[:-5]} has core.hooksPath={hp} inside a company folder; "
                                         f"write denied for {', '.join(extra)}")
                     else:

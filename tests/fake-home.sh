@@ -23,6 +23,7 @@ for r in "$T/work/acme/site" "$T/work/acme/globex/repo" "$T/work/acme/globex/app
 done
 git -C "$T/work/acme/site" worktree add -q "$T/work/acme/worktrees/feat-x" -b feat-x
 git -C "$T/work/acme/site" config core.hooksPath "$T/work/ACME/old-site/.git/hooks"   # absolute, other case
+git -C "$T/work/acme/site" remote add origin git@github.com:other-org/site.git   # SSH remote of an org acme has no token for
 mkdir -p "$T/work/acme/site/node_modules/dep" && git -C "$T/work/acme/site/node_modules/dep" init -q
 cat > "$T/.claude/settings.json" <<'J'
 {"enabledMcpjsonServers":["acme-memory"],"permissions":{"allow":["Bash(gh pr merge *)","Bash(npm test)"]},
@@ -81,6 +82,10 @@ chk "map carries ci_jobs (globex) and empty policy elsewhere" jq -e '(.companies
 chk "acme: its repo .git writable (not node_modules, not nested globex)" jq -e --arg g "$SG" '.sandbox.filesystem.allowWrite==[$g]' "$AS"
 chk "acme: hooks, config, modules, config.worktree still denied" jq -e --arg g "$SG" '.sandbox.filesystem.denyWrite as $d | all([$g+"/hooks",$g+"/config",$g+"/config.worktree",$g+"/modules",$g+"/worktrees/feat-x/config.worktree","~/work/acme/globex"][]; IN($d[]))' "$AS"
 chk "acme: absolute hooksPath target denied as written and in folder case" jq -e '.sandbox.filesystem.denyWrite as $d | all(["~/work/ACME/old-site/.git/hooks","~/work/acme/old-site/.git/hooks"][]; IN($d[]))' "$AS"
+chk "acme: Edit denies for .git internals (relative and //**)" jq -e '.permissions.deny as $d | all(["Edit(**/.git/hooks/**)","Edit(**/.git/config)","Edit(//**/.git/hooks/**)","Edit(//**/.git/worktrees/*/config.worktree)"][]; IN($d[]))' "$AS"
+chk "acme: hooksPath target Edit-denied" jq -e '.permissions.deny|index("Edit(~/work/acme/old-site/.git/hooks/**)")' "$AS"
+chk "no Write(...) deny rules generated" sh -c "! grep -rq '\"Write(' '$A'"
+chk "plan warns about SSH remotes of an unconfigured org" grep -q 'acme: 1 repo(s) use SSH remotes for github.com:other-org' "$T/apply.log"
 chk "globex (no opt-in): no .git write access" jq -e '.sandbox.filesystem.allowWrite == null' "$GS"
 chk "manifest records the opt-ins" jq -e '.companies.acme.repo_git_write and (.companies.globex.ci_jobs.no_prompt_repos==["apps/*"])' "$A/manifest.json"
 jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["bash -c"]' "$CONFIG" > "$T/badcmd.json"

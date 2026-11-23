@@ -54,6 +54,25 @@ git -C "$C/repos/backend/core" config core.hooksPath "$P/globex/globex-old/.git/
 mkdir -p "$CI/platform/repos/app/node_modules/dep"; git -C "$CI/platform/repos/app/node_modules/dep" init -q
 mkdir -p "$CI/psc/repos/infra/.claude"
 printf '{"permissions":{"deny":["Bash(glab mr merge*)","Edit(**/docs/ai/features/*/state.json)"]}}\n' > "$CI/psc/repos/infra/.claude/settings.json"
+# Write denies: dead ones in user/company settings, committed ones in repos (one in a backup folder)
+jq '.permissions.deny += ["Write(~/.npmrc)"]' "$HOME/.claude/settings.json" > "$T/u" && mv "$T/u" "$HOME/.claude/settings.json"
+jq '.permissions.deny = ["Write(~/.company-env/**)"]' "$K/.claude/settings.json" > "$T/k" && mv "$T/k" "$K/.claude/settings.json"
+mkdir -p "$CI/platform/repos/sdk.js/.claude/.crisol-pre-migration-1/.claude"
+printf '{"permissions":{"deny":["Write(./.env.*)","Write(./local.yaml)","Write(./local.yml)","Write(**/docs/ai/features/*/state.json)"]}}\n' > "$CI/platform/repos/sdk.js/.claude/settings.json"
+printf '{"permissions":{"deny":["Write(./old-secret.txt)"]}}\n' > "$CI/platform/repos/sdk.js/.claude/.crisol-pre-migration-1/.claude/settings.json"
+mkdir -p "$K/tools/repos/cli/.claude"; printf '{"permissions":{"deny":["Write(.env.local)"]}}\n' > "$K/tools/repos/cli/.claude/settings.json"
+mkdir -p "$C/repos/backend/core/.claude"
+# SSH remotes: hooli (no gh-token yet), acme (gh-token present, .envrc exports GH_TOKEN)
+git -C "$HO/client/repos/payments" remote add origin git@github.com:hooli-gh/payments.git
+git -C "$K/tools/repos/cli" remote add origin git@github.com:partner-org/cli.git
+git -C "$K/shop/repos/web" remote add origin git@github.com:Acme/web.git
+mkdir -p "$HOME/.company-env/acme" "$HOME/.company-env/hooli"; : > "$HOME/.company-env/acme/gh-token"
+printf '[ -f "$E/gh-token" ] && export GH_TOKEN="$(cat "$E/gh-token")"\n' > "$K/.envrc"; cp "$K/.envrc" "$HO/.envrc"
+printf '{"hooli":{"github.com":["hooli-gh"]},"acme":{"github.com":["partner-org"]}}\n' > "$T/https.json"
+# SessionStart preamble hook
+mkdir -p "$HOME/.claude/hooks"
+printf '#!/bin/bash\n# SessionStart hook: personal-memory preamble\n\necho '"'"'{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"personal-memory"}}'"'"'\n' > "$HOME/.claude/hooks/memory-preamble.sh"
+chmod 755 "$HOME/.claude/hooks/memory-preamble.sh"
 MAP="$HOME/.claude/company-map.json"
 jq -n --arg P "$P" --arg H "$HOME" '{companies:{
   umbrella:{roots:[$P+"/umbrella",$H+"/orca/workspaces/sdk.js"],settings:($P+"/umbrella/.claude/settings.json")},
@@ -64,12 +83,12 @@ jq -n --arg P "$P" --arg H "$HOME" '{companies:{
   initech:{roots:[$P+"/acme/initech"],settings:($P+"/acme/initech/.claude/settings.json")},
   personal:{roots:[$P+"/personal"],settings:($P+"/personal/.claude/settings.json")}}}' > "$MAP"
 POL="$FX/ci-policy.json"
-snap() { find "$HOME/.claude" "$P" -name 'settings.json' -path '*/.claude/*' -o -name 'company-map.json' -o -name 'company-launch.zsh' -o -name 'ci-guard.py' | sort | xargs cat 2>/dev/null | cksum; }
+snap() { { find "$HOME/.claude" "$P" "$G" "$HOME/.cache" \( -name 'settings.json' -path '*/.claude/*' -o -name 'company-map.json' -o -name 'company-launch.zsh' -o -name 'ci-guard.py' -o -name '*.gitconfig' -o -name 'memory-preamble.sh' -o -name 'config.yml' \) 2>/dev/null | sort; find "$HOME/.claude" "$P" "$G" "$HOME/.cache" \( -name 'settings.json' -path '*/.claude/*' -o -name 'company-map.json' -o -name 'company-launch.zsh' -o -name 'ci-guard.py' -o -name '*.gitconfig' -o -name 'memory-preamble.sh' -o -name 'config.yml' \) 2>/dev/null | sort | xargs cat 2>/dev/null; } | cksum; }
 orig="$(snap)"
 cfg() { jq -c "$2" "$1"; }
 
 echo "[dry run]"
-out="$(python3 "$S" --ci-policy "$POL" 2>&1)"; rc=$?
+out="$(python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"; rc=$?
 chk "dry run exits 0" test "$rc" = 0
 chk "dry run writes nothing" test "$(snap)" = "$orig"
 chk "dry run lists changes" grep -q 'change(s). Dry run only' <<<"$out"
@@ -80,7 +99,7 @@ chk "warns: globex core hooksPath outside every company folder" grep -q 'globex:
 chk "reports repo-level state.json deny, leaves it" grep -q 'state.json' <<<"$out"
 
 echo "[apply]"
-out="$(APPLY=1 python3 "$S" --ci-policy "$POL" 2>&1)"; rc=$?
+out="$(APPLY=1 python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"; rc=$?
 chk "apply exits 0" test "$rc" = 0
 ts="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$out")"
 chk "apply prints rollback ts" test -n "$ts"
@@ -88,6 +107,7 @@ chk "manifest written" test -s "$HOME/.claude/session-fixes/$ts.json"
 U="$HOME/.claude/settings.json"
 chk "user: merge denies" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Bash(glab mr merge*)" or .=="Bash(gh pr merge*)")]|length')" = 2
 chk "user: merge allow removed, other allow kept" test "$(cfg "$U" '.permissions.allow')" = '["Bash(npm test)"]'
+chk "user: dead Write deny converted to Edit" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Write(~/.npmrc)" or .=="Edit(~/.npmrc)")]')" = '["Edit(~/.npmrc)"]'
 chk "user: ci-guard hook once, onFailure block" test "$(cfg "$U" '[.hooks.PreToolUse[].hooks[]|select(.command|test("ci-guard.py"))|.onFailure]')" = '["block"]'
 chk "user: company guard hook kept" test "$(cfg "$U" '[.hooks.PreToolUse[].hooks[]|select(.command|test("company-guard.py"))]|length')" = 1
 chk "ci-guard.py installed 755" test -x "$HOME/.claude/hooks/ci-guard.py"
@@ -122,21 +142,61 @@ chk "launcher: include block once" test "$(grep -c 'GIT_CONFIG_VALUE_0=' "$L")" 
 chk "launcher: zsh -n" zsh -n "$L"
 for f in "$U" "$MAP" "$CS" "$KS" "$PS" "$IS" "$BS" "$CRS"; do chk "valid JSON $(basename "$(dirname "$(dirname "$f")")")/$(basename "$f")" jq -e . "$f"; done
 
+echo "[tool-permission denies]"
+for f in "$CS" "$KS" "$PS" "$IS" "$BS" "$CRS"; do
+  chk "$(basename "$(dirname "$(dirname "$f")")"): Edit denies for .git internals (relative and //**)" sh -c "jq -e '.permissions.deny as \$d | all([\"Edit(**/.git/hooks/**)\",\"Edit(**/.git/config)\",\"Edit(**/.git/config.worktree)\",\"Edit(**/.git/modules/**)\",\"Edit(//**/.git/hooks/**)\",\"Edit(//**/.git/worktrees/*/config.worktree)\"][]; IN(\$d[]))' '$f'"
+  chk "$(basename "$(dirname "$(dirname "$f")")"): no Write(...) deny left, no rule on plain source" sh -c "! jq -e '.permissions.deny[]|select(startswith(\"Write(\") or test(\"src|\\\\*\\\\*/\\\\*\\\\*\\\\)\"))' '$f'"
+done
+chk "acme: dead company Write deny converted" jq -e '.permissions.deny|index("Edit(~/.company-env/**)")' "$KS"
+chk "umbrella: repo Write denies mirrored as Edit(**/...)" sh -c "jq -e '.permissions.deny as \$d | all([\"Edit(**/.env.*)\",\"Edit(**/local.yaml)\",\"Edit(**/local.yml)\"][]; IN(\$d[]))' '$CS'"
+chk "umbrella: state.json Write deny not mirrored" sh -c "! jq -e '.permissions.deny[]|select(test(\"state.json\"))' '$CS'"
+chk "umbrella: backup-folder settings ignored" sh -c "! jq -e '.permissions.deny|index(\"Edit(**/old-secret.txt)\")' '$CS'"
+chk "acme: Write(.env.local) mirrored" jq -e '.permissions.deny|index("Edit(**/.env.local)")' "$KS"
+chk "acme: nested companies' repo rules not mirrored into acme" sh -c "! jq -e '.permissions.deny|index(\"Edit(**/.env.*)\")' '$KS'"
+chk "umbrella: hooksPath target Edit-denied" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/umbrella/sdk/.git/hooks/**)")' "$CS"
+chk "repo settings files unchanged" grep -q 'Write(./local.yaml)' "$CI/platform/repos/sdk.js/.claude/settings.json"
+echo "[gh config dir]"
+for co in umbrella hooli acme globex initech personal; do
+  chk "$co: gh config.yml seeded, 600, no token" sh -c "test -f '$HOME/.cache/gh-company/$co/config.yml' && ! grep -qi 'oauth_token\|ghp_' '$HOME/.cache/gh-company/$co/config.yml' && test \"\$(stat -c %a '$HOME/.cache/gh-company/$co/config.yml' 2>/dev/null || stat -f %Lp '$HOME/.cache/gh-company/$co/config.yml')\" = 600"
+done
+chk "hooli: gh dir in allowWrite" jq -e '.sandbox.filesystem.allowWrite|index("~/.cache/gh-company/hooli")' "$IS"
+chk "launcher: GH_CONFIG_DIR and CLAUDE_COMPANY once" sh -c "test \$(grep -c 'gh-company/\$co' '$L') = 1 && test \$(grep -c 'CLAUDE_COMPANY=' '$L') = 1"
+echo "[https orgs]"
+o="$(python3 "$S" --https-orgs "$T/https.json" 2>&1)"
+chk "hooli hooli-gh pending: no gh-token" grep -q 'hooli: github.com:hooli-gh (1 repo(s)): PENDING: no gh-token' <<<"$o"
+chk "hooli gitconfig untouched (no hooli-gh rewrite)" test ! -e "$G/hooli.gitconfig"
+chk "acme partner-org added" grep -q 'partner-org/' "$G/acme.gitconfig"
+chk "acme own org reported as configured" grep -q 'acme: github.com:Acme (1 repo(s)): HTTPS already configured' <<<"$o"
+chk "acme partner-org rewritten under the session include" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/acme.gitconfig' git ls-remote --get-url git@github.com:partner-org/x.git | grep -q '^https://github.com/partner-org/x.git'"
+chk "acme partner-org helper reads GH_TOKEN, no token in file" sh -c "grep -q 'token-helper.sh GH_TOKEN x-access-token' '$G/acme.gitconfig' && ! grep -qE 'ghp_|github_pat_' '$G/acme.gitconfig'"
+chk "acme gitconfig has one github.com reset" test "$(grep -c '^\[credential "https://github.com"\]' "$G/acme.gitconfig")" = 1
 echo "[idempotent]"
-out2="$(APPLY=1 python3 "$S" --ci-policy "$POL" 2>&1)"
+out2="$(APPLY=1 python3 "$S" --ci-policy "$POL" --https-orgs "$T/https.json" 2>&1)"
 chk "second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$out2"
 
 echo "[launcher per company]"
-mkdir -p "$HOME/bin"; printf '#!/bin/sh\nenv | grep -E "^GIT_CONFIG_(COUNT|KEY_|VALUE_)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
+mkdir -p "$HOME/bin"; printf '#!/bin/sh\nenv | grep -E "^(GIT_CONFIG_(COUNT|KEY_|VALUE_)|CLAUDE_COMPANY=|GH_CONFIG_DIR=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
 sess() { zsh -c "export PATH='$HOME/bin:$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$1' claude"; }
 for co in umbrella acme initech globex; do
   s="$(jq -r --arg c "$co" '.companies[$c].settings' "$MAP")"
   chk "$co session gets its own gitconfig" sh -c "test \"\$(zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$s' claude\" | grep VALUE_0)\" = 'GIT_CONFIG_VALUE_0=$G/$co.gitconfig'"
 done
-chk "hooli session (no gitconfig): no include" test -z "$(sess "$IS" 2>&1)"
+chk "hooli session (no gitconfig): no include" test -z "$(sess "$IS" 2>&1 | grep GIT_CONFIG_)"
 chk "calling shell keeps no GIT_CONFIG_*" test -z "$(zsh -c "source '$L'; CLAUDE_COMPANY_SETTINGS='$CS' claude >/dev/null 2>&1; env | grep ^GIT_CONFIG_COUNT")"
 chk "umbrella session: scratchpad clone URL rewritten for umbrella org only" sh -c "cd '$HOME/elsewhere' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/umbrella.gitconfig' git ls-remote --get-url git@gitlab.com:umbrella-corp/x.git | grep -q '^https://gitlab.com/umbrella-corp/x.git' && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0='$G/umbrella.gitconfig' git ls-remote --get-url git@gitlab.com:globex-group/x.git | grep -q '^git@'"
 
+echo "[preamble gate]"
+PH="$HOME/.claude/hooks/memory-preamble.sh"
+for co in umbrella hooli acme globex initech; do
+  chk "$co session: no personal preamble, exit 0" sh -c "out=\$(CLAUDE_COMPANY=$co '$PH'); test \$? = 0 && test -z \"\$out\""
+done
+chk "personal session: preamble kept" sh -c "CLAUDE_COMPANY=personal '$PH' | grep -q personal-memory"
+chk "unwrapped session: preamble kept" sh -c "env -u CLAUDE_COMPANY -u CLAUDE_COMPANY_SETTINGS '$PH' | grep -q personal-memory"
+chk "company .envrc without launcher (hooli): no preamble" sh -c "test -z \"\$(env -u CLAUDE_COMPANY CLAUDE_COMPANY_SETTINGS='$IS' '$PH')\""
+printf '#!/bin/sh\necho hooli-own\n' > "$HOME/.claude/hooks/memory-preamble-hooli.sh"; chmod 755 "$HOME/.claude/hooks/memory-preamble-hooli.sh"
+chk "company's own preamble used when present" test "$(CLAUDE_COMPANY=hooli "$PH")" = hooli-own
+rm -f "$HOME/.claude/hooks/memory-preamble-hooli.sh"
+chk "launched session exports CLAUDE_COMPANY and GH_CONFIG_DIR" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^CLAUDE_COMPANY=hooli' && zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$IS' claude\" | grep -q '^GH_CONFIG_DIR=$HOME/.cache/gh-company/hooli'"
 echo "[ci-guard]"
 H="$HOME/.claude/hooks/ci-guard.py"
 ci() {  # ci <cwd> <command> [settings] -> allow|ask|deny|none

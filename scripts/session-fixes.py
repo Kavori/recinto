@@ -2,8 +2,8 @@
 """Git and CI fixes for company sessions, applied to every company in company-map.json.
 
 For hand-built installs that keep the company map, settings and launcher under ~/.claude (the
-layout install.sh replaced). Installs made with install.sh get the same through repo_git_write,
-ci_jobs and a re-run of install.sh.
+layout install.sh replaced). Installs made with install.sh get most of this through
+repo_git_write, ci_jobs, the git orgs and a re-run of install.sh.
 
   python3 session-fixes.py [--company CO ...] [--ci-policy FILE]     dry run (writes nothing)
   APPLY=1 python3 session-fixes.py ...                                apply, with backups
@@ -20,6 +20,23 @@ What it does (each part is idempotent; a second run reports 0 changes):
      .git/worktrees/<n>/config.worktree, plus any absolute core.hooksPath or include.path target
      that lies inside a company folder. Merge allow rules are removed.
   5. launcher: a per-session include of ~/.config/git/company/<co>.gitconfig (GIT_CONFIG_COUNT).
+  6. gh: the launcher sets GH_CONFIG_DIR=~/.cache/gh-company/<co> for each session (~/.config/gh is
+     denied in the sandbox), the folder is seeded with a config.yml without tokens (gh reads
+     GH_TOKEN from the env), and it is added to the company's allowWrite.
+  8. tool permissions: Edit denies for .git hooks, config, config.worktree and modules (relative
+     and //** absolute forms, so linked worktrees' gitdirs are covered). The sandbox only covers
+     Bash; Edit rules also stop the Write tool. Dead Write(...) denies in the user and company
+     settings become Edit(...). Write(...) denies committed in the company's repositories are
+     mirrored as Edit(**/<path>) at company level (except state.json rules); repo files are not changed.
+  9. SessionStart preamble hook (--preamble-hook, default ~/.claude/hooks/memory-preamble.sh): gated
+     so company sessions other than personal get no personal-memory preamble (they run
+     memory-preamble-<co>.sh instead when it exists). The launcher exports CLAUDE_COMPANY=<co>.
+  7. --https-orgs FILE ({"<co>": {"github.com": ["Org"]}}): SSH remotes of those orgs use HTTPS
+     with the company token in the company gitconfig (insteadOf + a credential helper that reads
+     the token env var). Added only when the company already has the token file in
+     ~/.company-env/<co>/, its .envrc exports the variable, the sandbox allows the host, and no
+     other company's gitconfig claims the org. Otherwise it is reported as pending.
+     SSH remotes of every company are listed with their status.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -39,6 +56,63 @@ BLOCK = ("  # this company's git rules (HTTPS + token helper for its orgs only) 
          "  if [[ -r \"$gcf\" && -z \"${GIT_CONFIG_COUNT:-}\" ]]; then\n"
          "    local -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0=\"$gcf\"\n"
          "  fi\n")
+
+
+GH_SEED = ("# gh config for company sessions (GH_CONFIG_DIR). No tokens here: gh reads GH_TOKEN from the env.\n"
+           "version: \"1\"\ngit_protocol: https\nprompt: disabled\n")
+GH_BLOCK = ("  # gh: per-company config folder; ~/.config/gh is denied in the sandbox (token comes from GH_TOKEN)\n"
+            "  local -x GH_CONFIG_DIR=\"$HOME/.cache/gh-company/$co\"\n")
+GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
+                 for x in ("hooks/**", "config", "config.worktree", "modules/**", "worktrees/*/config.worktree")]
+CO_BLOCK = "  local -x CLAUDE_COMPANY=\"$co\"   # read by SessionStart hooks (no personal preamble in company sessions)\n"
+PREAMBLE_GATE = """# company sessions: the personal-memory preamble belongs to the personal company only.
+# CLAUDE_COMPANY comes from the claude launcher; CLAUDE_COMPANY_SETTINGS from the company .envrc.
+co="${CLAUDE_COMPANY:-}"
+if [ -z "$co" ] && [ -n "${CLAUDE_COMPANY_SETTINGS:-}" ]; then
+  co="$(basename "$(dirname "$(dirname "$CLAUDE_COMPANY_SETTINGS")")")"
+fi
+if [ -n "$co" ] && [ "$co" != personal ]; then
+  own="$HOME/.claude/hooks/memory-preamble-$co.sh"
+  [ -x "$own" ] && exec "$own"
+  exit 0
+fi
+"""
+GH_ANCHOR = '  command claude "${extra[@]}" "$@"\n'
+HOSTS = {"github.com": ("GH_TOKEN", "x-access-token", "gh-token"),
+         "gitlab.com": ("GITLAB_TOKEN", "oauth2", "gitlab-token"),
+         "bitbucket.org": ("BITBUCKET_TOKEN", "x-bitbucket-api-token-auth", "bitbucket-token")}
+
+
+def ssh_org(url):
+    """(host, org) of an SSH remote, else None."""
+    import re
+    m = re.match(r"^(?:ssh://)?git@([^:/]+)(?::\d+)?[:/]([^/]+)/", url)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def mirror(rule):
+    """Edit rule for a committed Write(path) deny, or None (state.json rules are left alone)."""
+    if not (rule.startswith("Write(") and rule.endswith(")")) or "state.json" in rule:
+        return None
+    p = rule[6:-1]
+    if p.startswith("//") or p.startswith("~/") or p.startswith("**/"):
+        return f"Edit({p})"
+    p = p[2:] if p.startswith("./") else p.lstrip("/")
+    return f"Edit(**/{p})"
+
+
+def unwrite(deny):
+    """Write(...) denies replaced by Edit(...) (Write rules never match); returns (new, converted)."""
+    out, conv = [], []
+    for x in deny or []:
+        if x.startswith("Write(") and x.endswith(")"):
+            e = "Edit(" + x[6:]
+            conv.append(x)
+            if e not in out:
+                out.append(e)
+        elif x not in out:
+            out.append(x)
+    return out, conv
 
 
 def say(*a):
@@ -182,7 +256,11 @@ def main():
     ap.add_argument("--hooks-dir", default=os.path.join(HOME, ".claude/hooks"))
     ap.add_argument("--gitconfig-dir", default=os.path.join(HOME, ".config/git/company"))
     ap.add_argument("--manifest-dir", default=os.path.join(HOME, ".claude/session-fixes"))
-    for part in ("merge-deny", "ci-hook", "git-write", "git-include"):
+    ap.add_argument("--preamble-hook", default=os.path.join(HOME, ".claude/hooks/memory-preamble.sh"))
+    ap.add_argument("--https-orgs", help='JSON {"<co>": {"github.com": ["Org", ...]}}')
+    ap.add_argument("--env-dir", default=os.path.join(HOME, ".company-env"))
+    ap.add_argument("--gh-dir-root", default=os.path.join(HOME, ".cache/gh-company"))
+    for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
         ap.add_argument(f"--no-{part}", action="store_true")
     a = ap.parse_args()
     apply = os.environ.get("APPLY") == "1"
@@ -271,9 +349,13 @@ def main():
     # ---- user baseline ---------------------------------------------------------------------
     say("")
     say("== changes")
-    if not (a.no_merge_deny and a.no_ci_hook):
+    if True:
         nu = json.loads(json.dumps(us))
         perms = nu.setdefault("permissions", {})
+        if not a.no_edit_deny:
+            perms["deny"], conv = unwrite(perms.get("deny"))
+            for x in conv:
+                fixes_report.append(f"  user: {x} -> Edit({x[6:]}")
         if not a.no_merge_deny:
             perms["deny"] = addu(perms.get("deny"), MERGE_DENY)
             if "allow" in perms:
@@ -304,6 +386,28 @@ def main():
             continue
         s = load(sp)
         ns = json.loads(json.dumps(s))
+        if not a.no_edit_deny:
+            pm = ns.setdefault("permissions", {})
+            pm["deny"], conv = unwrite(pm.get("deny"))
+            for x in conv:
+                fixes_report.append(f"  {co}: {x} -> Edit({x[6:]}")
+            pm["deny"] = addu(pm["deny"], GIT_EDIT_DENY)
+            skip0 = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            mirrored = []
+            company_files = {os.path.realpath(exp(c2.get("settings", ""))) for c2 in comps.values()}
+            for f in repo_settings_files(roots[co], skip0):
+                if os.path.realpath(f) in company_files:
+                    continue
+                try:
+                    d0 = load(f).get("permissions", {}).get("deny", []) or []
+                except (ValueError, OSError):
+                    continue
+                for x in d0:
+                    m = mirror(x)
+                    if m and m not in mirrored:
+                        mirrored.append(m)
+                        mirror_report.append(f"  {co}: {x} (in {tilde(f)}) -> {m}")
+            pm["deny"] = addu(pm["deny"], mirrored)
         if not a.no_merge_deny and "allow" in ns.get("permissions", {}):
             ns["permissions"]["allow"] = no_merge(ns["permissions"]["allow"])
         if not a.no_git_write:
@@ -359,19 +463,135 @@ def main():
         if extra:
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["denyWrite"] = addu(fs.get("denyWrite"), extra)
+            if not a.no_edit_deny:
+                pm = ns.setdefault("permissions", {})
+                pm["deny"] = addu(pm.get("deny"), [f"Edit({x}/**)" for x in extra])
+        if not a.no_gh_dir:
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["allowWrite"] = addu(fs.get("allowWrite"), [tilde(os.path.join(a.gh_dir_root, co))])
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
+    # ---- gh config folders -------------------------------------------------------------------
+    if not a.no_gh_dir:
+        bl = [exp(x) for x in (us.get("sandbox", {}).get("filesystem", {}) or {}).get("denyRead", []) or []]
+        for x in bl:
+            if inside(a.gh_dir_root, x):
+                warn.append(f"{tilde(a.gh_dir_root)} is under the user denyRead {tilde(x)}; gh cannot read it in sessions")
+        for co in sel:
+            if os.path.isfile(exp(comps[co].get("settings", ""))):
+                f = os.path.join(a.gh_dir_root, co, "config.yml")
+                if not os.path.exists(f):
+                    plan.stage(f, GH_SEED, 0o600)
+                else:
+                    say(f"= {tilde(f)} (exists, left as is)")
+
+    # ---- SSH remotes and HTTPS orgs ------------------------------------------------------------
+    https = load(a.https_orgs) if a.https_orgs else {}
+    for co in https:
+        if co not in comps:
+            die(f"--https-orgs names {co}, which is not in the map")
+        for h in https[co]:
+            if h not in HOSTS:
+                die(f"--https-orgs {co}: unsupported host {h}")
+    claimed = {}
+    for co in comps:
+        for k, v in git_cfg(os.path.join(a.gitconfig_dir, f"{co}.gitconfig"), r"^url\..*\.insteadof$"):
+            o = ssh_org(v)
+            if o:
+                claimed.setdefault(o, set()).add(co)
+    ssh_report = []
+    for co in sel:
+        sp = exp(comps[co].get("settings", ""))
+        if not os.path.isfile(sp):
+            continue
+        cdir = os.path.dirname(os.path.dirname(sp))
+        envrc = open(os.path.join(cdir, ".envrc")).read() if os.path.isfile(os.path.join(cdir, ".envrc")) else ""
+        hosts = (load(sp).get("sandbox", {}).get("network", {}) or {}).get("allowedDomains", []) or []
+        skip = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+        found = {}
+        for g in find_git_dirs(roots[co], skip):
+            for k, v in git_cfg(os.path.join(g, "config"), r"^remote\..*\.url$"):
+                o = ssh_org(v)
+                if o:
+                    found.setdefault(o, []).append(tilde(os.path.dirname(g)))
+        want = {(h, org) for h, orgs in https.get(co, {}).items() for org in orgs}
+        gcf = os.path.join(a.gitconfig_dir, f"{co}.gitconfig")
+        add = []
+        for o in sorted(set(found) | want):
+            h, org = o
+            n = len(found.get(o, []))
+            var, user, tf = HOSTS.get(h, (None, None, None))
+            if co in claimed.get(o, set()):
+                st = "HTTPS already configured"
+            elif claimed.get(o):
+                st = f"org belongs to {'/'.join(sorted(claimed[o]))}; left on SSH"
+            elif o not in want:
+                st = "left on SSH (not in --https-orgs)"
+            elif not var:
+                st = "unsupported host; left on SSH"
+            elif not os.path.exists(os.path.join(a.env_dir, co, tf)):
+                st = f"PENDING: no {tf} in {tilde(os.path.join(a.env_dir, co))} ({var} unset in sessions); left on SSH"
+            elif var not in envrc:
+                st = f"PENDING: .envrc does not export {var}; left on SSH"
+            elif h not in hosts:
+                st = f"PENDING: sandbox does not allow {h}; left on SSH"
+            else:
+                st = f"HTTPS with {var} (added)"
+                add.append((h, org, var, user))
+            ssh_report.append(f"  {co}: {h}:{org} ({n} repo(s)): {st}")
+        if add:
+            if not os.path.isfile(gcf):
+                warn.append(f"{co}: no {tilde(gcf)}; HTTPS orgs not added")
+                continue
+            t = open(gcf).read()
+            if t and not t.endswith("\n"):
+                t += "\n"
+            resets = {k for k, v in git_cfg(gcf, r"^credential\..*\.helper$") if v == ""}
+            for h, org, var, user in add:
+                t += f"# {h}/{org}: HTTPS with this company's {var} from the env (no token on disk)\n"
+                if f"credential.https://{h}.helper" not in resets:
+                    t += (f'[credential "https://{h}"]\n'
+                          "\t# empty value resets earlier helpers (Apple git's osxkeychain) for this host, so tokens are never cached\n"
+                          "\thelper =\n")
+                    resets.add(f"credential.https://{h}.helper")
+                t += (f'[url "https://{h}/{org}/"]\n\tinsteadOf = git@{h}:{org}/\n\tinsteadOf = ssh://git@{h}/{org}/\n'
+                      f'[credential "https://{h}/{org}/"]\n\thelper = !~/.config/git/company/token-helper.sh {var} {user}\n')
+            plan.stage(gcf, t)
+
     # ---- launcher --------------------------------------------------------------------------
-    if not a.no_git_include:
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate):
         if not os.path.isfile(a.launcher):
-            warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config not added")
+            warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
             t = open(a.launcher).read()
-            if "GIT_CONFIG_VALUE_0" not in t:
+            if not a.no_git_include and "GIT_CONFIG_VALUE_0" not in t:
                 if t.count(ANCHOR) != 1:
                     die("launcher layout unexpected (anchor not found once)")
                 t = t.replace(ANCHOR, ANCHOR + BLOCK, 1)
+            if not a.no_preamble_gate and "CLAUDE_COMPANY=" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, CO_BLOCK + GH_ANCHOR, 1)
+            if not a.no_gh_dir and "gh-company/$co" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
             plan.stage(a.launcher, t)
+
+    # ---- SessionStart preamble gate -----------------------------------------------------------
+    if not a.no_preamble_gate:
+        ph = a.preamble_hook
+        if not os.path.isfile(ph):
+            say(f"= {tilde(ph)} (not present, nothing to gate)")
+        else:
+            t = open(ph).read()
+            if "CLAUDE_COMPANY" not in t:
+                lines = t.splitlines(True)
+                i = 1 if lines and lines[0].startswith("#!") else 0
+                while i < len(lines) and lines[i].startswith("#"):
+                    i += 1
+                t = "".join(lines[:i]) + "\n" + PREAMBLE_GATE + "".join(lines[i:])
+            plan.stage(ph, t)
 
     # ---- repo-level rules (report only) ----------------------------------------------------
     say("")
@@ -398,6 +618,15 @@ def main():
     if not hits:
         say("  none")
     say("")
+    say("[dead Write(...) denies converted to Edit(...)]")
+    for l in fixes_report or ["  none"]:
+        say(l)
+    say("[committed repo Write(...) denies mirrored at company level (repo files unchanged)]")
+    for l in mirror_report or ["  none"]:
+        say(l)
+    say("[SSH remotes]")
+    for l in ssh_report or ["  none"]:
+        say(l)
     say("[warnings]")
     for w in warn or ["none"]:
         say(f"  ! {w}" if warn else "  none")
@@ -415,7 +644,27 @@ def main():
         say(f"{len(plan.changes)} change(s). Dry run only, nothing written. Apply with: APPLY=1 python3 {sys.argv[0]}")
 
 
-plan_extra, pending = {}, {}
+def repo_settings_files(roots_, skip):
+    """active .claude/settings.json and settings.local.json of repos and worktrees under roots_."""
+    out = []
+    for r in roots_:
+        if not os.path.isdir(r):
+            continue
+        base = r.rstrip("/").count("/")
+        for d, subs, files in os.walk(r):
+            if any(inside(d, x) for x in skip):
+                subs[:] = []
+                continue
+            if os.path.basename(d) == ".claude":
+                out += [os.path.join(d, f) for f in ("settings.json", "settings.local.json") if f in files]
+                subs[:] = []
+                continue
+            subs[:] = [x for x in subs if x not in PRUNE and x != ".git" and not os.path.islink(os.path.join(d, x))
+                       and d.count("/") - base < 7]
+    return sorted(set(out))
+
+
+plan_extra, pending, fixes_report, mirror_report = {}, {}, [], []
 
 if __name__ == "__main__":
     main()

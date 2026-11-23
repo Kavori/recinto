@@ -110,6 +110,14 @@ With `"repo_git_write": true`, `install.sh` scans the company's folders (it alwa
 
   Those paths would let a session plant a hook or a `core.hooksPath` that runs later outside the sandbox.
   `.git/config.worktree` matters in repositories with `extensions.worktreeConfig` on.
+- The sandbox only covers Bash. The Edit and Write tools get permission rules for the same paths in
+  every company: `Edit(**/.git/hooks/**)`, `Edit(**/.git/config)`, `Edit(**/.git/config.worktree)`,
+  `Edit(**/.git/modules/**)`, `Edit(**/.git/worktrees/*/config.worktree)`, and the same with `//**/`
+  (absolute paths, which covers a linked worktree's gitdir in the main repository). Only `Edit(...)` is
+  used: `Write(...)` deny rules never match (Claude Code 2.1.330 warns "use Edit"), and Edit rules also
+  stop the Write tool. `tests/claude-edit-deny-probe.sh` checks this with Claude Code's own matcher.
+- The scan warns about SSH remotes of orgs that are not in the company's `git` orgs. `~/.ssh` is not
+  readable in sessions, so those fetches fail there.
 - An absolute `core.hooksPath` that points inside any company folder is added to `denyWrite`, both
   as written and in the company folder's own case (macOS file systems ignore case, so
   `~/work/ACME/old/.git/hooks` is the same folder as `~/work/acme/old/.git/hooks`). An absolute
@@ -135,7 +143,23 @@ What it changes, and nothing else:
 - `~/.claude/company-map.json`: `ci_jobs` from `--ci-policy`, only for companies that have none yet.
   Companies without a policy keep the default: ci-guard asks for every CI command.
 - each company's settings: the `repo_git_write` rules above (enumerated `.git` paths), and merge allow rules removed.
-- `~/.claude/company-launch.zsh`: the session git config block, if it is missing.
+- `~/.claude/company-launch.zsh`: the session git config block, `GH_CONFIG_DIR=~/.cache/gh-company/<co>`
+  and `CLAUDE_COMPANY=<co>`, each added once.
+- `~/.cache/gh-company/<co>/config.yml`: seeded when missing (no tokens; gh reads `GH_TOKEN` from the
+  env). The folder is added to the company's `allowWrite`, because `~/.config/gh` is denied in the sandbox.
+- each company's `permissions.deny`: the `.git` Edit denies below, dead `Write(...)` denies converted to
+  `Edit(...)`, and `Write(...)` denies committed in the company's repositories mirrored as
+  `Edit(**/<path>)` (except `state.json` rules). Repository files are not changed.
+- `--preamble-hook` (default `~/.claude/hooks/memory-preamble.sh`): a SessionStart hook that injects a
+  personal memory preamble gets a gate. Company sessions other than `personal` (from `CLAUDE_COMPANY`, or
+  `CLAUDE_COMPANY_SETTINGS` set by the company `.envrc`) skip it, or run `memory-preamble-<co>.sh` when
+  that exists. Unwrapped and personal sessions keep the preamble.
+- `--https-orgs FILE` (`{"<co>": {"github.com": ["Org"]}}`): SSH remotes of those orgs switch to HTTPS with
+  the company token in the company gitconfig (insteadOf for both SSH forms, and a credential helper that
+  reads the token variable). It is added only when `~/.company-env/<co>/` already has the token file, the
+  `.envrc` exports the variable, the sandbox allows the host, and no other company's gitconfig claims the
+  org. Otherwise the dry run lists it as pending and the remote stays on SSH (`~/.ssh` stays denied).
+  The dry run lists every company's SSH remotes with their status.
 
 The policy file has the same shape as `ci_jobs`:
 `{"<co>": {"no_prompt_repos": ["apps/*"], "prompt_repos": ["*infra*", "*gitops*"]}}`.
