@@ -106,6 +106,19 @@ What it does (each part is idempotent; a second run reports 0 changes):
      branch-upstream BRANCH [--repo REPO] [--dry-run]: sets only branch.<b>.remote=origin and
      branch.<b>.merge=refs/heads/<b>, with git config --file on the repository's config (no other
      key, remote or file), and prints before/after. .git/config stays read-only for sessions.
+  20. Round 10 (no new flag; carried by items 2 and 19): ci-guard asks for a $VAR / ${X} / $( ) command
+     word only when it could start CI work (no arguments, or gh/glab, `gh workflow`, `glab ci` ... in
+     its place would make a CI verb or a non-GET api call); $X/path and a $X set to a literal earlier
+     in the command are judged by what they name. An interpreter (python3, node, ruby, perl ...)
+     reading a heredoc that only mentions gh/glab as text no longer asks; one whose body can start a
+     process (subprocess, os.system, child_process, system(, backticks ...) still does, as do shells,
+     eval, xargs, ssh, source. The helpers' "ran inside the sandbox" message now says that a session
+     started before the helper was installed must be restarted (sandbox exceptions load at start).
+     --env-templates also reports, per repository, tracked files a committed Read(./.env.*) makes
+     unreadable (git status/diff then print "Operation not permitted" and lint-staged, the husky
+     pre-commit, fails) and expo lint scripts without EXPO_NO_DOTENV=1 (@expo/env stops on EPERM
+     for the denied .env), each with the proposed repository change. Repositories are not edited.
+
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -1101,8 +1114,31 @@ def main():
                 except (ValueError, OSError):
                     continue
                 h = [x for x in d0 if x.startswith("Read(") and (".env.*" in x or ".env*" in x)]
+                repo0 = os.path.dirname(os.path.dirname(f))
+                try:
+                    with open(os.path.join(repo0, "package.json")) as pf:
+                        scripts = (json.load(pf).get("scripts") or {})
+                except (OSError, ValueError, AttributeError):
+                    scripts = {}
+                el = sorted(k for k, v in scripts.items() if isinstance(v, str) and "expo lint" in v and "EXPO_NO_DOTENV" not in v)
+                if el and any(x.startswith("Read(") and ".env" in x for x in d0):
+                    say(f"  {co}: {tilde(os.path.join(repo0, 'package.json'))}: script(s) {', '.join(el)} run expo lint, which"
+                        " loads .env files and stops with EPERM on the denied .env (it skips only ENOENT/EACCES)."
+                        " Proposed repository change: EXPO_NO_DOTENV=1 expo lint (lint needs no env values)")
                 if h:
+                    repo = os.path.dirname(os.path.dirname(f))
+                    try:
+                        tr = subprocess.run(["git", "-C", repo, "ls-files", "--", ".env.*", "**/.env.*"], capture_output=True,
+                                            text=True, timeout=10).stdout.split()
+                    except (OSError, subprocess.SubprocessError):
+                        tr = []
                     say(f"  {co}: committed in {tilde(f)}: {', '.join(h)} (blocks reading .env.example; fix in the repository)")
+                    if tr:
+                        say(f"    tracked files it makes unreadable: {', '.join(tr[:8])}{' ...' if len(tr) > 8 else ''}: git status"
+                            " and git diff print 'Operation not permitted' for them, which breaks lint-staged (husky"
+                            " pre-commit), and expo/dotenv can't load them (EPERM). Proposed repository change: replace"
+                            " Read(./.env.*) with Read(./.env.local) and Read(./.env.*.local) (keep Read(./.env) and the"
+                            " Edit/Write denies); tracked files are in git history anyway")
     else:
         say("  not changed (no --env-templates)")
     say("[nested .envrc]")

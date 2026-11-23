@@ -77,10 +77,17 @@ and literal `sh -c '...'` scripts, is a known read with a literal subcommand:
 `glab issue list|view`, `glab repo view`, `glab auth status`, `glab job trace|view`, and plain-GET
 `gh api`/`glab api` reads. Redirects (`> file`, `2>&1`, `< file`), pipes (`| grep`, `| jq`) and variables
 or `$( )` used as arguments (`gh run view "$id" --log-failed`) are fine. It still asks when the command uses
-`eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command, glab/gh handed to another
-program (`xargs`, `env`, `find -exec`, ...), interpreter code that mentions glab/gh (`python -c`,
-`node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand (`gh $SUB view`), or any other
-glab/gh call.
+`eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command that could start CI work
+(no arguments, or gh/glab, `gh workflow`, `glab ci` ... in its place would make a CI verb or a non-GET
+api call), glab/gh handed to another program (`xargs`, `env`, `find -exec`, ...), interpreter code that
+mentions glab/gh (`python -c`, `node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand
+(`gh $SUB view`), or any other glab/gh call.
+A `$VAR` command word that can't be CI work does not prompt: `$B/tool ...` (judged by its last path
+part), a `$B` set to a literal earlier in the same command, or `$GH run view 1` (a read whatever it
+holds). Heredoc bodies are data: a shell, `eval`, `xargs`, `ssh` or `source` reading a heredoc that
+mentions glab/gh asks; an interpreter (`python3 - <<EOF`, `node <<EOF` ...) asks only when that body
+can also start a process (`subprocess`, `os.system`, `child_process`, `system(`, backticks ...), so a
+script that writes HTML or docs naming `gh pr create` runs without a prompt.
 
 **Why this design:**
 - **Prompting is the default.** A new repository, typically a new infra repo, prompts until someone lists it as safe. `prompt_repos` always wins, so a broad `no_prompt_repos` glob can't cover infra by accident. A bare `*` in `no_prompt_repos` is refused.
@@ -323,6 +330,15 @@ company guard hook already blocks such paths in the command.
   settings are never touched.
 
 Both detect a sandboxed run (`cd DIR && ...`, pipes, `;`) and say to run them alone by full path.
+Claude Code reads `sandbox.excludedCommands` and the ask rules only when a session starts. A session
+started before a helper was installed runs it inside the sandbox (no prompt, auto mode allows it), so
+write mode fails with "so this ran inside the sandbox": the message now says to start a new session.
+Restart company sessions after every apply.
+
+`git worktree add` from a session fails with "could not create directory of '.git/worktrees/<n>':
+Operation not permitted" once a repository has a worktree: Claude Code's built-in sandbox protection
+of existing `.git/worktrees` entries, not a company rule. Use `orca-session create REPO NAME` for
+repositories registered in Orca, or create the worktree outside the session.
 
 ### Bitbucket pipelines: `lib/bb-pipelines`
 
@@ -352,7 +368,8 @@ Checks and warnings in the dry run:
 
 Each changed file is backed up as `<file>.bak-sessfix-<ts>` and listed in
 `~/.claude/session-fixes/<ts>.json`, which `rollback <ts>` reads. A second run reports 0 changes.
-Re-run it after cloning a repository or adding a worktree. Tests: `tests/test-session-fixes.sh`.
+Re-run it after cloning a repository or adding a worktree, then restart the company's sessions.
+Tests: `tests/test-session-fixes.sh`.
 
 ## Repository rules this template cannot change
 
@@ -367,6 +384,15 @@ A repository's committed `.claude/settings.json` loads in every session started 
   files at any depth in the repository, not only at its root. They block `.env.example`, and
   `git status` fails with "Operation not permitted" on such files. Deny the secret names instead (the list under
   `--env-templates`).
+  When such files are tracked (`.env.example`, or committed public `.env.development`), `git status`
+  and `git diff` print "Operation not permitted" for each, and lint-staged (the husky pre-commit) turns
+  those lines into a bad pathspec and fails before any task runs. Replace `Read(./.env.*)` with
+  `Read(./.env.local)` and `Read(./.env.*.local)` (keep `Read(./.env)` and the Edit/Write denies);
+  tracked files are in git history anyway. The `--env-templates` dry run lists the tracked files each
+  such rule hides.
+- **`expo lint` loads `.env` files** through `@expo/env`, which skips missing (ENOENT) and EACCES
+  files but stops on the sandbox's EPERM, so it fails on the denied `.env`. Lint needs no env values:
+  use `EXPO_NO_DOTENV=1 expo lint` in the repository's script. The dry run reports scripts without it.
 
 The baseline `Edit(//**/.claude/settings*.json)` and `.envrc` denies, and the per-repository
 `.husky` denies, work the same way. They are write denies everywhere, so extracting an archive of a repository that contains

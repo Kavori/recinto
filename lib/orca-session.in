@@ -226,7 +226,8 @@ def main():
             "as the whole Bash command, in its own Bash call: only that runs outside the sandbox. "
             "`cd DIR && ...`, `;`, pipes, redirects (2>&1 too), env prefixes and $(...) keep it sandboxed. "
             "Pass folders as arguments instead of cd (list REPO, create REPO NAME, open WORKTREE). "
-            "If you did run it alone, Orca is not running.")
+            "If you did run it alone, Orca is not running, or this session started before the helper was installed: "
+            "Claude Code reads its sandbox exceptions only when a session starts, so start a new session.")
     roots = load_roots()
     cmd, rest = argv[0], argv[1:]
     cwd = os.getcwd()

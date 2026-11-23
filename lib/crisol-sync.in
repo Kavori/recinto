@@ -23,6 +23,9 @@ import os, stat, subprocess, sys, pwd
 COMPANY = "@COMPANY@"
 MAP = "@MAP@"
 SELF = "@SELF@"
+STALE = (" If you ran it alone and still see this, this session started before the helper was installed (or"
+         " SANDBOX_RUNTIME=1 shows it is sandboxed): Claude Code reads its sandbox exceptions only when a"
+         " session starts, so start a new session, or ask the human to run the command in a terminal.")
 TEMPLATES = "@TEMPLATES@"
 SKILL_REL = (".claude", "skills", "crisol-feat")
 TARGET_TREES = ((".claude", "skills", "crisol-feat"), (".claude", "agents"))
@@ -196,7 +199,7 @@ def main():
         except PermissionError:
             die(f"cannot write {skill}, so this ran inside the sandbox. Run it by its full path, {SELF}, as the whole "
                 "Bash command, in its own Bash call (no cd &&, ;, pipes, redirects, env prefixes or $(...)); "
-                "pass the repository folder as an argument.")
+                "pass the repository folder as an argument." + STALE)
         except OSError as e:
             die(f"cannot write {skill} ({e.strerror})")
     mine = os.path.join(skill, "bin")

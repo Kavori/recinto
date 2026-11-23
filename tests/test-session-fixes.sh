@@ -245,7 +245,6 @@ for r in a b; do gh run rerun 5 -R "$r"; done
 for r in a b; do gh workflow run deploy.yml -R "$r"; done
 bash -c "$CMD"; for r in a; do gh run list; done
 GH=gh; $GH run list
-for r in a; do ${T} run list; gh pr list; done
 ls | xargs gh run rerun
 ls | xargs -n1 gh run list
 for r in a; do gh $SUB list; gh run list; done
@@ -327,7 +326,6 @@ glab api projects/1/jobs/2/play -F x=1
 gh run view 1 | gh api -X DELETE repos/o/r/actions/runs/1
 eval "gh run view 1 --log-failed"
 echo `gh run list`
-$GH run view 1 --log
 $(echo gh) run view 1 --log
 ls | xargs gh run view
 env gh run view 1 --log
@@ -337,7 +335,6 @@ node -e "require('child_process').execSync('gh run view 1')"
 bash -c "$X"; gh run view 1
 gh $SUB view 1 --log
 gh run list > "$TMPDIR/x"; $CMD
-gh pr list 2>&1 | head; ${GH:-gh} run view 1
 gh api $ARGS
 gh api repos/o/r/actions/jobs/$job/logs
 X
@@ -590,6 +587,31 @@ o8="$(python3 "$S" $R8 2>&1)"
 chk "round 8 dry run writes nothing" test "$(snap)/$(esnap)" = "$before8/$ebefore8"
 chk "dry run names the shadowing .envrc" grep -q "acme: ~/Documents/projects.nosync/acme/aula/.envrc shadows the company .envrc; adds CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR" <<<"$o8"
 chk "dry run reports the committed Read(./.env.*)" grep -q 'website/.claude/settings.json: Read(./.env.\*) (blocks reading .env.example' <<<"$o8"
+chk "r10: no tracked env files: no lint-staged note" sh -c "! grep -q 'tracked files it makes unreadable' <<'Y'
+$o8
+Y"
+printf 'X=1\n' > "$K/internal/repos/website/.env.development"; git -C "$K/internal/repos/website" add .env.development
+git -C "$K/internal/repos/website" -c user.email=t@t -c user.name=t commit -qm env --no-verify
+o10e="$(python3 "$S" --env-templates 2>&1)"
+chk "r10: tracked .env.development under Read(./.env.*): reported with the lint-staged cause and the repo change" sh -c "grep -q 'tracked files it makes unreadable: .env.development: git status' <<'Y' && grep -q 'replace Read(./.env.\*) with Read(./.env.local) and Read(./.env.\*.local)' <<'Y'
+$o10e
+Y
+$o10e
+Y"
+chk "r10: no expo lint script: no expo note" sh -c "! grep -q 'run expo lint' <<'Y'
+$o10e
+Y"
+printf '{"scripts":{"lint":"expo lint && npm run x","fmt":"prettier ."}}\n' > "$K/internal/repos/website/package.json"
+o10x="$(python3 "$S" --env-templates 2>&1)"
+chk "r10: expo lint under a committed .env read deny: reported with EXPO_NO_DOTENV" sh -c "grep -q 'script(s) lint run expo lint' <<'Y' && grep -q 'EXPO_NO_DOTENV=1 expo lint' <<'Y'
+$o10x
+Y
+$o10x
+Y"
+printf '{"scripts":{"lint":"EXPO_NO_DOTENV=1 expo lint"}}\n' > "$K/internal/repos/website/package.json"
+chk "r10: EXPO_NO_DOTENV already set: no expo note" sh -c "! python3 '$S' --env-templates 2>&1 | grep -q 'run expo lint'"
+rm -f "$K/internal/repos/website/package.json"
+git -C "$K/internal/repos/website" reset -q --hard HEAD~1
 # shellcheck disable=SC2086
 o8="$(APPLY=1 python3 "$S" $R8 2>&1)"
 ts8="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o8")"
@@ -697,6 +719,71 @@ EOF"
 for c in "${hd_ask[@]}"; do chk "still asks (heredoc): ${c%%$'\n'*} ...$(tail -c 24 <<<"$c" | tr '\n' ' ')" test "$(ci "$HO" "$c" "$IS")" = ask; done
 chk "heredoc mentioning only reads with a shell: asks (fail safe)" test "$(ci "$HO" "$(printf 'bash <<EOF\ngh run list\nEOF')" "$IS")" = ask
 
+echo "[round 10: \$VAR command words and interpreter heredocs (re-smoke regressions)]"
+while IFS= read -r c; do
+  chk "no prompt (r10): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+B=.claude/skills/crisol-feat/bin; F=x; $B/crisol-state decision add --feature $F --answer "must not run write-mode crisol-sync" 2>&1
+$B/crisol-baseline capture --help 2>&1 | head -30; echo "do not run it"
+"$B"/crisol-state run --feature x
+${B}/crisol-state delete --id D1
+for r in a; do ${T} run list; gh pr list; done
+$GH run view 1 --log
+gh pr list 2>&1 | head; ${GH:-gh} run view 1
+$PY -m pytest -k run
+$X api repos/o/r/actions/runs
+X
+while IFS= read -r c; do
+  chk "still asks (r10): $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+$GH run rerun 5
+$GH workflow run deploy.yml
+$X run deploy.yml
+$X trigger 3
+$X api -X POST repos/o/r/actions/runs/1/rerun
+echo run; $CMD
+B=gh; $B run rerun 1
+$B/gh run rerun 1
+${B}/glab ci trigger 1
+B=/opt/bin; $B/gh workflow run x.yml
+$(which gh) run rerun 1
+X
+hd10_none=(
+  "python3 - <<'EOF'
+p='docs/ready-to-pr.html'
+s=open(p).read().replace('x','<code>gh pr create --base develop</code>')
+open(p,'w').write(s)
+EOF"
+  "node <<'EOF'
+console.log('run gh workflow run deploy.yml by hand')
+EOF"
+  "cat <<'EOF' | python3
+print('glab ci trigger is not used here')
+EOF"
+)
+for c in "${hd10_none[@]}"; do chk "no prompt (interpreter heredoc, text only): ${c%%$'\n'*}" test "$(ci "$HO" "$c" "$IS")" = none; done
+hd10_ask=(
+  "python3 - <<'EOF'
+import subprocess; subprocess.run(['gh','workflow','run','x'])
+EOF"
+  "node <<'EOF'
+require('child_process').execSync('gh run rerun 1')
+EOF"
+  "ruby <<'EOF'
+system('gh run rerun 1')
+EOF"
+  "perl <<'EOF'
+print \`gh run rerun 1\`;
+EOF"
+  "python3 - <<'EOF'
+import os; os.popen('glab ci trigger 3')
+EOF"
+  "python3 - <<'EOF' | bash
+print('gh run rerun 1')
+EOF"
+)
+for c in "${hd10_ask[@]}"; do chk "still asks (interpreter heredoc that can run gh): ${c%%$'\n'*} $(sed -n 2p <<<"$c")" test "$(ci "$HO" "$c" "$IS")" = ask; done
+
 echo "[round 9: crisol-sync and branch-upstream helpers]"
 TPL="$HOME/.claude/skills/crisol-bootstrap/templates"; TB9="$TPL/crisol-feat/bin"; mkdir -p "$TB9" "$TPL/crisol-feat/shared"
 cat > "$TB9/crisol-sync" <<'FCS'
@@ -794,6 +881,20 @@ $o
 Y"
 chk "branch-upstream changed nothing else (hooksPath kept)" sh -c "test '$(cfgsum)' = '$c0' && test \"\$(git -C '$MW' config core.hooksPath)\" = .husky"
 chk "branch-upstream second run: already set" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KB' feat-9 | grep -q 'already set; nothing to change'"
+chmod a-w "$MW/.git/config"
+o="$(kbu feat-9b 2>&1)"; git -C "$MW" branch feat-9b >/dev/null 2>&1; o="$(kbu feat-9b 2>&1)"
+chmod u+w "$MW/.git/config"
+chk "r10: unwritable config: says sandboxed and to start a new session" sh -c "grep -q 'so this ran inside the sandbox' <<'Y' && grep -q 'start a new session' <<'Y'
+$o
+Y
+$o
+Y"
+chk "r10: unwritable config: nothing written" test -z "$(git config --file "$MW/.git/config" branch.feat-9b.merge)"
+git -C "$MW" branch -D feat-9b >/dev/null 2>&1
+for co in umbrella hooli acme globex initech personal; do
+  chk "r10 $co: helpers explain a session started before install" sh -c "grep -q 'start a new session' '$HOME/.claude/company-bin/$co/crisol-sync' && grep -q 'start a new session' '$HOME/.claude/company-bin/$co/branch-upstream'"
+done
+chk "r10: orca-session's sandboxed message says to start a new session" grep -q 'so start a new session' "$R/lib/orca-session.in"
 chk "git status still clean after branch-upstream" test -z "$(git -C "$MW" status --porcelain --untracked-files=no)"
 HW="$CI/platform/worktrees/sdk/w2"
 o="$(cd "$HW" && CLAUDE_COMPANY=umbrella "$HOME/.claude/company-bin/umbrella/branch-upstream" w2 2>&1)"

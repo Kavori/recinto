@@ -19,6 +19,9 @@ import os, pwd, re, subprocess, sys
 COMPANY = "@COMPANY@"
 MAP = "@MAP@"
 SELF = "@SELF@"
+STALE = (" If you ran it alone and still see this, this session started before the helper was installed (or"
+         " SANDBOX_RUNTIME=1 shows it is sandboxed): Claude Code reads its sandbox exceptions only when a"
+         " session starts, so start a new session, or ask the human to run the command in a terminal.")
 GIT = "@GIT@"
 REMOTE = "origin"
 
@@ -190,7 +193,8 @@ def main():
         os.close(os.open(cfg, os.O_WRONLY | os.O_APPEND))
     except PermissionError:
         die(f"cannot write {cfg}, so this ran inside the sandbox. Run it by its full path, {SELF}, as the whole Bash "
-            "command, in its own Bash call (no cd &&, ;, pipes, redirects, env prefixes or $(...)); pass --repo REPO.")
+            "command, in its own Bash call (no cd &&, ;, pipes, redirects, env prefixes or $(...)); pass --repo REPO."
+            + STALE)
     snap = snapshot(cfg)
     for k in ("remote", "merge"):
         git(["config", "--file", cfg, f"branch.{b}.{k}", want[k]])
