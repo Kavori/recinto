@@ -13,8 +13,10 @@ Usage:
 
 Optional per company: "kubectl_readonly" (docs/kubectl-read-only.md) generates
 <co>/bin/kubectl-ro, a pinned read-only kubectl wrapper put on PATH by the launcher.
+"allowed_commands" and "repo_git_write" (docs/git-in-sessions.md) add explicit Bash allow
+rules and sandbox write access to the company's own repositories' .git folders.
 """
-import argparse, json, os, re, shutil, sys
+import argparse, json, os, re, shutil, subprocess, sys
 
 APP = ".config/company-isolation"          # relative to $HOME
 ENV_DIR = "~/.company-env"                  # per-company secrets live here (never generated)
@@ -58,6 +60,15 @@ PARENT_PRIVATE_FILES = [".mcp.json", ".envrc", "CLAUDE.md"]
 KUBECTL_RO_ALLOW = ["Bash(kubectl-ro)", "Bash(kubectl-ro *)"]
 SAFE_VALUE = re.compile(r'[^"$`\\|&\n]+')   # values pasted into the wrapper's double quotes
 HOSTNAME = re.compile(r"[A-Za-z0-9.-]+")
+# allowed_commands: "tool sub [sub...]" only; never a shell, interpreter or command runner,
+# since "Bash(bash *)" would allow everything and skip the auto-mode classifier.
+ALLOWED_CMD = re.compile(r"[a-z0-9][a-z0-9._-]*( [a-z0-9][a-z0-9._-]*)+")
+RUNNERS = {"bash", "sh", "zsh", "fish", "env", "sudo", "doas", "xargs", "eval", "exec", "command",
+           "nohup", "time", "timeout", "nice", "python", "python3", "node", "ruby", "perl", "npx",
+           "bunx", "pnpm", "yarn", "npm", "make", "git", "docker", "kubectl", "ssh", "curl", "wget"}
+# .git parts that would let a session plant code run later outside the sandbox
+GIT_WRITE_DENY = ["hooks", "config", "modules"]
+SCAN_PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next", "dist", "build"}
 GUARD = f"~/{APP}/company-guard.py"
 GUARD_MAP = f"~/{APP}/company-map.json"
 HOME = os.path.expanduser("~")
@@ -119,6 +130,14 @@ def load(path):
                 sys.exit(f"{c['id']}: shared_mcp_args for '{s}' but it is not in shared_mcp_allow")
         if c.get("kubectl_readonly"):
             check_kubectl_ro(c)
+        c.setdefault("allowed_commands", [])
+        c.setdefault("repo_git_write", False)
+        for a in c["allowed_commands"]:
+            if not ALLOWED_CMD.fullmatch(a) or a.split()[0] in RUNNERS:
+                sys.exit(f"{c['id']}: allowed_commands entry {a!r} must be a specific subcommand "
+                         "like 'glab mr merge' (lowercase words; not a shell, runner, git, docker or kubectl)")
+            if a.split()[0] in c["denied_tools"]:
+                sys.exit(f"{c['id']}: allowed_commands {a!r} is in denied_tools; the deny would win")
     cfg.setdefault("baseline", {})
     return cfg
 
@@ -166,6 +185,27 @@ def kubectl_ro_wrapper(c, home, warnings):
 
 def all_paths(c):
     return c["roots"] + c["extra_folders"]
+
+
+def company_git_dirs(c, cfg, home):
+    """Main repositories (a .git FOLDER; linked worktrees have a .git file) in c's folders,
+    skipping nested companies, as ~-paths, plus their linked worktree names."""
+    skip = [expand(p, home) for p in children_paths(c, cfg)]
+    found = {}
+    for top in all_paths(c):
+        base = expand(top, home)
+        for dirpath, dirs, _ in os.walk(base):
+            if any(is_under(dirpath, s) for s in skip) or dirpath[len(base):].count("/") > 6:
+                dirs[:] = []
+                continue
+            if ".git" in dirs:
+                g = os.path.join(dirpath, ".git")
+                wt = os.path.join(g, "worktrees")
+                found[g] = sorted(os.listdir(wt)) if os.path.isdir(wt) else []
+            dirs[:] = [d for d in dirs if d != ".git" and d not in SCAN_PRUNE
+                       and not os.path.islink(os.path.join(dirpath, d))]
+    tilde = lambda p: "~" + p[len(home):] if is_under(p, home) else p
+    return {tilde(g): w for g, w in sorted(found.items())}
 
 
 def parents_of(c, cfg):
@@ -282,6 +322,7 @@ def shared_for(c, name, cfg):
 
 def company_settings(c, cfg, home, scan):
     co = c["id"]
+    warn_git = []
     hosts = set(c["allowed_hosts"])
     for g in c["git"]:
         hosts.update(KIND[g["kind"]]["hosts"](g["host"]))
@@ -331,6 +372,26 @@ def company_settings(c, cfg, home, scan):
             full = f"{ENV_DIR}/{co}/kubeconfig"
             fs["denyRead"] = fs.get("denyRead", []) + [full]
             perms_deny += [f"Read({full})", f"Edit({full})"]
+    if c["repo_git_write"]:
+        # fetch/commit from linked worktrees and sibling repos writes the main repo's .git,
+        # outside the session folder. Everything in .git that runs code later stays denied.
+        if not scan:
+            warn_git.append(f"{co}: repo_git_write needs --scan (install.sh passes it); no .git write access generated")
+        else:
+            gd = company_git_dirs(c, cfg, home)
+            if not gd:
+                warn_git.append(f"{co}: repo_git_write found no repositories in its folders")
+            fs["allowWrite"] = list(gd)
+            fs["denyWrite"] = fs.get("denyWrite", []) + [f"{g}/{x}" for g in gd for x in GIT_WRITE_DENY] \
+                + [f"{g}/worktrees/{w}/config.worktree" for g, ws in gd.items() for w in ws]
+            for g in gd:
+                try:
+                    hp = subprocess.run(["git", "-C", expand(g, home)[:-5], "config", "--get", "core.hooksPath"],
+                                        capture_output=True, text=True, timeout=5).stdout.strip()
+                except (OSError, subprocess.SubprocessError):
+                    hp = ""
+                if hp.startswith("/") or hp.startswith("~"):
+                    warn_git.append(f"{co}: {g[:-5]} has core.hooksPath={hp}; make sure the sandbox can't write it")
     s = {
         "$schema": "https://json.schemastore.org/claude-code-settings.json",
         "sandbox": {
@@ -342,8 +403,10 @@ def company_settings(c, cfg, home, scan):
         # MCP policy backstop (the wrapper's --strict-mcp-config is the primary control)
         "allowedMcpServers": [{"serverName": n} for n in mcp["mcpServers"]],
     }
-    if k:
-        s["permissions"] = {"allow": KUBECTL_RO_ALLOW, "deny": perms_deny}
+    allow = (KUBECTL_RO_ALLOW if k else []) + [r for a in c["allowed_commands"] for r in (f"Bash({a})", f"Bash({a} *)")]
+    if allow:
+        # an explicit allow resolves before the auto-mode classifier; a deny anywhere still wins
+        s["permissions"] = {"allow": allow, "deny": perms_deny}
     if not c["claudeai_connectors"]:
         s["disableClaudeAiConnectors"] = True
     if not c["chrome"]:
@@ -353,7 +416,7 @@ def company_settings(c, cfg, home, scan):
         s["disabledMcpjsonServers"] = leaks
     if c["plugins_disable"]:
         s["enabledPlugins"] = {p: False for p in c["plugins_disable"]}
-    return s, warn
+    return s, warn + warn_git
 
 
 def mcp_denies(c, cfg):
@@ -534,6 +597,13 @@ claude() {
   # or a prompt like `claude "fix it"` would be read as a config file name).
   local -a extra=(--settings "$d/settings.json" --mcp-config "$d/mcp.json" --strict-mcp-config)
   [[ -e "$d/no-chrome" ]] && extra+=(--no-chrome)
+  # this company's git rules (HTTPS + token helper for its own orgs only) for every git call in
+  # the session, also outside its folders (scratchpad and $TMPDIR clones), where the
+  # ~/.gitconfig includeIf does not apply. local -x: only this claude process gets it.
+  local gcf="$HOME/.config/git/company/$co.gitconfig"
+  if [[ -r "$gcf" && -z "${GIT_CONFIG_COUNT:-}" ]]; then
+    local -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0="$gcf"
+  fi
   if [[ -d "$d/bin" ]]; then
     # this company's read-only tool wrappers (kubectl-ro) go first on PATH, for its sessions only
     env PATH="$d/bin:$PATH" claude "${extra[@]}" "$@"
@@ -551,6 +621,7 @@ claude-investigate() {
     env -u GH_TOKEN -u GITLAB_TOKEN -u BITBUCKET_TOKEN -u COMPANY_MEMORY_TOKEN \
         -u AWS_PROFILE -u AWS_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE -u KUBECONFIG \
         -u COMPANY_ISOLATION_ID -u GH_CONFIG_DIR -u GLAB_CONFIG_DIR \
+        -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
         -u DIRENV_DIFF -u DIRENV_DIR -u DIRENV_FILE -u DIRENV_WATCHES \
       claude --settings "$_ci_dir/investigate-settings.json" \
         --mcp-config "$_ci_dir/investigate-mcp.json" --strict-mcp-config "$@" )
@@ -618,6 +689,8 @@ def main():
                                                   for g in c["git"] if KIND[g["kind"]]["cli_dir"]],
                                      "kubectl_readonly": ({kk: c["kubectl_readonly"][kk] for kk in ("context", "kubeconfig", "api_hosts")}
                                                           if c.get("kubectl_readonly") else None),
+                                     "allowed_commands": c["allowed_commands"],
+                                     "repo_git_write": c["repo_git_write"],
                                      "needs": sorted({ {"github": "gh", "gitlab": "glab"}.get(g["kind"], "git") for g in c["git"]})}
 
     write(out, f"{APP}/investigate-settings.json", investigate(cfg))

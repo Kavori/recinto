@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2015,SC2016  # ok/bad always return 0; jq programs are single-quoted on purpose
+# shellcheck disable=SC2015,SC2016,SC2088  # ok/bad always return 0; jq programs are single-quoted on purpose
 # End-to-end test of install.sh in a throwaway HOME (no real files touched, no tokens needed).
 #   tests/fake-home.sh
 set -uo pipefail
@@ -16,6 +16,13 @@ mkdir -p "$T/.config/company-isolation" "$T/.claude" "$T/work/acme/globex/repo" 
 cp "$R/examples/companies.example.json" "$CONFIG"
 : > "$T/work/acme/.mcp.json"; : > "$T/work/acme/CLAUDE.md"
 printf 'source_env ../shared/.envrc\n' > "$T/orca/workspaces/acme-api/.envrc"
+# real repos for repo_git_write (acme): a main repo with a linked worktree, plus nested globex's repo
+export GIT_CONFIG_NOSYSTEM=1; unset GIT_CONFIG_COUNT || true
+for r in "$T/work/acme/site" "$T/work/acme/globex/repo"; do
+  git -C "$r" init -q -b main && git -C "$r" -c user.name=t -c user.email=t@x commit -q --allow-empty -m init
+done
+git -C "$T/work/acme/site" worktree add -q "$T/work/acme/worktrees/feat-x" -b feat-x
+mkdir -p "$T/work/acme/site/node_modules/dep" && git -C "$T/work/acme/site/node_modules/dep" init -q
 cat > "$T/.claude/settings.json" <<'J'
 {"enabledMcpjsonServers":["acme-memory"],
  "hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"other-hook"}]},
@@ -39,7 +46,7 @@ chk "file tools denied on Claude state" jq -e '.permissions.deny as $d | all(["R
 chk "edit denies on hook-planting files" jq -e '.permissions.deny as $d | all(["Edit(//**/.claude/settings*.json)","Edit(//**/.envrc)","Edit(//**/.husky/**)","Edit(~/.claude/hooks/**)"][]; IN($d[]))' "$U"
 chk "exec MCP tools denied for acme" jq -e '.permissions.deny as $d | all(["mcp__mobile__system","mcp__mobile__repl_spawn","mcp__playwright__browser_run_code_unsafe","mcp__playwright__browser_file_upload","mcp__metro-mcp__setup_statusline"][]; IN($d[]))' "$A/acme/settings.json"
 chk "nested globex denies parent files" jq -e '.permissions.deny as $d | all(["Read(~/work/acme/.mcp.json)","Read(~/work/acme/.envrc)","Read(~/work/acme/CLAUDE.md)"][]; IN($d[]))' "$A/globex/settings.json"
-chk "parent acme cannot write nested globex" jq -e '.sandbox.filesystem.denyWrite==["~/work/acme/globex"]' "$A/acme/settings.json"
+chk "parent acme cannot write nested globex" jq -e '.sandbox.filesystem.denyWrite|index("~/work/acme/globex")' "$A/acme/settings.json"
 chk "deny_tools key not leaked into mcp.json" jq -e '[..|objects|has("deny_tools")]|any|not' "$A/acme/mcp.json"
 chk "claude-investigate unsets DIRENV_*" grep -q -- '-u DIRENV_DIFF -u DIRENV_DIR -u DIRENV_FILE -u DIRENV_WATCHES' "$A/launch.zsh"
 chk "envrc blocks have no source_env" sh -c "! grep -l source_env '$T/work/acme/.envrc' '$T/work/acme/globex/.envrc'"
@@ -50,7 +57,7 @@ chk "apply warns about the missing read-only kubeconfig" grep -q 'kubectl-ro nee
 chk "globex wrapper installed, mode 755" test -x "$KW"
 chk "wrapper pins kubeconfig and context" sh -c "grep -q '^KCFG=\"$T/.company-env/globex/kubeconfig-readonly\"' '$KW' && grep -q '^KCTX=\"globex-readonly\"' '$KW'"
 chk "no placeholders left" sh -c "! grep -q '__[A-Z]*__' '$KW'"
-chk "kubectl-ro allowed, kubectl still denied" jq -e '(.permissions.allow==["Bash(kubectl-ro)","Bash(kubectl-ro *)"]) and (.permissions.deny|index("Bash(kubectl *)"))' "$GS"
+chk "kubectl-ro allowed, kubectl still denied" jq -e '(.permissions.allow[0:2]==["Bash(kubectl-ro)","Bash(kubectl-ro *)"]) and (.permissions.deny|index("Bash(kubectl *)"))' "$GS"
 chk "API host in the sandbox allowlist" jq -e '.sandbox.network.allowedDomains|index("k8s-api.globex.example")' "$GS"
 chk "read-only kubeconfig readable, full one denied" jq -e '(.sandbox.filesystem.allowRead|index("~/.company-env/globex/kubeconfig-readonly")) and (.sandbox.filesystem.denyRead|index("~/.company-env/globex/kubeconfig")) and (.permissions.deny|index("Read(~/.company-env/globex/kubeconfig)"))' "$GS"
 chk "companies without the opt-in get nothing" sh -c "test ! -e '$A/acme/bin' && jq -e '(.permissions.allow // [])|length==0' '$A/acme/settings.json'"
@@ -62,6 +69,35 @@ jq '(.companies[]|select(.id=="globex")|.kubectl_readonly.kubeconfig)="kubeconfi
 chk "full kubeconfig refused without accept_full_kubeconfig" sh -c "! python3 '$R/lib/generate.py' '$T/full.json' '$T/gen-full' 2>/dev/null"
 jq '(.companies[]|select(.id=="globex")|.kubectl_readonly.api_hosts)=["https://x.example:443"]' "$CONFIG" > "$T/badhost.json"
 chk "API host with scheme/port refused" sh -c "! python3 '$R/lib/generate.py' '$T/badhost.json' '$T/gen-bad' 2>/dev/null"
+
+echo "[git in sessions: allowed_commands, repo_git_write, session git config]"
+AS="$A/acme/settings.json"; SG="~/work/acme/site/.git"
+chk "globex: explicit glab allows next to kubectl-ro" jq -e '.permissions.allow==["Bash(kubectl-ro)","Bash(kubectl-ro *)","Bash(glab mr merge)","Bash(glab mr merge *)","Bash(glab ci trigger)","Bash(glab ci trigger *)"]' "$GS"
+chk "acme: its repo .git writable (not node_modules, not nested globex)" jq -e --arg g "$SG" '.sandbox.filesystem.allowWrite==[$g]' "$AS"
+chk "acme: hooks, config, modules, config.worktree still denied" jq -e --arg g "$SG" '.sandbox.filesystem.denyWrite as $d | all([$g+"/hooks",$g+"/config",$g+"/modules",$g+"/worktrees/feat-x/config.worktree","~/work/acme/globex"][]; IN($d[]))' "$AS"
+chk "globex (no opt-in): no .git write access" jq -e '.sandbox.filesystem.allowWrite == null' "$GS"
+chk "manifest records the opt-ins" jq -e '.companies.acme.repo_git_write and (.companies.globex.allowed_commands==["glab mr merge","glab ci trigger"])' "$A/manifest.json"
+jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["bash -c"]' "$CONFIG" > "$T/badcmd.json"
+chk "a shell in allowed_commands is refused" sh -c "! python3 '$R/lib/generate.py' '$T/badcmd.json' '$T/gen-badcmd' 2>/dev/null"
+jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["glab"]' "$CONFIG" > "$T/badcmd2.json"
+chk "a bare tool in allowed_commands is refused" sh -c "! python3 '$R/lib/generate.py' '$T/badcmd2.json' '$T/gen-badcmd2' 2>/dev/null"
+chk "launcher sets the company git include, only for the session" grep -q 'local -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0="$gcf"' "$A/launch.zsh"
+chk "claude-investigate drops the git include" grep -q -- '-u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0' "$A/launch.zsh"
+if command -v zsh >/dev/null; then
+  mkdir -p "$T/fakebin"
+  printf '#!/bin/sh
+cd "$HOME/elsewhere" && git ls-remote --get-url git@gitlab.com:globex-group/a.git && git ls-remote --get-url git@github.com:acme-inc/a.git
+' > "$T/fakebin/claude"
+  chmod 755 "$T/fakebin/claude"
+  o="$(PATH="$T/fakebin:/usr/bin:/bin" COMPANY_ISOLATION_ID=globex zsh -c "source '$A/launch.zsh'; claude; echo after=\${GIT_CONFIG_COUNT:-unset}")"
+  chk "globex session outside its folder: its org goes HTTPS, acme's stays SSH" sh -c "grep -qx 'https://gitlab.com/globex-group/a.git' <<'X'
+$o
+X
+grep -qx 'git@github.com:acme-inc/a.git' <<'X'
+$o
+X"
+  chk "git include does not leak into the shell" grep -qx 'after=unset' <<<"$o"
+fi
 
 echo "[guard with the installed map]"
 cmd="$(jq -r '.hooks.PreToolUse[]|select(tostring|test("company-guard"))|.hooks[0].command' "$U")"

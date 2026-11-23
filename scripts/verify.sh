@@ -50,6 +50,9 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
 else
   echo "  info  not a git repo here; cd into a repo for git checks"
 fi
+grep -q 'GIT_CONFIG_KEY_0=include.path' "$APPDIR/launch.zsh" 2>/dev/null \
+  && ok "launcher gives sessions the company git config (clones outside the folder work)" \
+  || bad "launcher has no session git config: re-run install.sh"
 
 echo "[mcp]"
 # Note: `claude mcp list` ignores --strict-mcp-config, so we read the real session's init event.

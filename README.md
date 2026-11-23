@@ -107,7 +107,11 @@ and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are ne
   `shared_mcp_allow`, `shared_mcp_args {server: [extra args]}`, `claudeai_connectors`,
   `chrome`, `plugins_disable`, and the opt-in `kubectl_readonly {kubeconfig, context, api_hosts,
   extra_hosts, aws_files, kubectl?, accept_full_kubeconfig?}` (see
-  [docs/kubectl-read-only.md](docs/kubectl-read-only.md)).
+  [docs/kubectl-read-only.md](docs/kubectl-read-only.md)), and the opt-ins `allowed_commands`
+  (explicit Bash allows such as `glab mr merge`) and `repo_git_write` (sandbox write access to
+  the company's own repositories' `.git`, hooks and config still denied); see
+  [docs/git-in-sessions.md](docs/git-in-sessions.md). Every company session also gets its own
+  git config through `GIT_CONFIG_*`, so clones into the scratchpad use the company token.
 
 ## Adding a company
 
@@ -128,9 +132,12 @@ All tokens: 90-day expiry, named `agent-<company>-<machine>`, one per company.
   (Workflows write only if agents edit `.github/workflows`.)
 * **GitLab**, fine-grained PAT limited to the company group (full steps:
   [docs/gitlab-tokens.md](docs/gitlab-tokens.md)): under **Group and project permissions**,
-  scope that group and grant Project: Read; Code: Download and Push; Branch: Create, Read,
-  Delete; Merge Request: Create, Read, Update (no Merge, no Approve); Pipeline: Read
-  (Create optional); Job: Read and Run; Work Item: Create, Read. Optional: Personal
+  scope that group and grant Project: Read; Repository: Read; Code: Download and Push;
+  Commit: Read; Branch: Create, Read, Delete; Merge Request: Create, Read, Update (no Merge,
+  no Approve; add Merge only with `allowed_commands: ["glab mr merge"]`); Pipeline: Read
+  (Create optional); Job: Read and Run; Environment: Read; Deployment: Read; Work Item:
+  Create, Read. Without Repository, Commit, Environment and Deployment Read, compare, tree,
+  commits, environments and deployments return `insufficient_granular_scope`. Optional: Personal
   Access Token: Read (self-check) and User: Read. Granting Project: Read only under
   **User permissions** covers the personal namespace, so group project GETs return 403
   `requires Project: Read` and most group projects stay hidden.
@@ -230,6 +237,7 @@ tests/fake-home.sh         install / apply / idempotence / rollback in a throwaw
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
 docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
+docs/git-in-sessions.md    session git config, allowed_commands, repo_git_write, repo rules that win
 lib/kubectl-ro.in          kubectl-ro wrapper template
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
