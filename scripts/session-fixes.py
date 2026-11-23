@@ -60,6 +60,11 @@ What it does (each part is idempotent; a second run reports 0 changes):
      every time), denyWrite + Edit deny for ~/.claude/company-bin. The Orca folder stays denied for
      everything else; the helper reads the runtime file itself and never prints the auth token.
 
+  14. --gh-actions-logs: every company whose sandbox allows github.com also gets the host that serves
+     GitHub Actions run logs (gh run view --log / --log-failed / --job --log: api.github.com answers
+     302 to results-receiver.actions.githubusercontent.com). Job logs fetched with `gh api
+     .../jobs/<id>/logs` go to *.blob.core.windows.net, which stays closed.
+
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
 """
@@ -111,6 +116,7 @@ BIN_BLOCK = ("  # company tools (~/.claude/company-bin/<co>, read-only for sessi
              "  [[ -d \"$HOME/.claude/company-bin/$co\" ]] && local -x PATH=\"$HOME/.claude/company-bin/$co:$PATH\"\n")
 ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
 ORCA_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
+GH_LOG_HOSTS = ["results-receiver.actions.githubusercontent.com"]
 
 
 def helper_path(bin_root, co):
@@ -309,6 +315,7 @@ def main():
     ap.add_argument("--orca-runtime-read", action="store_true", help="let company sessions read the Orca runtime file")
     ap.add_argument("--orca-file", default=ORCA_FILE)
     ap.add_argument("--orca-helper", action="store_true", help="install orca-session for every company")
+    ap.add_argument("--gh-actions-logs", action="store_true", help="allow the GitHub Actions log host where github.com is allowed")
     ap.add_argument("--orca-cli", default=ORCA_CLI)
     ap.add_argument("--helper-python", default="/usr/bin/python3")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
@@ -540,6 +547,11 @@ def main():
             fs["denyWrite"] = addu(fs.get("denyWrite"), [a.orca_file])
             pm = ns.setdefault("permissions", {})
             pm["deny"] = addu(pm.get("deny"), [f"Edit({a.orca_file})"])
+        if a.gh_actions_logs:
+            net = ns.setdefault("sandbox", {}).setdefault("network", {})
+            if "github.com" in (net.get("allowedDomains") or []):
+                net["allowedDomains"] = addu(net.get("allowedDomains"), GH_LOG_HOSTS)
+                gh_log_report.append(co)
         if a.orca_helper:
             ex, ask_, dw_, ed = orca_rules(a.bin_root, co)
             sb = ns.setdefault("sandbox", {})
@@ -796,6 +808,11 @@ def main():
             warn.append("user permissions deny Read() on the Orca folder; the Read tool stays blocked for the runtime file (Bash can read it)")
     else:
         say("  not opened (no --orca-runtime-read)")
+    say("[GitHub Actions log host]")
+    if a.gh_actions_logs:
+        say(f"  {', '.join(GH_LOG_HOSTS)} for: {', '.join(gh_log_report) or 'no company allows github.com'}")
+    else:
+        say("  not added (no --gh-actions-logs)")
     say("[orca helper]")
     for co, h in helpers:
         say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
@@ -847,7 +864,7 @@ def repo_settings_files(roots_, skip):
     return sorted(set(out))
 
 
-plan_extra, pending, fixes_report, mirror_report = {}, {}, [], []
+plan_extra, pending, fixes_report, mirror_report, gh_log_report = {}, {}, [], [], []
 
 if __name__ == "__main__":
     main()

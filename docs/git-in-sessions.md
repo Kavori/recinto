@@ -190,6 +190,11 @@ What it changes, and nothing else:
   blocked; Bash can read it. The file holds the runtime's auth token, and the Orca CLI also needs
   the runtime socket or its local websocket, which stay closed.
 
+- `--gh-actions-logs`: every company whose sandbox allows `github.com` also allows
+  `results-receiver.actions.githubusercontent.com`, where `api.github.com` redirects `gh run view --log`,
+  `--log-failed` and `--job <id> --log`. Job logs fetched with `gh api .../jobs/<id>/logs` redirect to
+  `*.blob.core.windows.net`, which stays closed.
+
 - `--orca-helper`: installs `lib/orca-session.in` as `~/.claude/company-bin/<co>/orca-session` (mode 555)
   for every company; see below. `--helper-python` (default `/usr/bin/python3`) and `--orca-cli`
   (default `/Applications/Orca.app/Contents/Resources/bin/orca`) are written into each copy.

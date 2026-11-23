@@ -504,6 +504,26 @@ chk "round 5 rollback restores settings, launcher, map" test "$(snap)" = "$befor
 chk "round 5 rollback removes the helpers" test -z "$(find "$HOME/.claude/company-bin" -name orca-session 2>/dev/null)"
 rm -rf "$HO/client/links" "$HO/client/brief.md"
 
+echo "[round 6: GitHub Actions log host]"
+before6="$(snap)"
+o6="$(python3 "$S" --gh-actions-logs 2>&1)"
+chk "round 6 dry run writes nothing" test "$(snap)" = "$before6"
+o6="$(APPLY=1 python3 "$S" --gh-actions-logs 2>&1)"
+ts6="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o6")"
+chk "round 6 apply prints rollback ts" test -n "$ts6"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  if jq -e '.sandbox.network.allowedDomains|index("github.com")' "$f" >/dev/null; then
+    chk "$co (github.com allowed): results-receiver added once" test "$(cfg "$f" '[.sandbox.network.allowedDomains[]|select(.=="results-receiver.actions.githubusercontent.com")]|length')" = 1
+  else
+    chk "$co (no github.com): no log host" test "$(cfg "$f" '[.sandbox.network.allowedDomains[]?|select(test("actions.githubusercontent|blob.core"))]|length')" = 0
+  fi
+  chk "$co: no blob.core.windows.net wildcard" test "$(cfg "$f" '[.sandbox.network.allowedDomains[]?|select(test("blob.core"))]|length')" = 0
+done
+chk "round 6 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$(APPLY=1 python3 "$S" --gh-actions-logs 2>&1)"
+APPLY=1 python3 "$S" rollback "$ts6" >/dev/null 2>&1
+chk "round 6 rollback restores everything" test "$(snap)" = "$before6"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'
