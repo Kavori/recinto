@@ -16,10 +16,11 @@ are not plain GETs (a method other than GET, fields or --input without -X GET, g
     - otherwise, or repo/company unknown     -> ask
 * Anything else in the command (pipes, ;, $( ), env prefixes, sh -c ...) -> ask.
 * Commands that start no CI work: no opinion when every glab/gh call found anywhere in them (loops,
-  quoted strings, $( ), literal sh -c scripts) is a known read (gh pr list/view/status/checks/diff,
-  gh run list/view/watch, glab mr list/view, glab ci list/view/status, ...), with a literal
-  subcommand. Still ask on eval, backticks, sh -c with a variable, a $VAR or $( ) in command
-  position, glab/gh passed to another program (xargs, env, find -exec, ...), or any other call.
+  quoted strings, $( ), sh -c scripts, including a $ used as an argument) is a known read (gh pr
+  list/view/status/checks/diff, gh run list/view/watch, glab mr list/view, glab ci list/view/status,
+  ...), with a literal subcommand. Still ask on eval, backticks, a sh -c whose script is itself a
+  variable or starts CI work, a $VAR or $( ) in command position, glab/gh passed to another program
+  (xargs, env, find -exec, ...), or any other call.
   Redirects (> file, 2>&1, < file), pipes and variables or $( ) as arguments are fine.
 * Heredoc bodies are data (cat <<'EOF' ... EOF, git commit -F - <<EOF): a gh/glab word inside one
   is not a call. Still ask when the command also runs a shell, interpreter, eval, source or xargs
@@ -115,6 +116,8 @@ def api_get(words):
     return bool(endpoint) and endpoint.strip("/").lower() != "graphql"
 HIDE_HINT = re.compile(r"\b(glab|gh)\s+[\"']?[$`]")          # gh $SUB ...: subcommand not literal
 VAR_CMD = re.compile(r"(^|[;&|(\n]|\b(do|then|else)\b)\s*[\"']?\$")   # $VAR / $( ) as a command word
+SHELL_C_VAR = re.compile(r"\b(sh|bash|zsh|dash|ksh)\s+-c\s+[\"']?\$")  # sh -c "$CMD"
+
 KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "done", "fi"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)$")
@@ -229,6 +232,8 @@ def positionals(words, n=2):
 
 
 def is_read(words):
+    if not words:
+        return False
     tool = os.path.basename(words[0])
     pos = positionals(words)
     if pos[:1] == ["api"]:
@@ -375,8 +380,9 @@ def hidden(cmd, depth=0, strict=True):
         if base in SHELLS and "-c" in args:
             j = args.index("-c")
             script = args[j + 1] if j + 1 < len(args) else ""
-            if "$" in script:
-                return f"{base} -c with a variable"
+            raw = script.strip().strip("'\"")
+            if not script or re.fullmatch(r"\$\{?\w+\}?", raw):
+                return "sh -c script is a variable"
             r = hidden(script, depth + 1, strict)
             if r:
                 return r
@@ -413,6 +419,42 @@ def git(d, *args):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def map_paths():
+    """argv[1], COMPANY_ISOLATION_MAP, then the two install locations."""
+    paths = []
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        paths.append(sys.argv[1])
+    env = os.environ.get("COMPANY_ISOLATION_MAP")
+    if env:
+        paths.append(os.path.expanduser(env))
+    paths += [os.path.expanduser("~/.claude/company-map.json"),
+              os.path.expanduser("~/.config/company-isolation/company-map.json")]
+    out, seen = [], set()
+    for p in paths:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def load_companies():
+    """companies object from the map, or ask with a clear reason (never crash on a missing argv)."""
+    last = None
+    for p in map_paths():
+        try:
+            with open(p) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            last = f"{p} not found"
+            continue
+        except Exception as e:
+            ask(f"company map unreadable ({p}: {type(e).__name__})")
+        if isinstance(data, dict) and isinstance(data.get("companies"), dict):
+            return data["companies"]
+        last = f"{p} has no companies object"
+    ask("company map path missing" if last is None else f"company map path missing ({last})")
+
+
 def main():
     inp = json.loads(sys.stdin.read())
     if inp.get("tool_name") != "Bash":
@@ -422,10 +464,9 @@ def main():
     if why:
         ask(why)
     if not ((RELEVANT.search(cmd) and VERB_WORDS.search(cmd)) or HIDE_HINT.search(cmd)
-            or (VERB_WORDS.search(cmd) and VAR_CMD.search(cmd))):
+            or (VERB_WORDS.search(cmd) and VAR_CMD.search(cmd)) or SHELL_C_VAR.search(cmd)):
         sys.exit(0)                                   # cheap pre-filter: nothing CI-like
-    with open(sys.argv[1]) as f:
-        comp = json.load(f)["companies"]
+    comp = load_companies()
     cwd = inp.get("cwd") or os.getcwd()
 
     simple = re.sub(r"\s+2>&1\s*$", "", cmd.strip())
@@ -512,6 +553,8 @@ def main():
         if verb == "trigger":
             out("allow", f"ci-guard: manual job in no-prompt repository {m(pol['no_prompt_repos'])[0]} ({co})")
         sys.exit(0)                                   # run/retry/...: normal permission flow
+    if not cands:
+        ask("could not resolve a repository for this CI command")
     ask(f"{cands[0]} is not in {co}'s no_prompt_repos")
 
 

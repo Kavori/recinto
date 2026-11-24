@@ -47,8 +47,11 @@ CLAUDE_STATE_DENY_READ = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backu
 CLAUDE_STATE_PERMS = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backups/**",
                       "~/.claude/history.jsonl", "~/.claude/projects/**/*.jsonl"]
 # Files whose change runs code later, outside the sandbox (hooks, direnv, git hooks).
-GUARD_EDIT_DENY = ["//**/.claude/settings*.json", "//**/.envrc",
-                   "~/.claude/hooks/**", "~/.claude/settings.json"]
+# Do not use //**/.claude/settings*.json or //**/.envrc: those also match files a package
+# ships under node_modules, the pnpm store, or tmp, and become sandbox write denies.
+# .idea/ and .vscode/ are Claude Code built-in protected paths (no allowWrite overrides them).
+GUARD_EDIT_HOME = ["~/.claude/hooks/**", "~/.claude/settings.json", "~/.claude/settings.local.json"]
+INSTALL_DIR_NAMES = {"node_modules", ".pnpm", ".pnpm-store", "pnpm-store"}
 # .husky (git hooks run outside the sandbox) is denied per company at repository roots only:
 # a deny on //**/.husky/** also matched node_modules/**/.husky, so package installs failed.
 # Secret files every company denies to Read and Edit, at any depth, so repositories need no env rules of
@@ -79,7 +82,8 @@ RUNNERS = {"bash", "sh", "zsh", "fish", "env", "sudo", "doas", "xargs", "eval", 
 # .git parts that would let a session plant code run later outside the sandbox
 GIT_WRITE_DENY = ["hooks", "config", "config.worktree", "modules"]
 # the sandbox only covers Bash: the Edit/Write tools need permission rules for the same paths.
-# Write(...) deny rules never match (Claude Code warns "use Edit"); Edit rules also stop Write.
+# Write(...) path rules never match (Claude Code warns "use Edit"); Edit rules cover every
+# built-in file-writing tool, including Write. Docs: https://code.claude.com/docs/en/permissions/
 # "**/" is relative to the session folder, "//**/" covers absolute paths such as a linked
 # worktree's gitdir (<main>/.git/worktrees/<name>/).
 GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
@@ -244,6 +248,106 @@ def company_git_dirs(c, cfg, home):
     return {tilde(g): w for g, w in sorted(found.items())}
 
 
+
+def in_pkg_tree(p, home=None):
+    """True for node_modules, the pnpm store, or system tmp (package extracts).
+    A HOME that itself lives under /tmp (tests) is not treated as tmp."""
+    parts = p.replace("\\", "/").split("/")
+    if any(x in INSTALL_DIR_NAMES for x in parts):
+        return True
+    n = p.replace("\\", "/")
+    if "/Library/pnpm/" in n or "/Caches/pnpm/" in n or "/share/pnpm/" in n:
+        return True
+    if home is None:
+        home = os.path.expanduser("~")
+    roots = {home.rstrip("/")}
+    try:
+        roots.add(os.path.realpath(home).rstrip("/"))
+    except OSError:
+        pass
+
+    def under(path, root):
+        path, root = path.rstrip("/"), root.rstrip("/")
+        return path == root or path.startswith(root + "/")
+
+    if any(under(n, tmp) for tmp in ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")):
+        if not any(under(n, h) for h in roots):
+            return True
+    return False
+
+
+def plant_paths(root, depth=3):
+    """root and existing subdirs down to depth, skipping package-extract trees."""
+    out = [root]
+    if not os.path.isdir(root) or in_pkg_tree(root):
+        return out
+
+    def walk(cur, d):
+        if d <= 0:
+            return
+        try:
+            names = sorted(os.listdir(cur))
+        except OSError:
+            return
+        for n in names:
+            if n in INSTALL_DIR_NAMES or n in SCAN_PRUNE:
+                continue
+            p = os.path.join(cur, n)
+            if not os.path.isdir(p) or os.path.islink(p) or in_pkg_tree(p):
+                continue
+            out.append(p)
+            walk(p, d - 1)
+
+    walk(root, depth)
+    return out
+
+
+def scoped_plant_denies(cfg, home, scan):
+    """Edit denies for .claude/settings*.json and .envrc at company folders and checkouts,
+    never under node_modules, the pnpm store, or tmp."""
+    rh = os.path.realpath(home) if os.path.isdir(home) else home
+
+    def tilde(p):
+        p0 = os.path.realpath(p) if os.path.exists(p) else os.path.abspath(p)
+        if is_under(p0, rh):
+            return "~" + p0[len(rh):]
+        if is_under(p0, home):
+            return "~" + p0[len(home):]
+        return p0
+
+    dirs = []
+    for c in cfg["companies"]:
+        roots = [expand(p, home) for p in all_paths(c)]
+        for r in roots:
+            dirs += plant_paths(r)
+        if scan:
+            skip = [os.path.realpath(expand(p, home)) for p in children_paths(c, cfg)]
+            mine = [os.path.realpath(r) for r in roots]
+            for g in company_git_dirs(c, cfg, home):
+                g = expand(g, home)
+                top = os.path.realpath(os.path.dirname(g))
+                if any(is_under(top, m) for m in mine) and not any(is_under(top, x) for x in skip):
+                    dirs += plant_paths(top)
+                wt = os.path.join(g, "worktrees")
+                if os.path.isdir(wt) and not in_pkg_tree(wt):
+                    dirs.append(wt)
+                    for w in sorted(os.listdir(wt)):
+                        wp = os.path.join(wt, w)
+                        if os.path.isdir(wp) and not os.path.islink(wp) and not in_pkg_tree(wp):
+                            dirs.append(wp)
+    seen, rules = set(), []
+    for d in dirs:
+        if in_pkg_tree(d):
+            continue
+        td = tilde(d)
+        for suf in (".claude/settings*.json", ".envrc"):
+            rule = f"Edit({td}/{suf})"
+            if rule not in seen:
+                seen.add(rule)
+                rules.append(rule)
+    return rules
+
+
 def husky_denies(c, cfg, home, scan):
     """Edit denies for .husky at repository roots only: each main checkout, and <folder>/* for each
     folder that holds linked worktrees (new worktrees there are covered without a re-run).
@@ -342,6 +446,7 @@ def company_env_block(c):
             lines.append(f'export {cd[0]}="$HOME/.cache/company-isolation/{co}/{cd[1]}"')
     if c.get("memory", {}).get("token_file"):
         lines.append(f'[ -f "$E/{c["memory"]["token_file"]}" ] && export {MEMORY_ENV}="$(cat "$E/{c["memory"]["token_file"]}")"')
+    lines.append(f'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/{co}/golangci-lint"')
     lines.append("unset E")
     lines.append(END)
     return "\n".join(lines) + "\n"
@@ -422,7 +527,8 @@ def company_settings(c, cfg, home, scan):
     perms_deny += GIT_EDIT_DENY
     perms_deny += [f"{t}(**/{n})" for n in SECRET_FILES for t in ("Read", "Edit")]
     perms_deny += husky_denies(c, cfg, home, scan)
-    fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c)}
+    fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c),
+          "allowWrite": [f"~/.cache/company-isolation/{co}/golangci-lint"]}
     if child:
         # a parent company's shell can neither read nor write the nested companies
         fs["denyRead"] = sorted(child)
@@ -448,7 +554,7 @@ def company_settings(c, cfg, home, scan):
             gd = company_git_dirs(c, cfg, home)
             if not gd:
                 warn_git.append(f"{co}: repo_git_write found no repositories in its folders")
-            fs["allowWrite"] = list(gd)
+            fs["allowWrite"] = list(dict.fromkeys(list(gd) + [f"~/.cache/company-isolation/{co}/golangci-lint"]))
             fs["denyWrite"] = fs.get("denyWrite", []) + [f"{g}/{x}" for g in gd for x in GIT_WRITE_DENY] \
                 + [f"{g}/worktrees/{w}/config.worktree" for g, ws in gd.items() for w in ws]
             own = {(g2["host"], o) for g2 in c["git"] for o in g2["orgs"]}
@@ -553,7 +659,7 @@ def company_map(cfg, home):
                           for c in cfg["companies"]}}
 
 
-def baseline(cfg):
+def baseline(cfg, home, scan):
     b = cfg["baseline"]
     company_paths = sorted({p for c in cfg["companies"] for p in all_paths(c)})
     ask_tools = b.get("unsandboxed_ask_tools", ["docker"])
@@ -570,7 +676,9 @@ def baseline(cfg):
         perms_deny += [f"Read({p})", f"Edit({p})"]
     # the agent must not rewrite its own guard rails or plant code that runs later
     perms_deny += ["Edit(~/.gitconfig)", "Edit(~/.config/git/**)", "Edit(~/.zshrc)",
-                   f"Edit(~/{APP}/**)"] + [f"Edit({p})" for p in GUARD_EDIT_DENY]
+                   f"Edit(~/{APP}/**)"]
+    perms_deny += [f"Edit({p})" for p in GUARD_EDIT_HOME]
+    perms_deny += scoped_plant_denies(cfg, home, scan)
     perms_deny += MERGE_DENY
     return {
         "sandbox": {
@@ -756,7 +864,7 @@ def main():
     warnings = []
     manifest = {"companies": {}, "zshrc_block": True}
 
-    base = baseline(cfg)
+    base = baseline(cfg, home, a.scan)
     write(out, f"{APP}/baseline-fragment.json", base)
     cur = {}
     if a.user_settings and os.path.exists(a.user_settings):
@@ -798,7 +906,8 @@ def main():
                                      "token_files": sorted({g["token_file"] for g in c["git"]}
                                                            | ({c["memory"]["token_file"]} if c.get("memory", {}).get("token_file") else set())),
                                      "cli_dirs": [f"~/.cache/company-isolation/{co}/{KIND[g['kind']]['cli_dir'][1]}"
-                                                  for g in c["git"] if KIND[g["kind"]]["cli_dir"]],
+                                                  for g in c["git"] if KIND[g["kind"]]["cli_dir"]]
+                                                  + [f"~/.cache/company-isolation/{co}/golangci-lint"],
                                      "kubectl_readonly": ({kk: c["kubectl_readonly"][kk] for kk in ("context", "kubeconfig", "api_hosts")}
                                                           if c.get("kubectl_readonly") else None),
                                      "allowed_commands": c["allowed_commands"],

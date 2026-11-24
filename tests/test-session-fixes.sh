@@ -620,8 +620,28 @@ chk "user: Edit(//**/.husky/**) removed" test "$(cfg "$U" '[.permissions.deny[]|
 for co in umbrella hooli acme globex initech personal; do
   f="$(jq -r ".companies.$co.settings" "$MAP")"
   chk "$co: no all-paths .husky deny" test "$(cfg "$f" '[.permissions.deny[]|select(.=="Edit(//**/.husky/**)")]|length')" = 0
-  chk "$co: every explicit secret env deny" test "$(cfg "$f" '[.permissions.deny[]|select(IN("Edit(**/.env)","Edit(**/.env.local)","Edit(**/.env.*.local)","Edit(**/.env.production)","Edit(**/.env.development)","Edit(**/.env.staging)","Edit(**/.env.test)"))]|length')" = 7
+  chk "$co: every explicit secret env deny" test "$(cfg "$f" '[.permissions.deny[]|select(IN("Edit(**/.env)","Edit(**/.env.local)","Edit(**/.env.*.local)","Edit(**/.env.staging)","Edit(**/.env.test)"))]|length')" = 5
   chk "$co: no wildcard .env.* deny" test "$(cfg "$f" '[.permissions.deny[]|select(test("\\.env(\\.\\*|\\*)\\)$"))]|length')" = 0
+  chk "$co: no wildcard deny on .env.development or .env.production" test "$(cfg "$f" '[.permissions.deny[]|select(test("\\*\\*/\\.env\\.(development|production)\\)"))]|length')" = 0
+  chk "$co: company env wildcards do not match public env files" python3 - "$f" <<'PYE'
+import fnmatch, json, sys
+public = (".env.example", ".env.development", ".env.production")
+denies = json.load(open(sys.argv[1])).get("permissions", {}).get("deny") or []
+bad = []
+for x in denies:
+    if not (x.startswith(("Read(", "Edit(", "Write(")) and x.endswith(")")):
+        continue
+    pat = x[x.find("(")+1:-1]
+    if "*" not in pat:
+        continue
+    base = pat.rsplit("/", 1)[-1]
+    if not (base.startswith(".env") or base.startswith(".dev.vars")):
+        continue
+    for n in public:
+        if fnmatch.fnmatchcase(n, base) or fnmatch.fnmatchcase("foo/"+n, pat) or fnmatch.fnmatchcase("foo/"+n, pat.lstrip("/")):
+            bad.append((x, n))
+assert not bad, bad
+PYE
   chk "$co: same env deny list as acme" test "$(cfg "$f" '[.permissions.deny[]|select(startswith("Edit(**/.env"))]|sort')" = "$(cfg "$KS" '[.permissions.deny[]|select(startswith("Edit(**/.env"))]|sort')"
   chk "$co: no state.json deny" test "$(cfg "$f" '[.. | strings | select(test("state.json"))]|length')" = 0
 done
@@ -969,6 +989,25 @@ done
 chk "acme: untracked .env.production denied by path (Read and Edit)" test "$(jq --arg a "Read(//${WSR#/}/.env.production)" --arg b "Edit(//${WSR#/}/.env.production)" '[.permissions.deny[]|select(.==$a or .==$b)]|length' "$KS")" = 2
 chk "acme: untracked local.yaml denied by path" test "$(jq --arg a "Read(//${PR#/}/acme/shop/repos/web/local.yaml)" '[.permissions.deny[]|select(.==$a)]|length' "$KS")" = 1
 chk "acme: tracked .env.development, .dev.vars.example and template .env.example get no rule" test "$(jq '[.permissions.deny[]|select(test("website/\\.(env\\.development|dev\\.vars\\.example|env\\.example)\\)$"))]|length' "$KS")" = 0
+chk "r13: company wildcard denies still miss .env.example/.env.development/.env.production" python3 - "$KS" <<'PYE'
+import fnmatch, json, sys
+public = (".env.example", ".env.development", ".env.production")
+denies = json.load(open(sys.argv[1])).get("permissions", {}).get("deny") or []
+bad = []
+for x in denies:
+    if not (x.startswith(("Read(", "Edit(", "Write(")) and x.endswith(")")):
+        continue
+    pat = x[x.find("(")+1:-1]
+    if "*" not in pat:
+        continue
+    base = pat.rsplit("/", 1)[-1]
+    if not (base.startswith(".env") or base.startswith(".dev.vars")):
+        continue
+    for n in public:
+        if fnmatch.fnmatchcase(n, base) or fnmatch.fnmatchcase("foo/"+n, pat):
+            bad.append((x, n))
+assert not bad, bad
+PYE
 chk "acme: .env and .dev.vars covered by the static list, no per-path rule" test "$(jq '[.permissions.deny[]|select(test("website/\\.(env|dev\\.vars)\\)$"))]|length' "$KS")" = 0
 chk "acme: node_modules not scanned" test "$(jq '[.permissions.deny[]|select(test("node_modules"))]|length' "$KS")" = 0
 chk "acme: nested globex file not in acme" test "$(jq '[.permissions.deny[]|select(test("env\\.demo"))]|length' "$KS")" = 0
@@ -1123,6 +1162,113 @@ o="$(python3 "$S" 2>&1)"
 chk "guard without the flag: not changed" grep -q 'not changed (no --guard-denies)' <<<"$o"
 APPLY=1 python3 "$S" rollback "$tsg" >/dev/null 2>&1
 chk "guard rollback restores the settings" test "$(snap)" = "$beforeg"
+echo "[ci-guard: hook error IndexError and r10 false prompts]"
+# reason helper: full hook JSON. map "-" means omit argv[1].
+ci_json() {  # ci_json <cwd> <command> [settings] [map|-]
+  local map="${4:-$MAP}" args; args=("$H")
+  if [ "$map" != "-" ]; then args+=("$map"); fi
+  jq -nc --arg c "$1" --arg x "$2" '{tool_name:"Bash",cwd:$c,tool_input:{command:$x}}' \
+    | CLAUDE_COMPANY_SETTINGS="${3:-}" python3 "${args[@]}"; }
+ci_reason() { local o; o="$(ci_json "$@")"; [ -z "$o" ] && echo none || jq -r .hookSpecificOutput.permissionDecisionReason <<<"$o"; }
+# gh workflow run deploy.yml must ask with the repo reason, never "hook error (IndexError)"
+wr="$(ci_reason "$K/tools/repos/cli" 'gh workflow run deploy.yml' "$KS")"
+chk "gh workflow run deploy.yml asks with a ci-guard repo reason" sh -c "printf '%s\n' \"\$1\" | grep -q '^ci-guard: ' && printf '%s\n' \"\$1\" | grep -q 'no_prompt_repos\|no git repository\|not in a company' && ! printf '%s\n' \"\$1\" | grep -q 'hook error'" -- "$wr"
+# argv[1] omitted: fall back to ~/.claude/company-map.json (this test home)
+wr2="$(ci_json "$K/tools/repos/cli" 'gh workflow run deploy.yml' "$KS" - | jq -r .hookSpecificOutput.permissionDecisionReason)"
+chk "gh workflow run deploy.yml with no argv still uses the default map" sh -c "printf '%s\n' \"\$1\" | grep -q '^ci-guard: ' && ! printf '%s\n' \"\$1\" | grep -q 'hook error'" -- "$wr2"
+# no argv and no default map: a clear missing-map reason, not IndexError
+mkdir -p "$T/empty-home"
+wr3="$(jq -nc --arg c "$T/empty-home" --arg x 'gh workflow run deploy.yml' '{tool_name:"Bash",cwd:$c,tool_input:{command:$x}}' | env -u COMPANY_ISOLATION_MAP -u CLAUDE_COMPANY_SETTINGS HOME="$T/empty-home" python3 "$H")"
+chk "missing map asks 'company map path missing', not IndexError" sh -c "printf '%s\n' \"\$1\" | jq -r .hookSpecificOutput.permissionDecision | grep -qx ask && printf '%s\n' \"\$1\" | jq -r .hookSpecificOutput.permissionDecisionReason | grep -q 'company map path missing' && ! printf '%s\n' \"\$1\" | grep -q 'hook error'" -- "$wr3"
+
+# the three false prompts that must stay silent
+while IFS= read -r c; do
+  chk "no prompt (r13): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+B=.claude/skills/crisol-feat/bin; $B/crisol-tasks list --help 2>&1
+python3 - <<'EOF'
+p='docs/ready-to-pr.html'
+s=open(p).read().replace('x','<code>gh pr create --base develop</code>')
+open(p,'w').write(s)
+EOF
+sh -c 'gh pr list -R $REPO'
+sh -c "gh run list -L $N"
+X
+# sh -c whose script is itself a variable, or that starts CI, still asks
+while IFS= read -r c; do
+  chk "still asks (r13 sh -c): $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+sh -c "$CMD"
+bash -c "$CMD"; gh run list
+sh -c 'gh workflow run $WF'
+X
+
+echo "[unwrite: Write(path) becomes Edit(path), duplicates dropped]"
+chk "unwrite converts Write to Edit and drops the Edit(./.env) duplicate" python3 - "$S" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sf", sys.argv[1])
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+new, conv = mod.unwrite([
+    "Write(./.env)", "Write(./.env.*)", "Edit(./.env)", "Read(./.env)",
+    "Write(**/docs/ai/features/*/state.json)",
+    "Bash(rm -rf*)",
+])
+assert new == ["Edit(./.env)", "Edit(./.env.*)", "Read(./.env)",
+               "Edit(**/docs/ai/features/*/state.json)", "Bash(rm -rf*)"], new
+assert conv == ["Write(./.env)", "Write(./.env.*)", "Write(**/docs/ai/features/*/state.json)"], conv
+PY
+
+
+echo "[round 13: scoped settings/.envrc globs, golangci-lint cache, public env helpers]"
+chk "public_env_deny flags wildcards only, not per-path --env-reads rules" python3 - "$S" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sf", sys.argv[1])
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+assert mod.env_wild("Read(**/.env.*)")
+assert mod.env_wild("Edit(//**/.env.*)")
+assert mod.env_wild("Read(./.env.*)")
+assert not mod.env_wild("Edit(**/.env)")
+assert not mod.env_wild("Edit(//tmp/foo/.env.production)")
+assert mod.public_env_deny("Edit(**/.env.development)")
+assert mod.public_env_deny("Read(**/.env.production)")
+assert mod.public_env_deny("Edit(**/.env.example)")
+assert not mod.public_env_deny("Edit(**/.env)")
+assert not mod.public_env_deny("Edit(//home/x/website/.env.production)")
+assert not mod.public_env_deny("Read(//home/x/website/.env.example)")
+PY
+jq '.permissions.deny += ["Edit(//**/.claude/settings*.json)","Edit(//**/.envrc)","Edit(**/.claude/settings*.json)"]' "$U" > "$T/u" && mv "$T/u" "$U"
+jq '.permissions.deny += ["Edit(//**/.envrc)"]' "$KS" > "$T/k" && mv "$T/k" "$KS"
+mkdir -p "$K/shop/repos/web/node_modules/ethereum-bloom-filters/.idea" "$K/shop/repos/web/node_modules/some-dep/.claude"
+printf 'x\n' > "$K/shop/repos/web/node_modules/ethereum-bloom-filters/.idea/misc.iml"
+printf '{}\n' > "$K/shop/repos/web/node_modules/some-dep/.claude/settings.local.json"
+O13=(--scope-guard-globs --golangci-cache)
+before13="$(snap)"
+o13="$(python3 "$S" "${O13[@]}" 2>&1)"
+chk "round 13 dry run writes nothing" test "$(snap)" = "$before13"
+o13="$(APPLY=1 python3 "$S" "${O13[@]}" 2>&1)"
+ts13="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o13")"
+chk "round 13 apply prints rollback ts" test -n "$ts13"
+chk "user: broad settings/.envrc globs removed" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Edit(//**/.claude/settings*.json)" or .=="Edit(//**/.envrc)" or .=="Edit(**/.claude/settings*.json)")]|length')" = 0
+chk "acme company: broad .envrc glob removed" test "$(cfg "$KS" '[.permissions.deny[]|select(.=="Edit(//**/.envrc)")]|length')" = 0
+chk "user: scoped settings deny at the acme company folder" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/.claude/settings*.json)")' "$U"
+chk "user: scoped .envrc deny at the acme company folder" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/.envrc)")' "$U"
+chk "user: scoped settings deny at a checkout" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/shop/repos/web/.claude/settings*.json)")' "$U"
+chk "user: no scoped plant rule under node_modules, the pnpm store, or tmp" test "$(jq '[.permissions.deny[]|select(test("node_modules|\\.pnpm|/tmp/|pnpm-store"))]|length' "$U")" = 0
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: golangci-lint cache on allowWrite" jq -e --arg p "~/.cache/company-isolation/$co/golangci-lint" '.sandbox.filesystem.allowWrite|index($p)' "$f"
+  d="$HOME/.cache/company-isolation/$co/golangci-lint"
+  chk "$co: golangci-lint cache dir created 0700" test "$(stat -c %a "$d" 2>/dev/null || stat -f %Lp "$d")" = 700
+done
+for co in acme hooli; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: GOLANGCI_LINT_CACHE exported in .envrc" grep -q "export GOLANGCI_LINT_CACHE=\"\$HOME/.cache/company-isolation/$co/golangci-lint\"" "$(dirname "$(dirname "$f")")/.envrc"
+done
+o13b="$(APPLY=1 python3 "$S" "${O13[@]}" 2>&1)"
+chk "round 13 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o13b"
+APPLY=1 python3 "$S" rollback "$ts13" >/dev/null 2>&1
+chk "round 13 rollback restores settings" test "$(snap)" = "$before13"
+
 
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"

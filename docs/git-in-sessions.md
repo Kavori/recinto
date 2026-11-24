@@ -66,7 +66,7 @@ hook decides: `ci-guard.py` (matcher `Bash`, `onFailure: "block"`, policy in `co
 | matches `prompt_repos` | **ask**, always |
 | matches `no_prompt_repos`, verb `trigger` | **allow**: plays the manual job with no prompt |
 | matches `no_prompt_repos`, other verbs (`run`, `retry`, …) | no opinion: normal permission flow, never auto-allowed |
-| anything else: unlisted or unknown repository, a repository of another company, pipes, `;`, `$( )`, `sh -c`, env prefixes, unreadable policy, hook error | **ask** |
+| anything else: unlisted or unknown repository, a repository of another company, pipes, `;`, `$( )`, env prefixes, unreadable policy, hook error | **ask** |
 
 **Commands that start no CI work** (no opinion, so the normal permission flow and sandbox auto-allow apply):
 when every glab/gh call found anywhere in the command, including loop bodies, quoted strings, `$( )`
@@ -82,9 +82,15 @@ or `$( )` used as arguments (`gh run view "$id" --log-failed`) are fine. It stil
 api call), glab/gh handed to another program (`xargs`, `env`, `find -exec`, ...), interpreter code that
 mentions glab/gh (`python -c`, `node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand
 (`gh $SUB view`), or any other glab/gh call.
+The hook loads the company map from its first argument, then `COMPANY_ISOLATION_MAP`, then
+`~/.claude/company-map.json` and `~/.config/company-isolation/company-map.json`. A missing map asks
+with "company map path missing", not a hook error.
+
 A `$VAR` command word that can't be CI work does not prompt: `$B/tool ...` (judged by its last path
 part), a `$B` set to a literal earlier in the same command, or `$GH run view 1` (a read whatever it
-holds). Heredoc bodies are data: a shell, `eval`, `xargs`, `ssh` or `source` reading a heredoc that
+holds). A literal `sh -c '...'` / `bash -c "..."` script is classified like any other command, so
+`sh -c 'gh pr list -R $REPO'` does not prompt; it still asks when the script itself is a variable
+(`sh -c "$CMD"`) or starts CI work. Heredoc bodies are data: a shell, `eval`, `xargs`, `ssh` or `source` reading a heredoc that
 mentions glab/gh asks; an interpreter (`python3 - <<EOF`, `node <<EOF` ...) asks only when that body
 can also start a process (`subprocess`, `os.system`, `child_process`, `system(`, backticks ...), so a
 script that writes HTML or docs naming `gh pr create` runs without a prompt.
@@ -398,7 +404,8 @@ applying (sandbox rules, PATH and excludedCommands load at session start).
   `.example`, `.sample`, `.template` excluded; `node_modules` and the other pruned folders skipped) get
   `Read(//<path>)` and `Edit(//<path>)`. Tracked files stay readable (`.env.example`, Expo's committed
   `.env.development`/`.env.production`, `.dev.vars.example`), so `git status`, lint-staged and
-  `expo lint` work. A tracked file that matches the secret list is reported. With this in place a
+  `expo lint` work. Company wildcard denies never match `*.example`, `.env.development` or
+  `.env.production`. A tracked file that matches the secret list is reported. With this in place a
   repository's own `permissions` block can go (see below). `lib/generate.py` writes the same static list.
 - **`--pnpm-locks`: pnpm's process locks.** pnpm 11+ keeps them in `$XDG_RUNTIME_DIR` or `/tmp`
   (`pnpm-store-operation-locks-<uid>`, `pnpm-dir-locks-<uid>`, `pnpm-modules-swaps-<uid>`,
@@ -430,6 +437,30 @@ applying (sandbox rules, PATH and excludedCommands load at session start).
   sessions, so what is copied is what `npm install` generated outside them. If the main checkout has
   no `.husky/_`, run `npm install` there outside Claude sessions.
 
+Round 13, still in `session-fixes.py` (and in `lib/generate.py` for a fresh install):
+
+- **`--scope-guard-globs`: plant-file denies at company folders only.** The baseline used to deny
+  `Edit(//**/.claude/settings*.json)` and `Edit(//**/.envrc)` everywhere. Those rules become sandbox
+  write denies, so `pnpm install` failed with `ERR_PNPM_EPERM` when a dependency shipped
+  `.claude/settings.local.json` (and the same class of failure hits the pnpm store and tmp). The
+  flag replaces the broad globs with per-folder `Edit(...)` rules at company folders, checkouts and
+  worktrees, skipping `node_modules`, the pnpm store and tmp. Claude Code's built-in protected paths
+  for `.idea/` and `.vscode/` (including under `node_modules`, for example `ethereum-bloom-filters`
+  shipping `.idea/*.iml`, or `dockerode` shipping `.vscode/launch.json`) cannot be overridden with
+  `allowWrite`; install those packages outside the session, then lint and test inside.
+- **`--golangci-cache`.** `golangci-lint` defaults to `~/Library/Caches/golangci-lint`, which the
+  sandbox cannot write. Each company session gets `GOLANGCI_LINT_CACHE` at
+  `~/.cache/company-isolation/<co>/golangci-lint`, that folder is created 0700, it is on the company
+  `allowWrite` list, and the company `.envrc` exports the variable. `lib/generate.py` writes the
+  same path.
+- **Public env files stay readable.** Company Read/Edit denies never glob-match `*.example`,
+  `.env.development` or `.env.production`. `--env-templates` no longer adds
+  `Edit(**/.env.development)` or `Edit(**/.env.production)`, and leftover `Read(**/.env.*)` (or
+  Edit/Write, or `//**/`) is stripped. An untracked `.env.production` can still get a per-path deny
+  from `--env-reads`. If `git status` still prints EPERM on `.env.example`, the usual cause is a
+  committed repository `Read(./.env.*)`, which the cleanup PRs remove; that is not a company-settings
+  deny.
+
 ## Repository rules this template cannot change
 
 A repository's committed `.claude/settings.json` loads in every session started in it. Two consequences:
@@ -455,6 +486,8 @@ A repository's committed `.claude/settings.json` loads in every session started 
   files but stops on the sandbox's EPERM, so it fails on the denied `.env`. Lint needs no env values:
   use `EXPO_NO_DOTENV=1 expo lint` in the repository's script. The dry run reports scripts without it.
 
-The baseline `Edit(//**/.claude/settings*.json)` and `.envrc` denies, and the per-repository
-`.husky` denies, work the same way. They are write denies everywhere, so extracting an archive of a repository that contains
-`.claude/settings.json` into the scratchpad fails. Use `git clone` or `git worktree add` instead.
+The per-folder `Edit(.claude/settings*.json)` and `Edit(.envrc)` denies (and the per-repository
+`.husky` denies) work the same way inside those folders. They are write denies there, so extracting
+an archive of a repository that contains `.claude/settings.json` into a company folder fails. Use
+`git clone` or `git worktree add` instead. The rules no longer apply under `node_modules`, the pnpm
+store, or tmp.
