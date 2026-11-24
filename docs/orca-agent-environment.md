@@ -1,6 +1,6 @@
 # Orca agent environment
 
-Short rules for wall sessions. Flags are from Orca 1.4.272. The full current-state decision is in personal-memory at `projects/jarvis/decisions/orca-agent-environment.md`. The env-unblock work and the ops role implementation are not approved yet; do not apply them from this page.
+Short rules for wall sessions. Flags are from Orca 1.4.272 on the Mac (1.4.273 does not change send or `--from`). The full current-state decision is in personal-memory at `projects/jarvis/decisions/orca-agent-environment.md`. The env-unblock work and the ops role implementation are not approved yet; do not apply them from this page.
 
 ## Roles and worktrees
 
@@ -24,6 +24,16 @@ Agents talk with orchestration mail, not by typing into another agent's terminal
 - Receive with `orca orchestration check`. Reply with `orca orchestration reply --id <message_id> --body "..." --json`.
 
 Put a one-line KHQ audit note on the card for every cross-agent message. Never use `orca terminal send` to message an agent.
+
+### Sending from outside a tab
+
+`orca orchestration send` from a plain shell (no live Orca tab) fails with `no_active_sender_terminal`:
+
+> Could not determine the sender terminal for this orchestration command. Pass --from <terminal-handle> or run the command inside a live Orca terminal with ORCA_TERMINAL_HANDLE set.
+
+Usage includes `--from <handle>`. If `--from` is omitted, the CLI uses `ORCA_TERMINAL_HANDLE`, then the implicit active terminal. Empty `--from` is `invalid_argument`. An explicit `--from` is accepted at parse time without a liveness check, including a fabricated handle, so do not invent one. `bot:<name>` is a `--to` recipient, not a `--from` sender. `ORCA_PANE_KEY` remints a stale env handle only inside a live pane.
+
+Pattern: keep one long-lived coordinator terminal per company, confirm it is live with `orca terminal show --terminal term_<uuid>`, and have walls pass that real handle with `--from`. Prefer `--from` over a possibly stale `ORCA_TERMINAL_HANDLE`. These flags are from Orca 1.4.272 on the Mac; 1.4.273 does not change send or `--from`.
 
 ## Unblocking, lifecycle, and workarounds
 
