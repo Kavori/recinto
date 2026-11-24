@@ -921,6 +921,95 @@ chk "round 9 rollback restores settings, launcher, map" test "$(snap)" = "$befor
 chk "round 9 rollback removes the helpers" test -z "$(find "$HOME/.claude/company-bin" -name crisol-sync -o -name branch-upstream 2>/dev/null)"
 rm -rf "$K/links9" "$T/out9" "$MW/.claude" "$MW/src" "$C/repos/backend/core/.claude/skills" "$HO/client/repos/payments/.claude/skills" "$HOME/.claude/skills" "$TPL/fcs.log"
 
+echo "[round 11: secret files in the company settings, pnpm locks, watchman, Crisol artifacts, husky in worktrees]"
+WS="$K/internal/repos/website"; WSR="$PR/acme/internal/repos/website"
+printf 'S=1\n' > "$WS/.env.production"; printf 'S=1\n' > "$WS/.env"; printf 'S=1\n' > "$WS/.dev.vars"; printf 'T=1\n' > "$WS/.env.example"
+printf 'T=1\n' > "$WS/.dev.vars.example"; git -C "$WS" add .dev.vars.example; git -C "$WS" -c user.email=t@t -c user.name=t commit -qm dv --no-verify
+mkdir -p "$K/shop/repos/web/node_modules/x"; printf 'db: x\n' > "$K/shop/repos/web/local.yaml"; printf 'S=1\n' > "$K/shop/repos/web/node_modules/x/.env.staging"
+printf 'S=1\n' > "$K/tools/repos/cli/.env.local"; git -C "$K/tools/repos/cli" add -f .env.local; git -C "$K/tools/repos/cli" -c user.email=t@t -c user.name=t commit -qm envlocal --no-verify
+printf 'S=1\n' > "$C/repos/backend/core/.env.demo"
+printf 'S=1\n' > "$CI/platform/worktrees/sdk/w2/.env.staging"
+jq --arg a "Read(//${PR#/}/acme/old/.env.prod)" --arg b "Edit(//${PR#/}/acme/old/.env.prod)" --arg c "Read(//${PR#/}/acme/keep.txt)" \
+  '.permissions.deny += [$a,$b,$c]' "$KS" > "$T/k" && mv "$T/k" "$KS"
+# husky: hooli payments uses husky 9 (core.hooksPath .husky/_, generated .husky/_ in the main checkout)
+PY="$HO/client/repos/payments"
+mkdir -p "$PY/.husky/_"; printf 'npm test\n' > "$PY/.husky/pre-commit"; printf '*\n' > "$PY/.husky/_/.gitignore"
+printf '#!/usr/bin/env sh\necho husky-h\n' > "$PY/.husky/_/h"; printf '#!/usr/bin/env sh\n. "${0%%/*}/h"\n' > "$PY/.husky/_/pre-commit"; chmod 755 "$PY/.husky/_/h" "$PY/.husky/_/pre-commit"
+git -C "$PY" add .husky/pre-commit; git -C "$PY" -c user.email=t@t -c user.name=t commit -qm husky --no-verify; git -C "$PY" config core.hooksPath .husky/_
+git -C "$PY" worktree add -q "$HO/client/worktrees/h1" -b h1; git -C "$PY" worktree add -q "$HO/client/worktrees/h2" -b h2
+cat > "$FO/wts.json" <<X
+{"ok":true,"result":{"worktrees":[
+ {"path":"$PY","branch":"main","displayName":"payments","isMainWorktree":true},
+ {"path":"$HO/client/worktrees/h2","branch":"h2","displayName":"h2"},
+ {"path":"$K/tools/worktrees/k1","branch":"k1","displayName":"k1"}]}}
+X
+fresh
+O11=(--orca-helper --helper-python "$(command -v python3)" --orca-cli "$FO/orca" --orca-file "$RT"
+     --env-reads --pnpm-locks --pnpm-uid 501 --pnpm-tmp "$T/tmp" --watchman-off --crisol-artifacts)
+before11="$(snap)"
+o11="$(python3 "$S" "${O11[@]}" 2>&1)"
+chk "round 11 dry run writes nothing" sh -c "test '$(snap)' = '$before11' && test ! -e '$T/tmp' && test ! -e '$HOME/.claude/company-bin/acme/watchman'"
+chk "r11 dry run reports the committed repo permission rules with the proposed change" grep -q 'website/.claude/settings.json: 2 permission rule(s). Proposed repository change: drop the permissions block' <<<"$o11"
+chk "r11 dry run warns about a tracked secret-list file" grep -q 'tools/repos/cli/.env.local is tracked in git and matches the secret list' <<<"$o11"
+declare -A sj11; for co in umbrella hooli acme globex initech personal; do sj11[$co]="$(jq '[.permissions[]?[]?|strings|select(test("state.json"))]|length' "$(jq -r ".companies.$co.settings" "$MAP")")"; done
+o11="$(APPLY=1 python3 "$S" "${O11[@]}" 2>&1)"
+ts11="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o11")"
+chk "round 11 apply prints rollback ts" test -n "$ts11"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: static secret Read and Edit denies (18)" test "$(jq '[.permissions.deny[]|select(.=="Read(**/.env)" or .=="Edit(**/.env)" or .=="Read(**/.env.local)" or .=="Edit(**/.env.local)" or .=="Read(**/.env.*.local)" or .=="Edit(**/.env.*.local)" or .=="Read(**/.dev.vars)" or .=="Edit(**/.dev.vars)" or .=="Read(**/.dev.vars.local)" or .=="Edit(**/.dev.vars.local)" or .=="Read(**/.env.keys)" or .=="Edit(**/.env.keys)" or .=="Read(**/firebase-adminsdk-*.json)" or .=="Edit(**/firebase-adminsdk-*.json)" or .=="Read(**/serviceAccount*.json)" or .=="Edit(**/serviceAccount*.json)" or .=="Read(**/AuthKey_*.p8)" or .=="Edit(**/AuthKey_*.p8)")]|length' "$f")" = 18
+  chk "$co: no wildcard Read on .env.* (tracked env files readable)" test "$(jq '[.permissions.deny[]|select(test("^Read\\(.*\\.env(\\.\\*|\\*)\\)$"))]|length' "$f")" = 0
+  chk "$co: Crisol artifact Edit allows" test "$(jq '[.permissions.allow[]?|select(.=="Edit(**/docs/ai/features/**)" or .=="Edit(**/docs/ai/records/**)" or .=="Edit(**/docs/ai/debt/**)" or .=="Edit(**/docs/ai/lessons-index.md)")]|length' "$f")" = 4
+  chk "$co: no state.json rule added" test "$(jq '[.permissions[]?[]?|strings|select(test("state.json"))]|length' "$f")" = "${sj11[$co]}"
+  h="$HOME/.claude/company-bin/$co/watchman"
+  chk "$co: watchman stub, mode 555" test "$(stat -c %a "$h" 2>/dev/null || stat -f %Lp "$h")" = 555
+  chk "$co: company-bin write denied (sandbox and Edit)" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/.claude/company-bin")), (.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)"))]|length')" = 2
+  chk "$co: watchman state folder not opened" test "$(cfg "$f" '[.sandbox.filesystem.allowWrite[]?|select(test("watchman"))]|length')" = 0
+done
+chk "acme: untracked .env.production denied by path (Read and Edit)" test "$(jq --arg a "Read(//${WSR#/}/.env.production)" --arg b "Edit(//${WSR#/}/.env.production)" '[.permissions.deny[]|select(.==$a or .==$b)]|length' "$KS")" = 2
+chk "acme: untracked local.yaml denied by path" test "$(jq --arg a "Read(//${PR#/}/acme/shop/repos/web/local.yaml)" '[.permissions.deny[]|select(.==$a)]|length' "$KS")" = 1
+chk "acme: tracked .env.development, .dev.vars.example and template .env.example get no rule" test "$(jq '[.permissions.deny[]|select(test("website/\\.(env\\.development|dev\\.vars\\.example|env\\.example)\\)$"))]|length' "$KS")" = 0
+chk "acme: .env and .dev.vars covered by the static list, no per-path rule" test "$(jq '[.permissions.deny[]|select(test("website/\\.(env|dev\\.vars)\\)$"))]|length' "$KS")" = 0
+chk "acme: node_modules not scanned" test "$(jq '[.permissions.deny[]|select(test("node_modules"))]|length' "$KS")" = 0
+chk "acme: nested globex file not in acme" test "$(jq '[.permissions.deny[]|select(test("env\\.demo"))]|length' "$KS")" = 0
+chk "globex: its own untracked .env.demo denied" test "$(jq --arg a "Read(//${PR#/}/acme/globex/repos/backend/core/.env.demo)" '[.permissions.deny[]|select(.==$a)]|length' "$CRS")" = 1
+chk "umbrella: untracked file in a linked worktree denied" test "$(jq --arg a "Read(//${PR#/}/umbrella/platform/worktrees/sdk/w2/.env.staging)" '[.permissions.deny[]|select(.==$a)]|length' "$CS")" = 1
+chk "acme: stale per-file secret rules removed, other absolute rules kept" test "$(jq --arg c "Read(//${PR#/}/acme/keep.txt)" '[(.permissions.deny[]|select(test("old/\\.env\\.prod"))|1), (.permissions.deny[]|select(.==$c)|10)]|add' "$KS")" = 10
+chk "user: pnpm lock folders writable, exactly four" test "$(cfg "$U" "[.sandbox.filesystem.allowWrite[]|select(startswith(\"$T/tmp/\"))]")" = "[\"$T/tmp/pnpm-store-operation-locks-501\",\"$T/tmp/pnpm-dir-locks-501\",\"$T/tmp/pnpm-modules-swaps-501\",\"$T/tmp/pnpm-verify-deps-install-locks-501\"]"
+chk "user: no /tmp-wide write" test "$(cfg "$U" '[.sandbox.filesystem.allowWrite[]|select(.=="/tmp" or .=="/private/tmp")]|length')" = 0
+chk "pnpm lock folders created 0700" test "$(stat -c %a "$T/tmp/pnpm-store-operation-locks-501" 2>/dev/null || stat -f %Lp "$T/tmp/pnpm-store-operation-locks-501")" = 700
+chk "real pnpm lock folder names (pnpm/crates store_lock.rs, dir_lock.rs, modules_swap_lock.rs, verify_deps.rs)" grep -q '"pnpm-store-operation-locks", "pnpm-dir-locks", "pnpm-modules-swaps", "pnpm-verify-deps-install-locks"' "$S"
+chk "watchman stub exits 1 with the reason" sh -c "! '$HOME/.claude/company-bin/acme/watchman' --no-pretty get-sockname 2>/dev/null && '$HOME/.claude/company-bin/acme/watchman' 2>&1 | grep -q 'off in company Claude sessions'"
+chk "acme session PATH finds the watchman stub first" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude\" | grep -q '^PATH=$HOME/.claude/company-bin/acme:'"
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create: husky hooks copied into the new worktree" sh -c "grep -q 'husky: copied 3 file(s)' <<'Y' && test -x '$HO/client/worktrees/h1/.husky/_/h' && test -x '$HO/client/worktrees/h1/.husky/_/pre-commit' && cmp -s '$PY/.husky/_/h' '$HO/client/worktrees/h1/.husky/_/h'
+$o
+Y"
+chk "r11 create: git config untouched (only core.hooksPath from before)" test "$(git -C "$HO/client/worktrees/h1" config --show-origin --get-all core.hooksPath | wc -l | tr -d ' ')" = 1
+chk "r11 hook runs from the worktree" sh -c "cd '$HO/client/worktrees/h1' && sh .husky/_/pre-commit | grep -q husky-h"
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create again: existing .husky/_ not overwritten" grep -q 'already present' <<<"$o"
+fresh; o="$(osi hooks client/worktrees/h2 2>&1)"
+chk "r11 hooks WORKTREE: copies into an existing worktree" sh -c "grep -q 'husky: copied 3 file(s)' <<'Y' && test -x '$HO/client/worktrees/h2/.husky/_/h'
+$o
+Y"
+chk "r11 hooks WORKTREE: other company's worktree refused" sh -c "cd '$HO' && ! CLAUDE_COMPANY=hooli '$HI' hooks '$K/tools/worktrees/k1' >/dev/null 2>&1"
+chk "r11 hooks WORKTREE: not an Orca worktree refused" sh -c "cd '$HO' && ! CLAUDE_COMPANY=hooli '$HI' hooks client/worktrees/feat-a >/dev/null 2>&1"
+rm -rf "$HO/client/worktrees/h1/.husky/_"; ln -s "$HOME/elsewhere" "$HO/client/worktrees/h1/.husky/_"
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create: symlinked .husky/_ target left alone" sh -c "test -z \"\$(ls -A '$HOME/elsewhere')\""
+rm -f "$HO/client/worktrees/h1/.husky/_"; git -C "$PY" config --unset core.hooksPath
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create: repo without husky hooksPath: nothing copied" sh -c "! grep -q husky <<'Y' && test ! -e '$HO/client/worktrees/h1/.husky/_'
+$o
+Y"
+o11b="$(APPLY=1 python3 "$S" "${O11[@]}" 2>&1)"
+chk "round 11 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o11b"
+APPLY=1 python3 "$S" rollback "$ts11" >/dev/null 2>&1
+chk "round 11 rollback restores settings, launcher, map" test "$(snap)" = "$before11"
+chk "round 11 rollback removes the stubs and helpers" test -z "$(find "$HOME/.claude/company-bin" -name watchman -o -name orca-session 2>/dev/null)"
+git -C "$PY" worktree remove --force "$HO/client/worktrees/h1"; git -C "$PY" worktree remove --force "$HO/client/worktrees/h2"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

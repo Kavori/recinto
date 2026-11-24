@@ -118,6 +118,34 @@ What it does (each part is idempotent; a second run reports 0 changes):
      unreadable (git status/diff then print "Operation not permitted" and lint-staged, the husky
      pre-commit, fails) and expo lint scripts without EXPO_NO_DOTENV=1 (@expo/env stops on EPERM
      for the denied .env), each with the proposed repository change. Repositories are not edited.
+  21. --env-reads (round 11): the secret-file denies move from the repositories into every company's
+     settings, so a repository's committed Read(./.env.*) can be removed. Read and Edit denies for the
+     names that are never committed (SECRET_FILES: .env, .env.local, .env.*.local, .dev.vars,
+     .dev.vars.local, .env.keys, firebase-adminsdk-*.json, serviceAccount*.json, AuthKey_*.p8), and
+     for each untracked secret-looking file found in a checkout or worktree (.env.<x>, .dev.vars.<x>,
+     local.yaml/yml; not .example/.sample/.template ...): Read(//<path>) and Edit(//<path>). Tracked
+     files (.env.example, Expo's public .env.development/.env.production, .dev.vars.example) stay
+     readable, so git status, lint-staged and expo lint work. A tracked file that matches the secret
+     list is reported. Stale per-file rules are removed. Re-run after adding a secret file elsewhere.
+     Committed repository permission rules are reported with the proposed change (repos unchanged).
+  22. --pnpm-locks: pnpm 11+ keeps its process locks in $XDG_RUNTIME_DIR or /tmp
+     (pnpm-store-operation-locks-<uid>, pnpm-dir-locks-<uid>, pnpm-modules-swaps-<uid>,
+     pnpm-verify-deps-install-locks-<uid>); the sandbox can't write /tmp, so install, lint, test and
+     typecheck stopped on ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK. The user allowWrite gets exactly those
+     four folders (/tmp and /private/tmp spellings), created 0700 on apply. The store itself
+     (~/Library/pnpm) was already writable. Files a package ships under .vscode/, .idea/ or
+     .claude/settings*.json stay a built-in sandbox deny (install those packages outside the session).
+  23. --watchman-off: a `watchman` stub in every company's company-bin (first on the session PATH) that
+     exits 1, so jest and metro use their own crawler instead of stopping on the sandbox's fchmod EPERM
+     in watchman's state folder. The state folder is not opened: a watchman daemon runs outside the
+     sandbox and its triggers run commands there.
+  24. --crisol-artifacts: Edit allow rules for Crisol's own artifact folders (docs/ai/features/**,
+     docs/ai/records/**, docs/ai/debt/**, docs/ai/lessons-index.md), so background subagents (analyzer,
+     curator) can write analysis-N.md and lessons.md without a prompt they can't show. state.json and
+     evidence stay with Crisol's guard hook; .claude/skills stays a built-in protected path.
+  25. orca-session (with --orca-helper): `create` copies the main checkout's generated .husky/_ into the
+     new worktree when core.hooksPath is .husky/_ (or .husky), so hooks run in worktrees without husky
+     writing the locked .git/config; `hooks WORKTREE` does the same for an existing worktree.
 
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
@@ -176,6 +204,20 @@ HUSKY_ALL = "Edit(//**/.husky/**)"
 ENV_DENY = [f"Edit(**/{n})" for n in (".env", ".env.local", ".env.*.local", ".env.production", ".env.prod",
                                       ".env.development", ".env.dev", ".env.staging", ".env.stage", ".env.test",
                                       ".env.qa", ".env.preview", ".env.ci", ".env.keys", ".env.vault")]
+SECRET_FILES = (".env", ".env.local", ".env.*.local", ".dev.vars", ".dev.vars.local", ".env.keys",
+                "firebase-adminsdk-*.json", "serviceAccount*.json", "AuthKey_*.p8")
+SECRET_DENY = [f"{t}(**/{n})" for n in SECRET_FILES for t in ("Read", "Edit")]
+TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".tmpl", ".dist", ".defaults", ".schema")
+PNPM_LOCK_DIRS = ("pnpm-store-operation-locks", "pnpm-dir-locks", "pnpm-modules-swaps", "pnpm-verify-deps-install-locks")
+CRISOL_ALLOW = ["Edit(**/docs/ai/features/**)", "Edit(**/docs/ai/records/**)", "Edit(**/docs/ai/debt/**)",
+                "Edit(**/docs/ai/lessons-index.md)"]
+WATCHMAN_STUB = """#!/bin/sh
+# company sessions (session-fixes --watchman-off): watchman is off. The sandbox blocks its state folder
+# (fchmod EPERM), and a watchman daemon runs outside the sandbox. jest and metro fall back to their own
+# crawler when this exits non-zero. Outside Claude sessions the real watchman is used.
+echo "watchman: off in company Claude sessions (sandbox); jest and metro use their own crawler (jest --no-watchman)" >&2
+exit 1
+"""
 ISOLATION_EXPORTS = ("CLAUDE_COMPANY_SETTINGS", "GH_CONFIG_DIR", "GLAB_CONFIG_DIR")
 NESTED_ENVRC_HEAD = "# company isolation (session-fixes): exports of the company .envrc, which this .envrc shadows\n"
 GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only in sessions, so new branches record no\n"
@@ -184,6 +226,10 @@ GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only i
                       "  local gd=\"${GIT_CONFIG_COUNT:-0}\"\n"
                       "  local -x GIT_CONFIG_COUNT=$((gd + 2)) \"GIT_CONFIG_KEY_$gd=branch.autoSetupMerge\" \"GIT_CONFIG_VALUE_$gd=false\" \\\n"
                       "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
+
+
+def pnpm_lock_paths(uid, tmp=None):
+    return [f"{t}/{n}-{uid}" for n in PNPM_LOCK_DIRS for t in ((tmp,) if tmp else ("/tmp", "/private/tmp"))]
 
 
 def helper_path(bin_root, co, name="orca-session"):
@@ -234,6 +280,44 @@ def env_wild(rule):
     """True for an Edit/Write/Read rule on every .env.<x> file (.env.* or .env*)."""
     import re
     return bool(re.fullmatch(r"(Edit|Write)\((?:\./|\*\*/|/)?\.env(\.\*|\*)\)", rule))
+
+
+def secret_static(name):
+    import fnmatch
+    return any(fnmatch.fnmatchcase(name, n) for n in SECRET_FILES)
+
+
+def secret_candidate(name):
+    """an untracked file with this name is treated as a secret (beyond SECRET_FILES)."""
+    if name.endswith(TEMPLATE_SUFFIXES) or secret_static(name):
+        return False
+    return name.startswith(".env.") or name.startswith(".dev.vars.") or name in ("local.yaml", "local.yml")
+
+
+def secret_scan(top, skip, depth=4):
+    """(untracked secret candidates, tracked files that match SECRET_FILES) in one checkout."""
+    found = []
+    base = top.rstrip("/").count("/")
+    for d, subs, files in os.walk(top):
+        if any(inside(d, x) for x in skip):
+            subs[:] = []
+            continue
+        subs[:] = [x for x in subs if x not in PRUNE and x != ".git" and not os.path.islink(os.path.join(d, x))
+                   and not os.path.exists(os.path.join(d, x, ".git")) and d.count("/") - base < depth]
+        found += [os.path.join(d, f) for f in files
+                  if (secret_static(f) or secret_candidate(f)) and not os.path.islink(os.path.join(d, f))]
+    if not found:
+        return [], []
+    try:
+        tr = subprocess.run(["git", "-C", top, "ls-files", "-z", "--"] + [os.path.relpath(f, top) for f in found],
+                            capture_output=True, text=True, timeout=20,
+                            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout
+    except (OSError, subprocess.SubprocessError):
+        tr = ""
+    tracked = {os.path.join(top, x) for x in tr.split("\0") if x}
+    cand = sorted(f for f in found if f not in tracked and secret_candidate(os.path.basename(f)))
+    bad = sorted(f for f in found if f in tracked and secret_static(os.path.basename(f)))
+    return cand, bad
 
 
 def husky_rule(p, pattern=False):
@@ -426,6 +510,12 @@ def main():
     ap.add_argument("--husky-scope", action="store_true", help=".husky deny on repository roots only (not node_modules)")
     ap.add_argument("--env-templates", action="store_true", help="explicit secret env denies; .env.example and templates editable")
     ap.add_argument("--nested-envrc", action="store_true", help="add the isolation exports to .envrc files that shadow the company one")
+    ap.add_argument("--env-reads", action="store_true", help="secret-file Read/Edit denies in every company (repo .env.* rules can go)")
+    ap.add_argument("--pnpm-locks", action="store_true", help="allow writes to pnpm's /tmp lock folders only")
+    ap.add_argument("--pnpm-uid", type=int, default=os.getuid(), help=argparse.SUPPRESS)
+    ap.add_argument("--pnpm-tmp", help=argparse.SUPPRESS)   # tests: one temp folder instead of /tmp and /private/tmp
+    ap.add_argument("--watchman-off", action="store_true", help="watchman stub on the session PATH (jest/metro crawl without it)")
+    ap.add_argument("--crisol-artifacts", action="store_true", help="Edit allow for Crisol's docs/ai artifact folders")
     ap.add_argument("--crisol-helpers", action="store_true", help="install crisol-sync and branch-upstream for every company")
     ap.add_argument("--crisol-templates", default=os.path.join(HOME, ".claude/skills/crisol-bootstrap/templates"))
     ap.add_argument("--git-bin", default="/usr/bin/git")
@@ -552,6 +642,12 @@ def main():
         if a.husky_scope and HUSKY_ALL in (perms.get("deny") or []):
             perms["deny"] = [x for x in perms["deny"] if x != HUSKY_ALL]
             husky_report.append(f"  user: removed {HUSKY_ALL} (it also matched node_modules/**/.husky)")
+        if a.pnpm_locks:
+            ufs = nu.setdefault("sandbox", {}).setdefault("filesystem", {})
+            ufs["allowWrite"] = addu(ufs.get("allowWrite"), pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp))
+            for x in ufs.get("denyWrite") or []:
+                if exp(x).rstrip("/") in ("/tmp", "/private/tmp"):
+                    warn.append(f"user denyWrite {x} covers the pnpm lock folders; denyWrite wins")
         if not a.no_merge_deny:
             perms["deny"] = addu(perms.get("deny"), MERGE_DENY)
             if "allow" in perms:
@@ -682,9 +778,48 @@ def main():
         if not a.no_gh_dir:
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["allowWrite"] = addu(fs.get("allowWrite"), [tilde(os.path.join(a.gh_dir_root, co))])
-        if a.company_bin:
+        if a.company_bin or a.watchman_off:
             pm = ns.setdefault("permissions", {})
             pm["deny"] = addu(pm.get("deny"), [f"Edit({tilde(a.bin_root)}/**)"])
+        if a.watchman_off:
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), [tilde(a.bin_root)])
+        if a.env_reads:
+            import re
+            pm = ns.setdefault("permissions", {})
+            skip_s = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            want, seen = [], set()
+            for g in find_git_dirs(roots[co], skip_s):
+                top, wts = checkouts(g)
+                for d in [top] + wts:
+                    rd = os.path.realpath(d)
+                    if rd in seen or not any(inside(rd, r2) for r2 in roots[co]) or any(inside(rd, x) for x in skip_s):
+                        continue
+                    seen.add(rd)
+                    cand, bad = secret_scan(rd, skip_s)
+                    for f in cand:
+                        want += [f"Read(//{f.lstrip('/')})", f"Edit(//{f.lstrip('/')})"]
+                    for f in bad:
+                        warn.append(f"{co}: {tilde(f)} is tracked in git and matches the secret list: sessions can't read it, "
+                                    "so git status prints 'Operation not permitted' for it. Untrack it (it is in git history)")
+            old = pm.get("deny") or []
+            stale = []
+            for x in old:
+                m = re.fullmatch(r"(?:Read|Edit)\(//(.+)\)", x)
+                if m and secret_candidate(os.path.basename(m.group(1))) and any(inside("/" + m.group(1), r2) for r2 in roots[co]) \
+                        and x not in want:
+                    stale.append(x)
+            pm["deny"] = addu([x for x in old if x not in stale], SECRET_DENY + want)
+            secret_report.append(f"  {co}: {len(seen)} checkout(s), {len(want) // 2} untracked secret file(s) denied by path"
+                                 + (f", {len(stale)} stale rule(s) removed" if stale else ""))
+            for i in range(0, len(want), 2):
+                secret_report.append(f"    {tilde('/' + want[i][7:-1])}")
+        if a.crisol_artifacts:
+            pm = ns.setdefault("permissions", {})
+            pm["allow"] = addu(pm.get("allow"), CRISOL_ALLOW)
+            for x in pm.get("deny") or []:
+                if "docs/ai" in x and "state.json" not in x:
+                    warn.append(f"{co}: deny rule {x} overrides the Crisol artifact allow rules")
         if a.orca_runtime_read:
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["allowRead"] = addu(fs.get("allowRead"), [a.orca_file])
@@ -843,6 +978,14 @@ def main():
                         bins.setdefault(co, []).append(f)
                         plan.stage(os.path.join(a.bin_root, co, f), open(os.path.join(src, f)).read(), 0o755)
 
+    watchman_stubs = []
+    if a.watchman_off:
+        for co in sel:
+            if os.path.isfile(exp(comps[co].get("settings", ""))):
+                h = helper_path(a.bin_root, co, "watchman")
+                plan.stage(h, WATCHMAN_STUB, 0o555)
+                watchman_stubs.append((co, h))
+
     # ---- Orca helper -------------------------------------------------------------------------
     helpers = []
     if a.orca_helper:
@@ -986,7 +1129,8 @@ def main():
                     envrc_report.append(f"  {co}: {tilde(ef)} shadows the company .envrc; adds {', '.join(l.split('=', 1)[0][7:] for l in miss)}")
 
     # ---- launcher --------------------------------------------------------------------------
-    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git:
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git \
+            or a.watchman_off:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -1011,7 +1155,7 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
-            if (a.company_bin or a.orca_helper or a.crisol_helpers) and "company-bin/$co" not in t:
+            if (a.company_bin or a.orca_helper or a.crisol_helpers or a.watchman_off) and "company-bin/$co" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
@@ -1141,6 +1285,42 @@ def main():
                             " Edit/Write denies); tracked files are in git history anyway")
     else:
         say("  not changed (no --env-templates)")
+    say("[secret files (round 11)]")
+    if a.env_reads:
+        say(f"  every company: Read and Edit {', '.join(SECRET_FILES)} (any depth); tracked env files stay readable")
+        for l in secret_report:
+            say(l)
+        for co in sel:
+            skip_r = [r2 for o, rs in roots.items() if o != co for r2 in rs if any(inside(r2, x) and r2 != x for x in roots[co])]
+            for f in repo_settings_files(roots[co], skip_r):
+                if not f.endswith("/.claude/settings.json"):
+                    continue
+                try:
+                    pr = load(f).get("permissions") or {}
+                except (ValueError, OSError):
+                    continue
+                n = sum(len(pr.get(k) or []) for k in ("allow", "deny", "ask"))
+                if n or "defaultMode" in pr:
+                    say(f"  {co}: committed {tilde(f)}: {n} permission rule(s){', defaultMode ' + str(pr.get('defaultMode')) if 'defaultMode' in pr else ''}."
+                        " Proposed repository change: drop the permissions block (the company settings carry the secret"
+                        " denies, merge denies and git rules)")
+    else:
+        say("  not changed (no --env-reads)")
+    say("[pnpm lock folders]")
+    if a.pnpm_locks:
+        say(f"  user allowWrite: {', '.join(pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp))}")
+    else:
+        say("  not changed (no --pnpm-locks)")
+    say("[watchman]")
+    for co, h in watchman_stubs:
+        say(f"  {co}: {tilde(h)} (stub, exits 1; jest/metro crawl without watchman)")
+    if not watchman_stubs:
+        say("  not changed (no --watchman-off)")
+    say("[crisol artifacts]")
+    if a.crisol_artifacts:
+        say(f"  every company allows: {', '.join(CRISOL_ALLOW)}")
+    else:
+        say("  not changed (no --crisol-artifacts)")
     say("[nested .envrc]")
     if a.nested_envrc:
         for l in envrc_report or ["  none found"]:
@@ -1171,6 +1351,14 @@ def main():
             os.makedirs(a.manifest_dir, exist_ok=True)
             with open(os.path.join(a.manifest_dir, f"{ts}.json"), "w") as f:
                 f.write(dump(plan.manifest))
+            if a.pnpm_locks:
+                for d in pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp):
+                    if d.startswith("/private/") and os.path.exists(d[8:]):
+                        continue
+                    try:
+                        os.makedirs(d, mode=0o700, exist_ok=True)
+                    except OSError:
+                        pass
             for ef in envrcs:
                 if shutil.which("direnv"):
                     r = subprocess.run(["direnv", "allow", ef], capture_output=True, text=True)
@@ -1208,6 +1396,7 @@ def repo_settings_files(roots_, skip):
 plan_extra, pending, fixes_report, mirror_report, gh_log_report = {}, {}, [], [], []
 wt_report, wt_dropped = [], []
 husky_report, env_report, envrc_report = [], [], []
+secret_report = []
 
 if __name__ == "__main__":
     main()

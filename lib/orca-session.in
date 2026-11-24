@@ -7,6 +7,13 @@
                                                                when a brief is given)
   orca-session open WORKTREE [--brief TEXT | --brief-file FILE]
                                                                Claude session in an existing worktree
+  orca-session hooks WORKTREE                                  copy the main checkout's husky hooks
+                                                               (.husky/_) into an existing worktree
+
+create also copies .husky/_ into the new worktree when the repository uses husky (core.hooksPath
+.husky/_ or .husky): husky's own install can't run in a session because .git/config is read-only,
+so fresh worktrees had no pre-commit hook. Only regular files of the main checkout's .husky/_ are
+copied (sessions can't change that folder), nothing is overwritten, git config is never written.
 
 REPO is the folder of a git repository registered in Orca, WORKTREE the folder of one of its
 worktrees; both must be inside this company's folders (symlinks are resolved first). A brief file
@@ -16,7 +23,7 @@ command, flag or company.
 Run it by its full path (@SELF@): only that exact command runs outside the sandbox (to reach the
 Orca runtime), and Claude asks before every run. The Orca auth token is never printed or passed on.
 """
-import json, os, pwd, re, subprocess, sys
+import json, os, pwd, re, stat, subprocess, sys
 
 COMPANY = "@COMPANY@"
 MAP = "@MAP@"
@@ -188,6 +195,86 @@ def own_worktrees(roots, repo_path=None):
     return [w for w in wts if isinstance(w.get("path"), str) and owner(real_loose(w["path"]), roots) == COMPANY]
 
 
+def hooks_path(main):
+    """core.hooksPath of a main checkout's .git/config (read only, no includes), or None."""
+    try:
+        with open(os.path.join(main, ".git", "config"), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    sec, val = "", None
+    for l in lines:
+        t = l.strip()
+        m = re.match(r"^\[\s*([A-Za-z0-9.-]+)\s*(\"[^\"]*\")?\s*\]", t)
+        if m:
+            sec = m.group(1).lower() + (" " + m.group(2) if m.group(2) else "")
+            t = t[m.end():].strip()
+        if sec == "core":
+            m = re.match(r"^hookspath\s*=\s*(.*)$", t, re.I)
+            if m:
+                val = m.group(1).strip().strip('"')
+    return val
+
+
+def main_of(wt):
+    """main checkout of a linked worktree (its .git file points into <main>/.git/worktrees/<n>), or None."""
+    g = os.path.join(wt, ".git")
+    if os.path.islink(g) or not os.path.isfile(g):
+        return None
+    try:
+        with open(g) as f:
+            t = f.read(4096).strip()
+    except OSError:
+        return None
+    if not t.startswith("gitdir:"):
+        return None
+    gd = t[7:].strip()
+    gd = os.path.realpath(gd if os.path.isabs(gd) else os.path.join(wt, gd))
+    parent = os.path.dirname(gd)
+    if os.path.basename(parent) != "worktrees" or os.path.basename(os.path.dirname(parent)) != ".git":
+        return None
+    return os.path.dirname(os.path.dirname(parent))
+
+
+def husky_copy(main, wt):
+    """copy <main>/.husky/_ into <wt>/.husky/_ when the repository uses husky. Returns a message."""
+    hp = hooks_path(main)
+    if hp is None or hp.rstrip("/") not in (".husky/_", ".husky"):
+        return None
+    src, wh = os.path.join(main, ".husky", "_"), os.path.join(wt, ".husky")
+    for x in (os.path.join(main, ".husky"), src):
+        if os.path.islink(x):
+            return f"husky: {x} is a symlink; hooks not copied"
+    if not os.path.isdir(src):
+        return (f"husky: {main} has core.hooksPath={hp} but no .husky/_ (run npm install there outside Claude "
+                "sessions); hooks in the worktree are not active")
+    if os.path.islink(wh) or not os.path.isdir(wh):
+        return None
+    dst = os.path.join(wh, "_")
+    if os.path.lexists(dst):
+        return f"husky: {dst} already present"
+    files = []
+    for n in sorted(os.listdir(src)):
+        st = os.lstat(os.path.join(src, n))
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > 256 * 1024 or len(files) >= 64:
+            return f"husky: {src} holds unexpected files; hooks not copied"
+        with open(os.path.join(src, n), "rb") as f:
+            files.append((n, f.read(), st.st_mode & 0o755))
+    if os.path.realpath(wh) != os.path.join(os.path.realpath(wt), ".husky"):
+        return f"husky: {wh} resolves outside the worktree; hooks not copied"
+    os.mkdir(dst, 0o755)
+    if os.path.islink(dst) or os.path.realpath(dst) != os.path.join(os.path.realpath(wt), ".husky", "_"):
+        return f"husky: {dst} changed while copying; hooks not copied"
+    for n, data, mode in files:
+        fd = os.open(os.path.join(dst, n), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(os.path.join(dst, n), mode)
+    return f"husky: copied {len(files)} file(s) of {src} to {dst} (core.hooksPath={hp})"
+
+
 def show(obj):
     keep = ("path", "branch", "displayName", "orcaSessionId", "terminalHandle", "terminal", "worktreeId", "outcome", "state")
     found = {}
@@ -225,7 +312,7 @@ def main():
         die(f"cannot read the Orca runtime file, so this ran inside the sandbox. Run it by its full path, {SELF}, "
             "as the whole Bash command, in its own Bash call: only that runs outside the sandbox. "
             "`cd DIR && ...`, `;`, pipes, redirects (2>&1 too), env prefixes and $(...) keep it sandboxed. "
-            "Pass folders as arguments instead of cd (list REPO, create REPO NAME, open WORKTREE). "
+            "Pass folders as arguments instead of cd (list REPO, create REPO NAME, open WORKTREE, hooks WORKTREE). "
             "If you did run it alone, Orca is not running, or this session started before the helper was installed: "
             "Claude Code reads its sandbox exceptions only when a session starts, so start a new session.")
     roots = load_roots()
@@ -265,6 +352,21 @@ def main():
         bad = [p for p in paths if owner(real_loose(p), roots) != COMPANY]
         if bad:
             die(f"WARNING: Orca reported a path outside {COMPANY}'s folders: {bad[0]}", 1)
+        for p in dict.fromkeys(real_loose(p) for p in paths):
+            if os.path.isdir(p) and main_of(p) == real_loose(repo["path"]):
+                msg = husky_copy(main_of(p), p)
+                if msg:
+                    print(red(msg))
+    elif cmd == "hooks":
+        pos, _ = parse(rest, (1,), set())
+        wp = own(absp(pos[0]), roots, "worktree")
+        if not [w for w in own_worktrees(roots) if real_loose(w["path"]) == wp]:
+            die(f"{wp} is not an Orca worktree (see: {SELF} list)")
+        m = main_of(wp)
+        if not m:
+            die(f"{wp} is not a linked worktree (its .git file does not point into a main checkout)")
+        own(m, roots, "main checkout")
+        print(red(husky_copy(m, wp) or f"husky: {m} does not use husky hooks (core.hooksPath), or this branch has no .husky"))
     elif cmd == "open":
         pos, opts = parse(rest, (1,), {"brief", "brief-file"})
         wp = own(absp(pos[0]), roots, "worktree")
@@ -277,7 +379,7 @@ def main():
             args.append(f"--prompt={t}")
         show(orca(args, timeout=300))
     else:
-        die(f"'{cmd}' is not supported (only list, create, open)")
+        die(f"'{cmd}' is not supported (only list, create, open, hooks)")
 
 
 def _items(o, depth=0):

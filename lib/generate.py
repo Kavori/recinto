@@ -51,6 +51,12 @@ GUARD_EDIT_DENY = ["//**/.claude/settings*.json", "//**/.envrc",
                    "~/.claude/hooks/**", "~/.claude/settings.json"]
 # .husky (git hooks run outside the sandbox) is denied per company at repository roots only:
 # a deny on //**/.husky/** also matched node_modules/**/.husky, so package installs failed.
+# Secret files every company denies to Read and Edit, at any depth, so repositories need no env rules of
+# their own. Only names that are never committed: tracked env files (.env.example, Expo's public
+# .env.development / .env.production, .dev.vars.example) must stay readable, or git status, lint-staged
+# and expo lint fail with "Operation not permitted". Same list as session-fixes.py --env-reads.
+SECRET_FILES = (".env", ".env.local", ".env.*.local", ".dev.vars", ".dev.vars.local", ".env.keys",
+                "firebase-adminsdk-*.json", "serviceAccount*.json", "AuthKey_*.p8")
 # Tools of shared MCP servers that run arbitrary code or read any host file. MCP servers run
 # outside the sandbox, so these would bypass every filesystem rule. Extend per server with
 # "deny_tools" in shared_mcp_servers.
@@ -414,6 +420,7 @@ def company_settings(c, cfg, home, scan):
     perms_deny += [f"Bash({t} *)" for t in c["denied_tools"]]
     perms_deny += mcp_denies(c, cfg)
     perms_deny += GIT_EDIT_DENY
+    perms_deny += [f"{t}(**/{n})" for n in SECRET_FILES for t in ("Read", "Edit")]
     perms_deny += husky_denies(c, cfg, home, scan)
     fs = {"allowRead": [f"{ENV_DIR}/{co}"] + all_paths(c)}
     if child:
