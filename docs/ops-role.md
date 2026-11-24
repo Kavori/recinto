@@ -12,6 +12,18 @@ APPLY=1 python3 scripts/session-fixes.py --ops-role --ops-config ops/ops-config.
 APPLY=1 python3 scripts/session-fixes.py rollback <ts>
 ```
 
+Ops role only (no other round): every `--no-*` flag turns off the default pieces (merge denies,
+ci-guard hook and map, git write rules incl. config.worktree, git include, gh dirs, Edit/Write
+conversion and mirrored repo denies such as `Edit(**/.env.*)`, preamble gate); the opt-in rounds
+(`--env-templates`, `--env-reads`, `--scope-guard-globs`, `--golangci-cache`, ...) are simply not
+passed. Only the ops files and the listed companies' settings change (tested in
+`tests/test-session-fixes.sh`, "narrowed install"):
+
+```sh
+NO="--no-merge-deny --no-ci-hook --no-git-write --no-git-include --no-gh-dir --no-edit-deny --no-preamble-gate"
+python3 scripts/session-fixes.py $NO --company cryptospace --company cincel --ops-role --ops-config ops/ops-config.json
+```
+
 Per company listed in the config it writes:
 
 | File | Mode | What |

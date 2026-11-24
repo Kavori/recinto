@@ -1310,7 +1310,7 @@ APPLY=1 python3 "$S" rollback "$ts14" >/dev/null 2>&1
 chk "round 14 rollback restores settings" test "$(snap)" = "$before14"
 chk "round 14 rollback removes helper" test ! -e "$H14"
 
-echo "[ops role (round 13)]"
+echo "[ops role (round 15)]"
 EG="$HOME/.company-env/globex"; mkdir -p "$EG" "$HOME/.company-env/personal"
 for n in kubeconfig aws-credentials gitlab-token kubeconfig-readonly; do printf 'x\n' > "$EG/$n"; done
 printf '[profile personal-ro]\nsso_role_name = ReadOnlyAccess\nregion = eu-west-1\n[profile personal-admin]\nsso_role_name = AdministratorAccess\n' > "$HOME/.company-env/personal/aws-config-readonly"
@@ -1385,6 +1385,29 @@ APPLY=1 python3 "$S" rollback "$tso" >/dev/null 2>&1
 chk "ops rollback restores the settings" test "$(snap)" = "$beforeo"
 chk "ops rollback removes ops-claude and the ops settings" sh -c "test ! -e '$OB/globex/ops-claude' && test ! -e '$GO'"
 printf '#!/bin/sh\nenv | grep -E "^(GIT_CONFIG_(COUNT|KEY_|VALUE_)|CLAUDE_COMPANY=|GH_CONFIG_DIR=|PATH=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
+
+echo "[ops role, narrowed install (every --no-* flag, ops only)]"
+NO=(--no-merge-deny --no-ci-hook --no-git-write --no-git-include --no-gh-dir --no-edit-deny --no-preamble-gate)
+fsnap() { find "$HOME" "$T/real" -type f ! -path '*/session-fixes/*' ! -name '*.bak-sessfix-*' ! -path "$T/real/.cache/*" -print0 2>/dev/null | sort -z | xargs -0 cksum 2>/dev/null | sed "s#$T/real#\$HOME#" | sort -u; }
+fsnap > "$T/fs-before"
+cp "$C/.claude/settings.json" "$T/gx-before.json"
+on="$(APPLY=1 python3 "$S" "${NO[@]}" --company globex --company personal --company acme "${OR[@]}" 2>&1)"
+tsn="$(sed -n 's/.*rollback \([0-9T-]*\).*/\1/p' <<<"$on" | head -1)"
+fsnap > "$T/fs-after"
+changed="$(diff <(awk '{print $3}' "$T/fs-before" | sort) <(awk '{print $3}' "$T/fs-after" | sort) | grep '^[<>]' | sed 's/^[<>] //' | sort -u)
+$(join -j 3 <(sort -k3 "$T/fs-before") <(sort -k3 "$T/fs-after") 2>/dev/null | awk '$2!=$4 || $3!=$5 {print $1}')"
+printf '%s\n' "$changed" | grep -v '^$' > "$T/changed"
+chk "narrowed: rollback ts recorded" test -n "$tsn"
+chk "narrowed: only ops files and the 3 company settings changed" sh -c "! grep -vE '/company-bin/(globex|personal|acme)/(ops-claude|ops/)|/(acme|acme/globex|personal)/\.claude/(ops-settings|settings)\.json$' '$T/changed'"
+chk "narrowed: globex company settings only gain the ops-settings Edit deny and denyWrite" sh -c "test \"\$(jq -S 'del(.permissions.deny[]|select(.==\"Edit(~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json)\")) | del(.sandbox.filesystem.denyWrite[]|select(.==\"~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json\"))' '$C/.claude/settings.json')\" = \"\$(jq -S . '$T/gx-before.json')\""
+chk "narrowed: user settings, launcher, hooks, gitconfigs, map untouched" sh -c "! grep -qE '^\\\$HOME/\\.claude/settings\\.json$|company-launch|/hooks/|\\.gitconfig$|company-map' '$T/changed'"
+chk "narrowed: something changed (the check above is not vacuous)" test -s "$T/changed"
+chk "narrowed: ops-claude installed" test -x "$OB/globex/ops-claude"
+chk "narrowed: no umbrella/hooli/initech ops files" sh -c "! grep -qE 'umbrella|hooli|initech' '$T/changed'"
+cp "$T/changed" "$T/changed-narrowed"
+APPLY=1 python3 "$S" rollback "$tsn" >/dev/null 2>&1
+fsnap > "$T/fs-rb"
+chk "narrowed rollback: file tree back to before" diff <(awk '{print $1,$3}' "$T/fs-before") <(awk '{print $1,$3}' "$T/fs-rb")
 
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"

@@ -1,12 +1,12 @@
 # Cryptospace read-only cluster identity
 
 Applied 2026-11-24 15:15 Europe/Madrid from Enrique's Mac with the admin context, after his yes
-(15:11, via Jarvis). Not managed by Flux.
+(15:11, via Jarvis). Not managed by Flux. The batch jobs/cronjobs read rule was added at 15:27 (approved).
 
 | Object | Name |
 |---|---|
 | ServiceAccount | `kube-system/claude-readonly` (no automount) |
-| ClusterRole (rule set only) | `claude-readonly`: get/list/watch pods, pods/log, events, services, deployments, replicasets; get/list pod metrics |
+| ClusterRole (rule set only) | `claude-readonly`: get/list/watch pods, pods/log, events, services, deployments, replicasets, batch jobs and cronjobs; get/list pod metrics |
 | RoleBinding | `claude-readonly` in `cryptospace`, `cryptospace-staging`, `cryptospace-develop` |
 
 No Secrets, no ConfigMaps, no exec/attach/port-forward/proxy, no writes, nothing in other
