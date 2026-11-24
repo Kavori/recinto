@@ -1235,39 +1235,56 @@ assert mod.public_env_deny("Edit(**/.env.example)")
 assert not mod.public_env_deny("Edit(**/.env)")
 assert not mod.public_env_deny("Edit(//home/x/website/.env.production)")
 assert not mod.public_env_deny("Read(//home/x/website/.env.example)")
+assert mod.is_broad_plant("Edit(//**/.envrc)")
+assert not mod.is_folder_plant("Edit(//**/.envrc)")
+assert mod.is_folder_plant("Edit(~/Documents/projects.nosync/acme/.envrc)")
 PY
 jq '.permissions.deny += ["Edit(//**/.claude/settings*.json)","Edit(//**/.envrc)","Edit(**/.claude/settings*.json)"]' "$U" > "$T/u" && mv "$T/u" "$U"
 jq '.permissions.deny += ["Edit(//**/.envrc)"]' "$KS" > "$T/k" && mv "$T/k" "$KS"
 mkdir -p "$K/shop/repos/web/node_modules/ethereum-bloom-filters/.idea" "$K/shop/repos/web/node_modules/some-dep/.claude"
 printf 'x\n' > "$K/shop/repos/web/node_modules/ethereum-bloom-filters/.idea/misc.iml"
 printf '{}\n' > "$K/shop/repos/web/node_modules/some-dep/.claude/settings.local.json"
+# A deep .bun-cache tree that the old depth-3 walk turned into thousands of user-settings rules.
+bash -c 'for i in $(seq 1 40); do mkdir -p "$0/.bun-cache/pkg$i/nested/build"; done' "$K/shop/repos/web"
+mkdir -p "$K/aula"; printf 'export AULA=1\n' > "$K/aula/.envrc"
 O13=(--scope-guard-globs --golangci-cache)
+envrc13="$(cat "$K/.envrc" "$HO/.envrc" "$K/aula/.envrc" | cksum)"
 before13="$(snap)"
-o13="$(python3 "$S" "${O13[@]}" 2>&1)"
+o13d="$(python3 "$S" "${O13[@]}" 2>&1)"
 chk "round 13 dry run writes nothing" test "$(snap)" = "$before13"
+chk "round 13 dry run does not edit any .envrc" bash -c '! grep -E "^~ .*\.envrc$" <<<"$1"' _ "$o13d"
 o13="$(APPLY=1 python3 "$S" "${O13[@]}" 2>&1)"
 ts13="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o13")"
 chk "round 13 apply prints rollback ts" test -n "$ts13"
+chk "round 13 apply does not edit any .envrc" bash -c '! grep -E "^~ .*\.envrc$" <<<"$1"' _ "$o13"
+chk "company .envrc files unchanged (no GOLANGCI_LINT_CACHE export)" sh -c "test \"\$(cat '$K/.envrc' '$HO/.envrc' '$K/aula/.envrc' | cksum)\" = '$envrc13' && ! grep -q GOLANGCI_LINT_CACHE '$K/.envrc' '$HO/.envrc' '$K/aula/.envrc'"
 chk "user: broad settings/.envrc globs removed" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Edit(//**/.claude/settings*.json)" or .=="Edit(//**/.envrc)" or .=="Edit(**/.claude/settings*.json)")]|length')" = 0
 chk "acme company: broad .envrc glob removed" test "$(cfg "$KS" '[.permissions.deny[]|select(.=="Edit(//**/.envrc)")]|length')" = 0
 chk "user: scoped settings deny at the acme company folder" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/.claude/settings*.json)")' "$U"
 chk "user: scoped .envrc deny at the acme company folder" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/.envrc)")' "$U"
 chk "user: scoped settings deny at a checkout" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/shop/repos/web/.claude/settings*.json)")' "$U"
+chk "user: scoped .envrc deny at a nested plant file (aula)" jq -e '.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/aula/.envrc)")' "$U"
 chk "user: no scoped plant rule under node_modules, the pnpm store, or tmp" test "$(jq '[.permissions.deny[]|select(test("node_modules|\\.pnpm|/tmp/|pnpm-store"))]|length' "$U")" = 0
+chk "user: no plant-file deny under .bun-cache" test "$(jq '[.permissions.deny[]|select(test("\\.bun-cache"))]|length' "$U")" = 0
+chk "user: plant-file Edit rules stay bounded" test "$(jq '[.permissions.deny[]|select(test("settings\\*\\.json\\)$|\\.envrc\\)$"))]|length' "$U")" -le 200
+chk "launcher exports GOLANGCI_LINT_CACHE with local -x" grep -q 'local -x GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/$co/golangci-lint"' "$HOME/.claude/company-launch.zsh"
+chk "claude-investigate unsets GOLANGCI_LINT_CACHE" grep -q -- '-u GOLANGCI_LINT_CACHE' "$HOME/.claude/company-launch.zsh"
 for co in umbrella hooli acme globex initech personal; do
   f="$(jq -r ".companies.$co.settings" "$MAP")"
   chk "$co: golangci-lint cache on allowWrite" jq -e --arg p "~/.cache/company-isolation/$co/golangci-lint" '.sandbox.filesystem.allowWrite|index($p)' "$f"
   d="$HOME/.cache/company-isolation/$co/golangci-lint"
   chk "$co: golangci-lint cache dir created 0700" test "$(stat -c %a "$d" 2>/dev/null || stat -f %Lp "$d")" = 700
 done
-for co in acme hooli; do
-  f="$(jq -r ".companies.$co.settings" "$MAP")"
-  chk "$co: GOLANGCI_LINT_CACHE exported in .envrc" grep -q "export GOLANGCI_LINT_CACHE=\"\$HOME/.cache/company-isolation/$co/golangci-lint\"" "$(dirname "$(dirname "$f")")/.envrc"
-done
 o13b="$(APPLY=1 python3 "$S" "${O13[@]}" 2>&1)"
 chk "round 13 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o13b"
 APPLY=1 python3 "$S" rollback "$ts13" >/dev/null 2>&1
 chk "round 13 rollback restores settings" test "$(snap)" = "$before13"
+o13n="$(python3 "$S" --scope-guard-globs --golangci-cache --no-merge-deny --no-ci-hook --no-git-write --no-git-include --no-gh-dir --no-edit-deny --no-preamble-gate 2>&1)"
+chk "narrowed --golangci-cache dry run writes nothing" test "$(snap)" = "$before13"
+chk "narrowed --golangci-cache plan does not edit any .envrc" bash -c '! grep -E "^~ .*\.envrc$" <<<"$1"' _ "$o13n"
+chk "narrowed --golangci-cache plan still updates the launcher" grep -q 'company-launch.zsh' <<<"$o13n"
+rm -rf "$K/aula" "$K/shop/repos/web/.bun-cache"
+
 
 
 echo "[round 14 cryptospace-core-pytest]"

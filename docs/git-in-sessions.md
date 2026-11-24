@@ -443,16 +443,22 @@ Round 13, still in `session-fixes.py` (and in `lib/generate.py` for a fresh inst
   `Edit(//**/.claude/settings*.json)` and `Edit(//**/.envrc)` everywhere. Those rules become sandbox
   write denies, so `pnpm install` failed with `ERR_PNPM_EPERM` when a dependency shipped
   `.claude/settings.local.json` (and the same class of failure hits the pnpm store and tmp). The
-  flag replaces the broad globs with per-folder `Edit(...)` rules at company folders, checkouts and
-  worktrees, skipping `node_modules`, the pnpm store and tmp. Claude Code's built-in protected paths
-  for `.idea/` and `.vscode/` (including under `node_modules`, for example `ethereum-bloom-filters`
-  shipping `.idea/*.iml`, or `dockerode` shipping `.vscode/launch.json`) cannot be overridden with
+  flag still replaces those broad globs (they are not restored: PR #8 showed the `//**/` form
+  works for Edit, which is the problem). The per-folder `Edit(...)` rules are limited to company
+  folders, checkouts and worktrees, plus directories that actually contain those files. Vendored
+  and cache trees (including `node_modules`, `.bun-cache`, `.git`, `dist`/`build`, the pnpm store
+  and tmp) are never walked, and the added rule count is capped. A depth-3 walk of every
+  subdirectory, as first shipped, added tens of thousands of user-settings rules (including
+  thousands under `.bun-cache`). Claude Code's built-in protected paths for `.idea/` and
+  `.vscode/` (including under `node_modules`, for example `ethereum-bloom-filters` shipping
+  `.idea/*.iml`, or `dockerode` shipping `.vscode/launch.json`) cannot be overridden with
   `allowWrite`; install those packages outside the session, then lint and test inside.
 - **`--golangci-cache`.** `golangci-lint` defaults to `~/Library/Caches/golangci-lint`, which the
   sandbox cannot write. Each company session gets `GOLANGCI_LINT_CACHE` at
   `~/.cache/company-isolation/<co>/golangci-lint`, that folder is created 0700, it is on the company
-  `allowWrite` list, and the company `.envrc` exports the variable. `lib/generate.py` writes the
-  same path.
+  `allowWrite` list, and the company launcher exports the variable with `local -x` (the same
+  pattern as `CLAUDE_COMPANY` and `GH_CONFIG_DIR`). Company `.envrc` files are not edited.
+  `lib/generate.py` writes the same path into `launch.zsh`, not the `.envrc` block.
 - **Public env files stay readable.** Company Read/Edit denies never glob-match `*.example`,
   `.env.development` or `.env.production`. `--env-templates` no longer adds
   `Edit(**/.env.development)` or `Edit(**/.env.production)`, and leftover `Read(**/.env.*)` (or
@@ -566,5 +572,5 @@ A repository's committed `.claude/settings.json` loads in every session started 
 The per-folder `Edit(.claude/settings*.json)` and `Edit(.envrc)` denies (and the per-repository
 `.husky` denies) work the same way inside those folders. They are write denies there, so extracting
 an archive of a repository that contains `.claude/settings.json` into a company folder fails. Use
-`git clone` or `git worktree add` instead. The rules no longer apply under `node_modules`, the pnpm
-store, or tmp.
+`git clone` or `git worktree add` instead. The rules no longer apply under `node_modules`, `.bun-cache`, `.git`, other vendored or cache
+trees, the pnpm store, or tmp.

@@ -38,6 +38,33 @@ for one member (`wallet_recovery_enabled` off, Rocio's request). Details: docs/o
   ask and bypass cases), `tests/test-kubectl-exec.sh` 51 (new), `tests/test-renew-exec-token.sh` 20
   (new), `tests/test-session-fixes.sh` 1059 (was 985).
 
+## Round 17 (2026-11-24): golangci-lint cache in the launcher; bounded plant-file denies
+
+Fixes two Round 13 apply problems found on the Mac: `--golangci-cache` edited every company
+`.envrc`, and `--scope-guard-globs` added about 33,000 per-folder Edit rules to user settings
+(including thousands under `.bun-cache`).
+
+- **`--golangci-cache` no longer edits `.envrc`.** `GOLANGCI_LINT_CACHE` is exported from the
+  company launcher (`company-launch.zsh` / generated `launch.zsh`) with `local -x`, the same
+  way `CLAUDE_COMPANY` and `GH_CONFIG_DIR` are set for hand-built sessions. The cache folder is
+  still created 0700 and listed on the company's sandbox `allowWrite`. `lib/generate.py` no
+  longer writes the export into the company `.envrc` block; `claude-investigate` unsets the
+  variable. Existing leftover `.envrc` lines are left alone (this flag does not touch `.envrc`).
+- **`--scope-guard-globs` stays per-folder, but bounded.** The broad `Edit(//**/.claude/settings*.json)`
+  and `Edit(//**/.envrc)` globs are still replaced: PR #8 showed they become sandbox write
+  denies and break `pnpm install` when a package ships `.claude/settings.local.json`. The
+  previous depth-3 walk of every subdirectory under company roots, checkouts and worktrees
+  emitted a rule for each folder, whether or not a plant file existed, and only skipped
+  `node_modules`, the pnpm store and tmp — so `.bun-cache`, `.git` and other vendored or cache
+  trees were included. Rules are now limited to company folders, checkouts and worktrees, plus
+  directories that actually contain `.envrc` or `.claude/settings*.json`, with those cache and
+  vendored names pruned, and a cap (`PLANT_RULE_CAP`). A previous bloated user-settings list is
+  replaced on re-apply (stale per-folder plant rules are dropped).
+- `--no-*` flags still work: `--golangci-cache` updates the launcher even when
+  `--no-git-include --no-gh-dir --no-preamble-gate` are set.
+
+- Tests: `tests/test-session-fixes.sh` 1068 (was 1059 after round 18), `tests/fake-home.sh` 93 (was 90).
+
 ## Round 16 (2026-11-24)
 
 Cryptospace backend/core DB-backed `just` recipes and Crisol evidence capture, for the KYC
@@ -79,7 +106,6 @@ ops overlay copies them.
   session after applying.
 
 - Tests: `tests/test-core-just.sh` 80, `tests/test-session-fixes.sh` 985 (was 947 after round 15).
-
 ## Round 15 (2026-11-24): ops role (session-fixes --ops-role)
 
 * `--ops-role --ops-config FILE`: per company, `ops-claude` (555), `ops/ops-guard.py`, `ops/ops.md`,

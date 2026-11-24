@@ -157,16 +157,19 @@ What it does (each part is idempotent; a second run reports 0 changes):
   27. --guard-denies (round 12): company Bash denies that restore the guardrails the repositories'
      permissions blocks carried: recursive force rm (rm -rf, -fr, -Rf, -fR, -r -f, -f -r, the long
      options) and git reset --hard. --guard-skip CO leaves a company out. Only deny rules are added.
-  28. --scope-guard-globs (round 13): replace Edit(//**/.claude/settings*.json) and Edit(//**/.envrc)
-     in the user and company settings with per-folder rules at company checkouts and worktrees,
-     skipping node_modules, the pnpm store and tmp. Those broad rules became sandbox write denies
-     and broke pnpm install when a package shipped .claude/settings.local.json. Claude Code's
-     built-in protected paths for .idea/ and .vscode/ still cannot be overridden (install those
-     packages outside the session).
-  29. --golangci-cache (round 13): each company session gets GOLANGCI_LINT_CACHE at
+  28. --scope-guard-globs (round 13/17): replace Edit(//**/.claude/settings*.json) and Edit(//**/.envrc)
+     in the user and company settings with a small set of per-folder rules at company folders,
+     checkouts and worktrees, plus folders that actually contain those files. The broad //**/ globs
+     are kept out: they became sandbox write denies and broke pnpm install when a package shipped
+     .claude/settings.local.json (PR #8). Rules are never walked into node_modules, .bun-cache, .git,
+     build/cache/vendored dirs, the pnpm store or tmp, and the added rule count is capped.
+     Claude Code's built-in protected paths for .idea/ and .vscode/ still cannot be overridden
+     (install those packages outside the session).
+  29. --golangci-cache (round 13/17): each company session gets GOLANGCI_LINT_CACHE at
      ~/.cache/company-isolation/<co>/golangci-lint, that folder is created 0700, and it is on the
      company's sandbox allowWrite, so golangci-lint can write its cache instead of ~/Library/Caches/
-     golangci-lint.
+     golangci-lint. The company launcher (company-launch.zsh) exports the variable with local -x,
+     the same way it sets CLAUDE_COMPANY and GH_CONFIG_DIR. Company .envrc files are not edited.
   30. --cryptospace-core-pytest (round 14): Cryptospace only. Installs lib/core-pytest.in as
      ~/.claude/company-bin/cryptospace/core-pytest (mode 555). It runs only the backend/core
      local.yml compose test (`docker compose --project-directory <checkout> -f <generated>
@@ -223,7 +226,13 @@ HOME = os.path.expanduser("~")
 HOME_REAL = os.path.realpath(HOME)
 SUF = "bak-sessfix"
 MERGE_DENY = ["Bash(glab mr merge*)", "Bash(gh pr merge*)"]
-PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next"}
+PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next",
+          ".bun-cache", ".git", ".cache", "dist", "build", "out", "coverage", "target",
+          ".turbo", ".nuxt", ".output", ".parcel-cache", ".yarn", ".yarn-cache",
+          "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", ".gradle", ".npm",
+          ".direnv", ".ruff_cache", ".expo", ".svelte-kit", ".vercel", "htmlcov",
+          ".eggs", "bower_components", ".cargo"}
+PLANT_RULE_CAP = 2000
 ANCHOR = "  extra+=(--strict-mcp-config --no-chrome)\n"
 BLOCK = ("  # this company's git rules (HTTPS + token helper for its orgs only) for every git call in\n"
          "  # the session, also outside the company folder (scratchpad, $TMPDIR clones). local -x: only\n"
@@ -238,6 +247,8 @@ GH_SEED = ("# gh config for company sessions (GH_CONFIG_DIR). No tokens here: gh
            "version: \"1\"\ngit_protocol: https\nprompt: disabled\n")
 GH_BLOCK = ("  # gh: per-company config folder; ~/.config/gh is denied in the sandbox (token comes from GH_TOKEN)\n"
             "  local -x GH_CONFIG_DIR=\"$HOME/.cache/gh-company/$co\"\n")
+GOLANGCI_BLOCK = ("  # golangci-lint cache (sandbox cannot write ~/Library/Caches/golangci-lint)\n"
+                  "  local -x GOLANGCI_LINT_CACHE=\"$HOME/.cache/company-isolation/$co/golangci-lint\"\n")
 GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
                  for x in ("hooks/**", "config", "config.worktree", "modules/**", "worktrees/*/config.worktree")]
 SESSION_BLOCK = ("  # session-only git rules (<co>.session.gitconfig): HTTPS rewrites for this company's orgs that\n"
@@ -640,7 +651,7 @@ BROAD_PLANT = (
     "Edit(//**/.envrc)", "Edit(**/.envrc)",
     "Read(//**/.claude/settings*.json)", "Read(**/.claude/settings*.json)",
 )
-INSTALL_DIR_NAMES = {"node_modules", ".pnpm", ".pnpm-store", "pnpm-store"}
+INSTALL_DIR_NAMES = {"node_modules", ".pnpm", ".pnpm-store", "pnpm-store", ".bun-cache", ".yarn", ".yarn-cache"}
 
 
 def in_pkg_tree(p, home=None):
@@ -670,50 +681,93 @@ def in_pkg_tree(p, home=None):
     return False
 
 
-def plant_dirs(root, depth=3):
-    out = [root]
-    if not os.path.isdir(root) or in_pkg_tree(root):
-        return out
+def pruned_component(name):
+    """True for a path segment that must never receive plant-file Edit rules."""
+    return name in INSTALL_DIR_NAMES or name in PRUNE
 
-    def walk(cur, d):
-        if d <= 0:
-            return
+
+def has_plant_file(d):
+    """True if this folder itself has .envrc or .claude/settings*.json."""
+    if os.path.isfile(os.path.join(d, ".envrc")):
+        return True
+    cl = os.path.join(d, ".claude")
+    if os.path.isdir(cl) and not os.path.islink(cl):
         try:
-            names = sorted(os.listdir(cur))
+            return any(n.startswith("settings") and n.endswith(".json") for n in os.listdir(cl))
         except OSError:
+            return False
+    return False
+
+
+def collect_plant_folders(root_list):
+    """Company, checkout and worktree roots, plus descendants that actually contain
+    .envrc or .claude/settings*.json. Vendored and cache trees are never walked."""
+    seen, folders = set(), []
+
+    def skip_path(d):
+        if not d or in_pkg_tree(d):
+            return True
+        return any(pruned_component(x) for x in d.replace("\\", "/").split("/") if x)
+
+    def add(d):
+        if skip_path(d):
             return
-        for n in names:
-            if n in INSTALL_DIR_NAMES or n in PRUNE:
-                continue
-            p = os.path.join(cur, n)
-            if not os.path.isdir(p) or os.path.islink(p) or in_pkg_tree(p):
-                continue
-            out.append(p)
-            walk(p, d - 1)
+        rd = os.path.realpath(d) if os.path.exists(d) else os.path.abspath(d)
+        if rd in seen:
+            return
+        seen.add(rd)
+        folders.append(d)
 
-    walk(root, depth)
-    return out
-
-
-def scoped_plant_denies(root_list):
-    """Edit(.claude/settings*.json) and Edit(.envrc) at these folders, never under package trees."""
-    seen, rules = set(), []
     for r in root_list:
-        for d in plant_dirs(r):
-            if in_pkg_tree(d):
+        add(r)
+        if not os.path.isdir(r) or skip_path(r):
+            continue
+        base = r.rstrip("/").count("/")
+        for d, subs, _files in os.walk(r):
+            subs[:] = [x for x in subs
+                       if not pruned_component(x) and not os.path.islink(os.path.join(d, x))
+                       and not in_pkg_tree(os.path.join(d, x))]
+            if d != r and has_plant_file(d):
+                add(d)
+            if d.count("/") - base >= 8:
+                subs[:] = []
+    folders.sort(key=lambda d: os.path.realpath(d) if os.path.exists(d) else os.path.abspath(d))
+    return folders
+
+
+def scoped_plant_denies(root_list, cap=PLANT_RULE_CAP):
+    """Edit(.claude/settings*.json) and Edit(.envrc) at plant folders, never under package trees.
+    Returns (rules, capped)."""
+    seen, rules, capped = set(), [], False
+    for d in collect_plant_folders(root_list):
+        td = tilde(d)
+        for suf in (".claude/settings*.json", ".envrc"):
+            rule = f"Edit({td}/{suf})"
+            if rule in seen:
                 continue
-            td = tilde(d)
-            for suf in (".claude/settings*.json", ".envrc"):
-                rule = f"Edit({td}/{suf})"
-                if rule not in seen:
-                    seen.add(rule)
-                    rules.append(rule)
-    return rules
+            if cap and len(rules) >= cap:
+                capped = True
+                break
+            seen.add(rule)
+            rules.append(rule)
+        if capped:
+            break
+    return rules, capped
 
 
 def is_broad_plant(rule):
     import re
     return bool(re.fullmatch(r"(?:Read|Edit|Write)\((?://\*\*/|\*\*/)(?:\.claude/settings\*\.json|\.envrc)\)", rule))
+
+
+def is_folder_plant(rule):
+    """A per-folder plant-file deny, not the broad //**/ or **/ glob."""
+    import re
+    if is_broad_plant(rule):
+        return False
+    return bool(re.fullmatch(
+        r"(?:Read|Edit|Write)\((?:~/|//(?!\*\*)|/(?!/)).+/(?:\.claude/settings\*\.json|\.envrc)\)",
+        rule))
 
 
 def secret_static(name):
@@ -953,9 +1007,9 @@ def main():
     ap.add_argument("--watchman-off", action="store_true", help="watchman stub on the session PATH (jest/metro crawl without it)")
     ap.add_argument("--crisol-artifacts", action="store_true", help="Edit allow for Crisol's docs/ai artifact folders")
     ap.add_argument("--scope-guard-globs", action="store_true",
-                    help="replace //**/.claude/settings*.json and //**/.envrc with per-folder rules")
+                    help="replace //**/.claude/settings*.json and //**/.envrc with a capped set of per-folder rules")
     ap.add_argument("--golangci-cache", action="store_true",
-                    help="company-scoped GOLANGCI_LINT_CACHE on allowWrite")
+                    help="company-scoped GOLANGCI_LINT_CACHE on allowWrite; launcher export, not .envrc")
     ap.add_argument("--ops-role", action="store_true", help="ops-claude per company in --ops-config (round 15)")
     ap.add_argument("--ops-config", help='JSON {"<co>": {"kube": {...}, "aws": {...}}}: read-only pointers only')
     ap.add_argument("--kubectl-bin", default=shutil.which("kubectl") or "/opt/homebrew/bin/kubectl")
@@ -1169,9 +1223,15 @@ def main():
                     for g in find_git_dirs(rs, skip):
                         top, wts = checkouts(g)
                         root_list += [top] + wts
-            added = scoped_plant_denies(root_list)
-            perms["deny"] = addu([x for x in old_d if x not in dropped], added)
-            plant_report.append(f"  user: removed {len(dropped)} broad settings/.envrc glob(s), added {len(added)} per-folder rule(s)")
+            added, capped = scoped_plant_denies(root_list)
+            stale = [x for x in old_d if is_folder_plant(x)]
+            perms["deny"] = addu([x for x in old_d if x not in dropped and x not in stale], added)
+            plant_report.append(
+                f"  user: removed {len(dropped)} broad settings/.envrc glob(s), "
+                f"removed {len(stale)} stale per-folder rule(s), added {len(added)} per-folder rule(s)"
+                + (f" (capped at {PLANT_RULE_CAP})" if capped else ""))
+            if capped:
+                warn.append(f"user: plant-file Edit rules capped at {PLANT_RULE_CAP}")
         if a.pnpm_locks:
             ufs = nu.setdefault("sandbox", {}).setdefault("filesystem", {})
             ufs["allowWrite"] = addu(ufs.get("allowWrite"), pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp))
@@ -1861,34 +1921,12 @@ def main():
                         envrcs.append(ef)
                     envrc_report.append(f"  {co}: {tilde(ef)} shadows the company .envrc; adds {', '.join(l.split('=', 1)[0][7:] for l in miss)}")
 
-    # ---- golangci-lint cache export --------------------------------------------------------
-    if a.golangci_cache:
-        import re
-        for co, cache in golangci_dirs:
-            cdir = os.path.dirname(os.path.dirname(exp(comps[co].get("settings", ""))))
-            ef = os.path.join(cdir, ".envrc")
-            if not os.path.isfile(ef):
-                warn.append(f"{co}: no {tilde(ef)}; GOLANGCI_LINT_CACHE not exported")
-                continue
-            text = open(ef).read()
-            line = f'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/{co}/golangci-lint"\n'
-            if re.search(r"^export GOLANGCI_LINT_CACHE=", text, re.M):
-                continue
-            if "unset E" in text:
-                text = text.replace("unset E", line + "unset E", 1)
-            else:
-                text = text + ("" if text.endswith("\n") else "\n") + line
-            before = len(plan.changes)
-            plan.stage(ef, text)
-            if len(plan.changes) > before:
-                envrcs.append(ef)
-            plant_report.append(f"  {co}: GOLANGCI_LINT_CACHE -> {tilde(cache)}")
-
     # ---- launcher --------------------------------------------------------------------------
+    # --golangci-cache exports GOLANGCI_LINT_CACHE from the launcher (local -x), not from .envrc.
     if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git \
-            or a.watchman_off or a.cryptospace_core_pytest or a.cryptospace_core_just:
+            or a.watchman_off or a.cryptospace_core_pytest or a.cryptospace_core_just or a.golangci_cache:
         if not os.path.isfile(a.launcher):
-            warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
+            warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config, GH_CONFIG_DIR and GOLANGCI_LINT_CACHE not added")
         else:
             t = open(a.launcher).read()
             if not a.no_git_include and "GIT_CONFIG_VALUE_0" not in t:
@@ -1916,6 +1954,12 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
+            if a.golangci_cache and "GOLANGCI_LINT_CACHE" not in t:
+                if t.count(GH_ANCHOR) != 1:
+                    die("launcher layout unexpected (command claude line not found once)")
+                t = t.replace(GH_ANCHOR, GOLANGCI_BLOCK + GH_ANCHOR, 1)
+            if a.golangci_cache and "-u GH_CONFIG_DIR" in t and "-u GOLANGCI_LINT_CACHE" not in t:
+                t = t.replace("-u GH_CONFIG_DIR", "-u GH_CONFIG_DIR -u GOLANGCI_LINT_CACHE", 1)
             plan.stage(a.launcher, t)
 
     # ---- SessionStart preamble gate -----------------------------------------------------------
@@ -2075,7 +2119,7 @@ def main():
     say("[golangci-lint cache (round 13)]")
     if a.golangci_cache:
         for co, cache in golangci_dirs:
-            say(f"  {co}: allowWrite {tilde(cache)}; export GOLANGCI_LINT_CACHE")
+            say(f"  {co}: allowWrite {tilde(cache)}; launcher export GOLANGCI_LINT_CACHE")
     else:
         say("  not changed (no --golangci-cache)")
     say("[pnpm lock folders]")

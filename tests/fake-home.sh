@@ -25,6 +25,8 @@ git -C "$T/work/acme/site" worktree add -q "$T/work/acme/worktrees/feat-x" -b fe
 git -C "$T/work/acme/site" config core.hooksPath "$T/work/ACME/old-site/.git/hooks"   # absolute, other case
 git -C "$T/work/acme/site" remote add origin git@github.com:other-org/site.git   # SSH remote of an org acme has no token for
 mkdir -p "$T/work/acme/site/node_modules/dep" && git -C "$T/work/acme/site/node_modules/dep" init -q
+# A deep .bun-cache tree that the old depth-3 plant walk turned into thousands of rules.
+bash -c 'for i in $(seq 1 40); do mkdir -p "$0/.bun-cache/pkg$i/nested/build"; done' "$T/work/acme/site"
 cat > "$T/.claude/settings.json" <<'J'
 {"enabledMcpjsonServers":["acme-memory"],"permissions":{"allow":["Bash(gh pr merge *)","Bash(npm test)"]},
  "hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"other-hook"}]},
@@ -76,8 +78,11 @@ assert not bad, bad
 PY
 chk "r13: acme golangci-lint cache on allowWrite" jq -e '.sandbox.filesystem.allowWrite|index("~/.cache/company-isolation/acme/golangci-lint")' "$A/acme/settings.json"
 chk "r13: globex golangci-lint cache on allowWrite" jq -e '.sandbox.filesystem.allowWrite|index("~/.cache/company-isolation/globex/golangci-lint")' "$A/globex/settings.json"
-chk "r13: acme .envrc exports GOLANGCI_LINT_CACHE" grep -q 'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/acme/golangci-lint"' "$T/work/acme/.envrc"
-chk "r13: globex .envrc exports GOLANGCI_LINT_CACHE" grep -q 'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/globex/golangci-lint"' "$T/work/acme/globex/.envrc"
+chk "r13: company .envrc does not export GOLANGCI_LINT_CACHE" sh -c "! grep -q GOLANGCI_LINT_CACHE '$T/work/acme/.envrc' '$T/work/acme/globex/.envrc'"
+chk "r13: launcher exports GOLANGCI_LINT_CACHE with local -x" grep -q 'local -x GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/$co/golangci-lint"' "$A/launch.zsh"
+chk "r13: claude-investigate unsets GOLANGCI_LINT_CACHE" grep -q -- '-u GOLANGCI_LINT_CACHE' "$A/launch.zsh"
+chk "r13: no plant-file deny under .bun-cache" jq -e '[.permissions.deny[] | select(test("\\.bun-cache"))]|length==0' "$U"
+chk "r13: plant-file Edit rules stay bounded" jq -e '[.permissions.deny[] | select(test("settings\\*\\.json\\)$|\\.envrc\\)$"))]|length <= 200' "$U"
 chk "r13: golangci-lint cache dir created 0700" test "$(stat -c %a "$T/.cache/company-isolation/acme/golangci-lint" 2>/dev/null || stat -f %Lp "$T/.cache/company-isolation/acme/golangci-lint")" = 700
 chk "exec MCP tools denied for acme" jq -e '.permissions.deny as $d | all(["mcp__mobile__system","mcp__mobile__repl_spawn","mcp__playwright__browser_run_code_unsafe","mcp__playwright__browser_file_upload","mcp__metro-mcp__setup_statusline"][]; IN($d[]))' "$A/acme/settings.json"
 chk "nested globex denies parent files" jq -e '.permissions.deny as $d | all(["Read(~/work/acme/.mcp.json)","Read(~/work/acme/.envrc)","Read(~/work/acme/CLAUDE.md)"][]; IN($d[]))' "$A/globex/settings.json"

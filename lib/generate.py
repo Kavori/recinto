@@ -48,10 +48,12 @@ CLAUDE_STATE_PERMS = ["~/.claude.json", "~/.claude.json.*", "~/.claude/backups/*
                       "~/.claude/history.jsonl", "~/.claude/projects/**/*.jsonl"]
 # Files whose change runs code later, outside the sandbox (hooks, direnv, git hooks).
 # Do not use //**/.claude/settings*.json or //**/.envrc: those also match files a package
-# ships under node_modules, the pnpm store, or tmp, and become sandbox write denies.
-# .idea/ and .vscode/ are Claude Code built-in protected paths (no allowWrite overrides them).
+# ships under node_modules, .bun-cache, the pnpm store, or tmp, and become sandbox write denies
+# (pnpm install then fails with ERR_PNPM_EPERM). Emit a small per-folder set instead, never a
+# depth walk of every subdirectory. .idea/ and .vscode/ are Claude Code built-in protected
+# paths (no allowWrite overrides them).
 GUARD_EDIT_HOME = ["~/.claude/hooks/**", "~/.claude/settings.json", "~/.claude/settings.local.json"]
-INSTALL_DIR_NAMES = {"node_modules", ".pnpm", ".pnpm-store", "pnpm-store"}
+INSTALL_DIR_NAMES = {"node_modules", ".pnpm", ".pnpm-store", "pnpm-store", ".bun-cache", ".yarn", ".yarn-cache"}
 # .husky (git hooks run outside the sandbox) is denied per company at repository roots only:
 # a deny on //**/.husky/** also matched node_modules/**/.husky, so package installs failed.
 # Secret files every company denies to Read and Edit, at any depth, so repositories need no env rules of
@@ -88,7 +90,12 @@ GIT_WRITE_DENY = ["hooks", "config", "config.worktree", "modules"]
 # worktree's gitdir (<main>/.git/worktrees/<name>/).
 GIT_EDIT_DENY = [f"Edit({p}.git/{x})" for p in ("**/", "//**/")
                  for x in ("hooks/**", "config", "config.worktree", "modules/**", "worktrees/*/config.worktree")]
-SCAN_PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next", "dist", "build"}
+SCAN_PRUNE = {"node_modules", ".venv", "venv", "vendor", ".terraform", "Pods", ".next", "dist", "build",
+              ".bun-cache", ".git", ".cache", "out", "coverage", "target", ".turbo", ".nuxt", ".output",
+              ".parcel-cache", ".yarn", ".yarn-cache", "__pycache__", ".tox", ".mypy_cache",
+              ".pytest_cache", ".gradle", ".npm", ".direnv", ".ruff_cache", ".expo", ".svelte-kit",
+              ".vercel", "htmlcov", ".eggs", "bower_components", ".cargo"}
+PLANT_RULE_CAP = 2000
 GUARD = f"~/{APP}/company-guard.py"
 CI_GUARD = f"~/{APP}/ci-guard.py"
 # merges are done outside Claude Code sessions (by people, or bots after approval): every session
@@ -276,35 +283,68 @@ def in_pkg_tree(p, home=None):
     return False
 
 
-def plant_paths(root, depth=3):
-    """root and existing subdirs down to depth, skipping package-extract trees."""
-    out = [root]
-    if not os.path.isdir(root) or in_pkg_tree(root):
-        return out
+def pruned_component(name):
+    return name in INSTALL_DIR_NAMES or name in SCAN_PRUNE
 
-    def walk(cur, d):
-        if d <= 0:
-            return
+
+def has_plant_file(d):
+    if os.path.isfile(os.path.join(d, ".envrc")):
+        return True
+    cl = os.path.join(d, ".claude")
+    if os.path.isdir(cl) and not os.path.islink(cl):
         try:
-            names = sorted(os.listdir(cur))
+            return any(n.startswith("settings") and n.endswith(".json") for n in os.listdir(cl))
         except OSError:
-            return
-        for n in names:
-            if n in INSTALL_DIR_NAMES or n in SCAN_PRUNE:
-                continue
-            p = os.path.join(cur, n)
-            if not os.path.isdir(p) or os.path.islink(p) or in_pkg_tree(p):
-                continue
-            out.append(p)
-            walk(p, d - 1)
+            return False
+    return False
 
-    walk(root, depth)
-    return out
+
+def collect_plant_folders(root_list):
+    """Company, checkout and worktree roots, plus descendants that actually contain
+    .envrc or .claude/settings*.json. Vendored and cache trees are never walked."""
+    seen, folders = set(), []
+
+    def skip_path(d):
+        if not d or in_pkg_tree(d):
+            return True
+        return any(pruned_component(x) for x in d.replace("\\", "/").split("/") if x)
+
+    def add(d):
+        if skip_path(d):
+            return
+        rd = os.path.realpath(d) if os.path.exists(d) else os.path.abspath(d)
+        if rd in seen:
+            return
+        seen.add(rd)
+        folders.append(d)
+
+    for r in root_list:
+        add(r)
+        if not os.path.isdir(r) or skip_path(r):
+            continue
+        base = r.rstrip("/").count("/")
+        for d, subs, _files in os.walk(r):
+            subs[:] = [x for x in subs
+                       if not pruned_component(x) and not os.path.islink(os.path.join(d, x))
+                       and not in_pkg_tree(os.path.join(d, x))]
+            if d != r and has_plant_file(d):
+                add(d)
+            if d.count("/") - base >= 8:
+                subs[:] = []
+    folders.sort(key=lambda d: os.path.realpath(d) if os.path.exists(d) else os.path.abspath(d))
+    return folders
+
+
+def plant_paths(root, depth=3):
+    """Back-compat wrapper: the root only. Depth walks of every subdirectory bloated
+    user settings (tens of thousands of Edit rules, including .bun-cache)."""
+    return [root]
 
 
 def scoped_plant_denies(cfg, home, scan):
-    """Edit denies for .claude/settings*.json and .envrc at company folders and checkouts,
-    never under node_modules, the pnpm store, or tmp."""
+    """Edit denies for .claude/settings*.json and .envrc at company folders, checkouts
+    and worktrees (plus folders that actually contain those files), never under
+    node_modules, .bun-cache, the pnpm store, or tmp. Capped."""
     rh = os.path.realpath(home) if os.path.isdir(home) else home
 
     def tilde(p):
@@ -318,8 +358,7 @@ def scoped_plant_denies(cfg, home, scan):
     dirs = []
     for c in cfg["companies"]:
         roots = [expand(p, home) for p in all_paths(c)]
-        for r in roots:
-            dirs += plant_paths(r)
+        dirs += roots
         if scan:
             skip = [os.path.realpath(expand(p, home)) for p in children_paths(c, cfg)]
             mine = [os.path.realpath(r) for r in roots]
@@ -327,24 +366,35 @@ def scoped_plant_denies(cfg, home, scan):
                 g = expand(g, home)
                 top = os.path.realpath(os.path.dirname(g))
                 if any(is_under(top, m) for m in mine) and not any(is_under(top, x) for x in skip):
-                    dirs += plant_paths(top)
+                    dirs.append(top)
+                # linked worktree working trees only (not .git/worktrees metadata)
                 wt = os.path.join(g, "worktrees")
                 if os.path.isdir(wt) and not in_pkg_tree(wt):
-                    dirs.append(wt)
                     for w in sorted(os.listdir(wt)):
-                        wp = os.path.join(wt, w)
-                        if os.path.isdir(wp) and not os.path.islink(wp) and not in_pkg_tree(wp):
-                            dirs.append(wp)
+                        gitdir = os.path.join(wt, w, "gitdir")
+                        try:
+                            target = open(gitdir).read().strip()
+                        except OSError:
+                            continue
+                        d = os.path.realpath(os.path.dirname(target if os.path.isabs(target) else os.path.join(wt, w, target)))
+                        if os.path.isdir(d) and not in_pkg_tree(d):
+                            dirs.append(d)
+    folders = collect_plant_folders(dirs)
     seen, rules = set(), []
-    for d in dirs:
+    for d in folders:
         if in_pkg_tree(d):
             continue
         td = tilde(d)
         for suf in (".claude/settings*.json", ".envrc"):
             rule = f"Edit({td}/{suf})"
             if rule not in seen:
+                if PLANT_RULE_CAP and len(rules) >= PLANT_RULE_CAP:
+                    break
                 seen.add(rule)
                 rules.append(rule)
+        else:
+            continue
+        break
     return rules
 
 
@@ -446,7 +496,6 @@ def company_env_block(c):
             lines.append(f'export {cd[0]}="$HOME/.cache/company-isolation/{co}/{cd[1]}"')
     if c.get("memory", {}).get("token_file"):
         lines.append(f'[ -f "$E/{c["memory"]["token_file"]}" ] && export {MEMORY_ENV}="$(cat "$E/{c["memory"]["token_file"]}")"')
-    lines.append(f'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/{co}/golangci-lint"')
     lines.append("unset E")
     lines.append(END)
     return "\n".join(lines) + "\n"
@@ -817,6 +866,8 @@ claude() {
   if [[ -r "$gcf" && -z "${GIT_CONFIG_COUNT:-}" ]]; then
     local -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0="$gcf"
   fi
+  # sandbox cannot write ~/Library/Caches/golangci-lint; set here (not in .envrc), like GIT_CONFIG_*
+  local -x GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/$co/golangci-lint"
   if [[ -d "$d/bin" ]]; then
     # this company's read-only tool wrappers (kubectl-ro) go first on PATH, for its sessions only
     env PATH="$d/bin:$PATH" claude "${extra[@]}" "$@"
@@ -833,7 +884,7 @@ claude-investigate() {
   ( cd "$dir" || exit 1
     env -u GH_TOKEN -u GITLAB_TOKEN -u BITBUCKET_TOKEN -u COMPANY_MEMORY_TOKEN \
         -u AWS_PROFILE -u AWS_REGION -u AWS_CONFIG_FILE -u AWS_SHARED_CREDENTIALS_FILE -u KUBECONFIG \
-        -u COMPANY_ISOLATION_ID -u GH_CONFIG_DIR -u GLAB_CONFIG_DIR \
+        -u COMPANY_ISOLATION_ID -u GH_CONFIG_DIR -u GLAB_CONFIG_DIR -u GOLANGCI_LINT_CACHE \
         -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
         -u DIRENV_DIFF -u DIRENV_DIR -u DIRENV_FILE -u DIRENV_WATCHES \
       claude --settings "$_ci_dir/investigate-settings.json" \
