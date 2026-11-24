@@ -247,6 +247,7 @@ lib/ci-guard.py            PreToolUse hook: manual CI jobs prompt unless the rep
 tests/test-guard.sh        guard unit tests (fake home)
 tests/fake-home.sh         install / apply / idempotence / rollback in a throwaway HOME
 tests/test-session-fixes.sh  scripts/session-fixes.py on a multi-company hand-built layout
+tests/test-core-pytest.sh  Cryptospace core-pytest wrapper (stub docker)
 tests/claude-edit-deny-probe.sh  .git Edit denies checked with Claude Code itself (one headless session)
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
 scripts/session-fixes.py   git and CI rules for hand-built installs under ~/.claude (dry run, rollback)

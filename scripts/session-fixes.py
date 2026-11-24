@@ -167,6 +167,18 @@ What it does (each part is idempotent; a second run reports 0 changes):
      ~/.cache/company-isolation/<co>/golangci-lint, that folder is created 0700, and it is on the
      company's sandbox allowWrite, so golangci-lint can write its cache instead of ~/Library/Caches/
      golangci-lint.
+  30. --cryptospace-core-pytest (round 14): Cryptospace only. Installs lib/core-pytest.in as
+     ~/.claude/company-bin/cryptospace/core-pytest (mode 555). It runs only the backend/core
+     local.yml compose test (`docker compose --project-directory <checkout> -f <generated>
+     run --rm -T --no-deps django pytest` plus allowlisted pytest args). The company settings
+     get sandbox.excludedCommands for that exact absolute path (and `path *`), ask rules for
+     the path and the bare name, denyWrite + Edit deny for ~/.claude/company-bin, and
+     Read/Edit denies for **/.envs/** (cookiecutter-django local env). Env files are read from
+     the main checkout via absolute env_file paths in a 0700 cache compose file; they are never
+     copied into the worktree, and the helper never prints their values. A Docker socket is
+     effectively host-root (a container can mount the host filesystem); this is narrower than
+     sandbox.network.allowUnixSockets or excluding docker/just from the sandbox. Other companies
+     are left alone. Restart the Cryptospace session after applying.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -347,6 +359,20 @@ def orca_rules(bin_root, co):
     """(excludedCommands, ask, denyWrite, Edit deny) for a company's orca-session."""
     h = helper_path(bin_root, co)
     return [h, h + " *"], [f"Bash({h}*)", "Bash(orca-session*)"], [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"]
+
+
+CRYPTOSPACE = "cryptospace"
+CORE_PYTEST = "core-pytest"
+COOKIECUTTER_ENV_DENY = [f"{t}(**/.envs/**)" for t in ("Read", "Edit")]
+DOCKER_BIN_DEFAULT = "/usr/local/bin/docker"
+GIT_BIN_DEFAULT = "/usr/bin/git"
+
+
+def core_pytest_rules(bin_root, co):
+    """(excludedCommands, ask, denyWrite, Edit deny, env deny) for Cryptospace core-pytest."""
+    h = helper_path(bin_root, co, CORE_PYTEST)
+    return ([h, h + " *"], [f"Bash({h}*)", f"Bash({CORE_PYTEST}*)"],
+            [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"], COOKIECUTTER_ENV_DENY)
 HOSTS = {"github.com": ("GH_TOKEN", "x-access-token", "gh-token"),
          "gitlab.com": ("GITLAB_TOKEN", "oauth2", "gitlab-token"),
          "bitbucket.org": ("BITBUCKET_TOKEN", "x-bitbucket-api-token-auth", "bitbucket-token")}
@@ -719,6 +745,10 @@ def main():
     ap.add_argument("--git-bin", default="/usr/bin/git")
     ap.add_argument("--orca-cli", default=ORCA_CLI)
     ap.add_argument("--helper-python", default="/usr/bin/python3")
+    ap.add_argument("--cryptospace-core-pytest", action="store_true",
+                    help="install core-pytest for Cryptospace only (compose pytest; no docker socket allow)")
+    ap.add_argument("--docker-bin", default=DOCKER_BIN_DEFAULT,
+                    help="absolute docker binary baked into core-pytest (default /usr/local/bin/docker)")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
         ap.add_argument(f"--no-{part}", action="store_true")
     a = ap.parse_args()
@@ -780,6 +810,18 @@ def main():
         if not os.path.isabs(a.git_bin):
             die("--git-bin must be an absolute path")
         a.crisol_templates = os.path.abspath(exp(a.crisol_templates))
+    core_pytest_src = None
+    if a.cryptospace_core_pytest:
+        here = os.path.dirname(os.path.abspath(__file__))
+        core_pytest_src = next((p for p in (os.path.join(here, "core-pytest.in"),
+                                            os.path.join(here, "..", "lib", "core-pytest.in"))
+                                if os.path.isfile(p)), None) or die("core-pytest.in not found next to this script or in ../lib")
+        if not (os.path.isabs(a.helper_python) and os.access(a.helper_python, os.X_OK)):
+            die(f"--helper-python {a.helper_python} is not an executable absolute path")
+        if not os.path.isabs(a.docker_bin):
+            die("--docker-bin must be an absolute path")
+        if not os.path.isabs(a.git_bin):
+            die("--git-bin must be an absolute path")
     cmap = load(a.map)
     comps = cmap.get("companies") or die("company map has no companies")
     sel = a.company or list(comps)
@@ -1155,6 +1197,18 @@ def main():
                 if any(x.startswith(f"Bash({n}") or x.startswith(f"Bash({helper_path(a.bin_root, co, n)}")
                        for x in pm.get("allow", []) or []):
                     warn.append(f"{co}: allow rule for {n} found; the ask rule still wins")
+        if a.cryptospace_core_pytest and co == CRYPTOSPACE:
+            ex, ask_, dw_, ed, ev = core_pytest_rules(a.bin_root, co)
+            sb = ns.setdefault("sandbox", {})
+            sb["excludedCommands"] = addu(sb.get("excludedCommands"), ex)
+            fs = sb.setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), dw_)
+            pm = ns.setdefault("permissions", {})
+            pm["ask"] = addu(pm.get("ask"), ask_)
+            pm["deny"] = addu(pm.get("deny"), ed + ev)
+            if any(x.startswith(f"Bash({CORE_PYTEST}") or x.startswith(f"Bash({helper_path(a.bin_root, co, CORE_PYTEST)}")
+                   for x in pm.get("allow", []) or []):
+                warn.append(f"{co}: allow rule for {CORE_PYTEST} found; the ask rule still wins")
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
     # ---- gh config folders -------------------------------------------------------------------
@@ -1303,6 +1357,32 @@ def main():
                 plan.stage(h, t, 0o555)
                 crisol_helpers.append((co, h))
 
+    # ---- Cryptospace core-pytest helper -------------------------------------------------------
+    core_pytest_helpers = []
+    if a.cryptospace_core_pytest:
+        if CRYPTOSPACE not in comps:
+            warn.append("--cryptospace-core-pytest: cryptospace is not in the company map; skipped")
+        elif CRYPTOSPACE not in sel:
+            warn.append("--cryptospace-core-pytest: cryptospace not selected (--company); skipped")
+        elif not os.path.isfile(exp(comps[CRYPTOSPACE].get("settings", ""))):
+            warn.append(f"{CRYPTOSPACE}: settings file missing; core-pytest not installed")
+        else:
+            if not os.path.exists(a.docker_bin):
+                warn.append(f"docker {a.docker_bin} not found; core-pytest will report that it cannot run it")
+            if not os.path.exists(a.git_bin):
+                warn.append(f"git {a.git_bin} not found; core-pytest will report that it cannot run it")
+            h = helper_path(a.bin_root, CRYPTOSPACE, CORE_PYTEST)
+            src = open(core_pytest_src).read()
+            for k, v in (("@PYTHON@", a.helper_python), ("@COMPANY@", CRYPTOSPACE),
+                         ("@MAP@", os.path.abspath(a.map)), ("@DOCKER@", a.docker_bin),
+                         ("@GIT@", a.git_bin), ("@SELF@", h)):
+                if any(c in v for c in '"\
+'):
+                    die(f"unsupported character in {k} value {v}")
+                src = src.replace(k, v)
+            plan.stage(h, src, 0o555)
+            core_pytest_helpers.append((CRYPTOSPACE, h))
+
     # ---- .envrc exports ------------------------------------------------------------------------
     envrcs = []
     if a.envrc_exports:
@@ -1430,7 +1510,7 @@ def main():
 
     # ---- launcher --------------------------------------------------------------------------
     if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git \
-            or a.watchman_off:
+            or a.watchman_off or a.cryptospace_core_pytest:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -1455,7 +1535,7 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
-            if (a.company_bin or a.orca_helper or a.crisol_helpers or a.watchman_off) and "company-bin/$co" not in t:
+            if (a.company_bin or a.orca_helper or a.crisol_helpers or a.watchman_off or a.cryptospace_core_pytest) and "company-bin/$co" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
@@ -1667,6 +1747,12 @@ def main():
         say(f"  {tilde(a.crisol_templates)}: denyWrite and Edit deny in every company (crisol-sync runs that code)")
     else:
         say("  not installed (no --crisol-helpers)")
+    say("[cryptospace core-pytest]")
+    for co, h in core_pytest_helpers:
+        say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time;"
+            " env files stay in the main checkout, Read/Edit **/.envs/** denied)")
+    if not core_pytest_helpers:
+        say("  not installed (no --cryptospace-core-pytest, or cryptospace not in the map/selection)")
     say("[SSH remotes]")
     for l in ssh_report or ["  none"]:
         say(l)

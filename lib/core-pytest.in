@@ -1,0 +1,295 @@
+#!@PYTHON@ -I
+"""core-pytest: run Cryptospace backend/core's local compose pytest, outside the sandbox.
+
+  core-pytest [pytest args ...]
+
+Only this exact command is unsandboxed, and only when you run it by its full path
+(@SELF@) as the whole Bash command in its own Bash call. Compound commands, pipes,
+redirects, $(...), env prefixes and the bare name stay sandboxed (and then cannot
+talk to the Docker socket). Claude asks before every run.
+
+The wrapper runs only:
+
+  docker compose --project-directory <core checkout or worktree> -f <generated compose>
+    run --rm -T --no-deps django pytest [args]
+
+It does not accept docker or compose flags. A Docker socket is effectively host-root
+(a container can mount the host filesystem); this helper is deliberately narrower
+than allowing the socket or excluding docker/just from the sandbox.
+
+Env files come from the main checkout's gitignored .envs/.local (cookiecutter-django),
+via absolute env_file paths in a generated compose file under
+~/.cache/company-isolation/cryptospace/core-pytest/. They are never copied or
+symlinked into the worktree, and this tool never prints their contents. Create
+.envs/.local/.django and .postgres in the main checkout outside the session if they
+are missing. .web3 and optional sibling .env files are substituted with an empty
+file in the cache when absent.
+
+The postgres stack is not started (--no-deps). If tests need a running database,
+start the local compose stack outside the session.
+"""
+import json, os, re, stat, subprocess, sys, tempfile
+
+COMPANY = "@COMPANY@"
+MAP = "@MAP@"
+SELF = "@SELF@"
+DOCKER = "@DOCKER@"
+GIT = "@GIT@"
+NAME = "core-pytest"
+CACHE_REL = os.path.join(".cache", "company-isolation", COMPANY, NAME)
+COMPOSE_SRC = "local.yml"
+REQUIRED_ENV = (".envs/.local/.django", ".envs/.local/.postgres")
+OPTIONAL_ENV = (".envs/.local/.web3", ".env")
+CARD_CORE_ENV = os.path.join("..", "card-core", ".env")
+CARD_CORE_CTX = os.path.join("..", "card-core")
+CORE_REMOTE = "cryptospace-network/backend/core"
+STALE = (" If you ran it alone and still see this, this session started before the helper was installed (or"
+         " SANDBOX_RUNTIME=1 shows it is sandboxed): Claude Code reads its sandbox exceptions only when a"
+         " session starts, so start a new session, or ask the human to run the command in a terminal.")
+
+FLAGS_SOLO = {
+    "-x", "-q", "-v", "-vv", "-vvv", "-s", "-l", "-ra",
+    "--lf", "--ff", "--reuse-db", "--no-migrations", "--no-header",
+    "--no-cov", "--disable-warnings",
+}
+FLAGS_VALUE = {"-k", "-m", "--tb", "--maxfail"}
+TB_VALUES = {"auto", "long", "short", "line", "native", "no"}
+PATH_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+$")
+K_RE = re.compile(r"^[A-Za-z0-9_.*\-\[\]() ]+$")
+M_RE = re.compile(r"^[A-Za-z0-9_.*\-]+$")
+
+
+def die(msg, code=2):
+    sys.stderr.write(f"{NAME}: {msg}\n")
+    sys.exit(code)
+
+
+def usage():
+    sys.stderr.write(__doc__.replace("@SELF@", SELF).split("\n", 1)[1])
+    sys.exit(0)
+
+
+def git(*args, cwd):
+    return subprocess.run([GIT, *args], cwd=cwd, capture_output=True, text=True)
+
+
+def load_roots():
+    try:
+        m = json.load(open(MAP))
+        roots = (m.get("companies") or {}).get(COMPANY, {}).get("roots") or []
+    except (OSError, ValueError):
+        die(f"cannot read the company map {MAP}")
+    out = []
+    for r in roots:
+        out.append(os.path.realpath(os.path.expanduser(r)))
+    if not out:
+        die(f"{COMPANY} has no roots in the company map")
+    return out
+
+
+def inside(path, root):
+    p, r = os.path.realpath(path), os.path.realpath(root)
+    return p == r or p.startswith(r + os.sep)
+
+
+def repo_root(cwd):
+    r = git("rev-parse", "--show-toplevel", cwd=cwd)
+    if r.returncode != 0:
+        die("run it from a git checkout or worktree of cryptospace backend/core")
+    return os.path.realpath(r.stdout.strip())
+
+
+def is_core_repo(root):
+    r = git("remote", "-v", cwd=root)
+    if r.returncode == 0 and CORE_REMOTE in r.stdout.replace(":", "/"):
+        return True
+    p = os.path.realpath(root).replace("\\", "/")
+    return p.endswith("/repos/backend/core") or p.endswith("/backend/core") or "/worktrees/core/" in p
+
+
+def main_checkout(root):
+    r = git("worktree", "list", "--porcelain", cwd=root)
+    if r.returncode != 0:
+        return root
+    paths = []
+    for line in r.stdout.splitlines():
+        if line.startswith("worktree "):
+            paths.append(os.path.realpath(line.split(" ", 1)[1]))
+    if not paths:
+        return root
+    for p in paths:
+        if os.path.isdir(os.path.join(p, ".git")):
+            return p
+    return paths[0]
+
+
+def env_source(main, rel):
+    return os.path.realpath(os.path.join(main, rel))
+
+
+def cache_dir(home):
+    d = os.path.join(home, CACHE_REL)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    if (os.stat(d).st_mode & 0o777) != 0o700:
+        die(f"cache folder {d} must be mode 0700")
+    return d
+
+
+def empty_env(cache, name):
+    p = os.path.join(cache, name.replace(os.sep, "_") + ".empty")
+    if not os.path.isfile(p):
+        fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        os.close(fd)
+    else:
+        os.chmod(p, 0o600)
+    return p
+
+
+def resolve_env(main, cache, rel, required):
+    src = env_source(main, rel)
+    if os.path.isfile(src) and not os.path.islink(src) and stat.S_ISREG(os.stat(src).st_mode):
+        return src
+    if required:
+        die(f"missing {rel} in the main checkout ({main}). Create it outside the session "
+            "(cookiecutter-django local env); this helper will not copy secrets into the worktree")
+    return empty_env(cache, rel)
+
+
+def rewrite_compose(text, mapping):
+    for old in sorted(mapping, key=len, reverse=True):
+        text = text.replace(old, mapping[old])
+    return text
+
+
+def check_args(args):
+    out = []
+    i = 0
+    paths_only = False
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help", "help") and i == 0 and len(args) == 1:
+            usage()
+        if a == "--":
+            paths_only = True
+            out.append(a)
+            i += 1
+            continue
+        if not paths_only and a.startswith("-"):
+            flag, eq, val = a.partition("=")
+            if eq:
+                if flag not in FLAGS_VALUE:
+                    die(f"flag not allowed: {flag}")
+                consume_value(flag, val)
+                out.append(a)
+                i += 1
+                continue
+            if a in FLAGS_VALUE:
+                if i + 1 >= len(args):
+                    die(f"{a} needs a value")
+                consume_value(a, args[i + 1])
+                out += [a, args[i + 1]]
+                i += 2
+                continue
+            if a in FLAGS_SOLO:
+                out.append(a)
+                i += 1
+                continue
+            die(f"flag not allowed: {a}")
+        if ".." in a.split("/") or a.startswith("/") or not PATH_RE.match(a):
+            die(f"argument not allowed: {a!r} (relative test paths only, no ..)")
+        out.append(a)
+        i += 1
+    return out
+
+
+def consume_value(flag, val):
+    if not val or val.startswith("-"):
+        die(f"{flag} has a bad value")
+    if flag in ("-k",) and not K_RE.match(val):
+        die(f"{flag} has a bad value")
+    if flag in ("-m",) and not M_RE.match(val):
+        die(f"{flag} has a bad value")
+    if flag == "--tb" and val not in TB_VALUES:
+        die(f"--tb must be one of {', '.join(sorted(TB_VALUES))}")
+    if flag == "--maxfail" and not re.fullmatch(r"[1-9][0-9]{0,3}", val):
+        die("--maxfail must be a positive integer")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("-h", "--help", "help"):
+        usage()
+    if os.environ.get("CLAUDE_COMPANY") != COMPANY:
+        die(f"this is {COMPANY}'s tool; the session's CLAUDE_COMPANY is "
+            f"{os.environ.get('CLAUDE_COMPANY') or 'not set'}")
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        die("this ran inside the sandbox. Run it by its full path, " + SELF
+            + ", as the whole Bash command, in its own Bash call: only that runs outside the sandbox. "
+            "`cd DIR && ...`, `;`, pipes, redirects (2>&1 too), env prefixes and $(...) keep it sandboxed."
+            + STALE)
+    if not (os.path.isabs(DOCKER) and os.access(DOCKER, os.X_OK)):
+        die(f"docker is not an executable absolute path: {DOCKER}")
+    if not (os.path.isabs(GIT) and os.access(GIT, os.X_OK)):
+        die(f"git is not an executable absolute path: {GIT}")
+    roots = load_roots()
+    cwd = os.getcwd()
+    root = repo_root(cwd)
+    if not any(inside(root, r) for r in roots):
+        die(f"{root} is not inside {COMPANY}'s folders")
+    if not is_core_repo(root):
+        die(f"{root} is not a cryptospace backend/core checkout or worktree")
+    src = os.path.join(root, COMPOSE_SRC)
+    if not os.path.isfile(src):
+        die(f"no {COMPOSE_SRC} in {root}")
+    pytest_args = check_args(argv)
+    home = os.path.expanduser("~")
+    cache = cache_dir(home)
+    main_root = main_checkout(root)
+    if not any(inside(main_root, r) for r in roots):
+        die(f"main checkout {main_root} is not inside {COMPANY}'s folders")
+    mapping = {}
+    for rel in REQUIRED_ENV:
+        mapping["./" + rel] = resolve_env(main_root, cache, rel, True)
+    for rel in OPTIONAL_ENV:
+        mapping["./" + rel] = resolve_env(main_root, cache, rel, False)
+    mapping[CARD_CORE_ENV] = resolve_env(main_root, cache, CARD_CORE_ENV, False)
+    card_ctx = os.path.realpath(os.path.join(main_root, CARD_CORE_CTX))
+    if os.path.isdir(card_ctx):
+        mapping[CARD_CORE_CTX] = card_ctx
+    text = open(src, encoding="utf-8").read()
+    generated = rewrite_compose(text, mapping)
+    out = os.path.join(cache, "local.generated.yml")
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(generated)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out)
+    cmd = [DOCKER, "compose", "--project-directory", root, "-f", out,
+           "run", "--rm", "-T", "--no-deps", "django", "pytest", *pytest_args]
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": home,
+        "LANG": os.environ.get("LANG") or "C.UTF-8",
+        "LC_ALL": os.environ.get("LC_ALL") or "C.UTF-8",
+        "TMPDIR": os.environ.get("TMPDIR") or "/tmp",
+    }
+    for k in ("USER", "LOGNAME"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    try:
+        os.execve(DOCKER, cmd, env)
+    except OSError as e:
+        die(f"cannot run docker: {e}", 1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"internal error ({type(e).__name__})", 1)
