@@ -1310,6 +1310,105 @@ APPLY=1 python3 "$S" rollback "$ts14" >/dev/null 2>&1
 chk "round 14 rollback restores settings" test "$(snap)" = "$before14"
 chk "round 14 rollback removes helper" test ! -e "$H14"
 
+echo "[ops role (round 15)]"
+EG="$HOME/.company-env/globex"; mkdir -p "$EG" "$HOME/.company-env/personal"
+for n in kubeconfig aws-credentials gitlab-token kubeconfig-readonly; do printf 'x\n' > "$EG/$n"; done
+printf '[profile personal-ro]\nsso_role_name = ReadOnlyAccess\nregion = eu-west-1\n[profile personal-admin]\nsso_role_name = AdministratorAccess\n' > "$HOME/.company-env/personal/aws-config-readonly"
+jq -n '{_comment:"pointers only",
+  globex:{kube:{kubeconfig:"kubeconfig-readonly",context:"globex-ro",api_hosts:["k8s.globex.example"]}},
+  personal:{aws:{profile:"personal-ro",config:"aws-config-readonly",hosts:["*.amazonaws.com"]}},
+  acme:{}}' > "$T/ops.json"
+jq '.permissions.deny += ["Bash(kubectl *)","Bash(aws *)"] | .hooks.PreToolUse = [{matcher:"Bash",hooks:[{type:"command",command:"true"}]}]' "$C/.claude/settings.json" > "$T/gx" && cat "$T/gx" > "$C/.claude/settings.json"
+OR=(--ops-role --ops-config "$T/ops.json" --kubectl-bin /usr/bin/true --direnv-bin "" --helper-python "$(command -v python3)")
+beforeo="$(snap)"
+od="$(python3 "$S" "${OR[@]}" 2>&1)"; echo "$od" > "$T/ops-dry.log"
+chk "ops dry run: writes nothing" test "$(snap)" = "$beforeo"
+chk "ops dry run: reports globex kube pointer and opening command" sh -c "grep -q 'globex: .*ops-claude; .*kubernetes pointer .*kubeconfig-readonly (globex-ro)' '$T/ops-dry.log' && grep -q 'orca terminal create --worktree path:<abs> --title ops --command' '$T/ops-dry.log'"
+oa="$(APPLY=1 python3 "$S" "${OR[@]}" 2>&1)"; tso="$(sed -n 's/.*rollback \([0-9T-]*\).*/\1/p' <<<"$oa" | head -1)"
+chk "ops apply: rollback ts recorded" test -n "$tso"
+OB="$HOME/.claude/company-bin"
+for co in globex personal acme; do
+  chk "$co: ops-claude 555" test "$(stat -c %a "$OB/$co/ops-claude")" = 555
+done
+for co in umbrella hooli initech; do chk "$co: no ops-claude (not in --ops-config)" test ! -e "$OB/$co/ops-claude"; done
+GO="$C/.claude/ops-settings.json"; PO="$PE/.claude/ops-settings.json"; AO="$K/.claude/ops-settings.json"
+chk "ops settings 444" test "$(stat -c %a "$GO")" = 444
+chk "ops guard 555, role 444" sh -c "test \"\$(stat -c %a '$OB/globex/ops/ops-guard.py')\" = 555 && test \"\$(stat -c %a '$OB/globex/ops/ops.md')\" = 444"
+chk "role file names the company" grep -q '^# Ops role (globex)' "$OB/globex/ops/ops.md"
+chk "ops settings: no Write(...) rule anywhere (Edit denies only)" sh -c "for f in '$GO' '$PO' '$AO' '$C/.claude/settings.json'; do jq -e '[..|strings|select(startswith(\"Write(\"))]|length==0' \"\$f\" >/dev/null || exit 1; done"
+chk "globex ops: allow is exactly the read-only kubectl list" jq -e '.permissions.allow==["Bash(kubectl get *)","Bash(kubectl describe *)","Bash(kubectl logs *)","Bash(kubectl top *)","Bash(kubectl version*)","Bash(kubectl api-resources*)","Bash(kubectl-ro)","Bash(kubectl-ro *)"]' "$GO"
+chk "acme ops: no allows (no kube, no aws)" jq -e '.permissions.allow==[]' "$AO"
+chk "personal ops: aws read allows, no kubectl allows" jq -e '(.permissions.allow|index("Bash(aws * describe-*)")) and ([.permissions.allow[]|select(startswith("Bash(kubectl"))]|length==0)' "$PO"
+for r in 'Bash(kubectl delete*)' 'Bash(kubectl * delete *)' 'Bash(kubectl exec*)' 'Bash(kubectl apply*)' 'Bash(kubectl scale*)' 'Bash(kubectl patch*)' 'Bash(kubectl edit*)' 'Bash(kubectl get secret*)' 'Bash(kubectl * get secret*)' 'Bash(kubectl * --kubeconfig*)' 'Bash(aws secretsmanager get-secret-value*)' 'Bash(aws ssm get-parameter*)' 'Bash(aws * --profile*)' 'Bash(git push*)' 'Bash(git merge*)' 'Bash(gh pr merge*)' 'Bash(glab mr merge*)'; do
+  chk "globex ops denies $r" jq -e --arg r "$r" '.permissions.deny|index($r)' "$GO"
+done
+chk "globex ops: company kubectl deny lifted (kube on), aws deny kept (aws off)" sh -c "jq -e '.permissions.deny|index(\"Bash(kubectl *)\")|not' '$GO' && jq -e '.permissions.deny|index(\"Bash(aws *)\")' '$GO'"
+chk "globex company settings keep Bash(kubectl *)" jq -e '.permissions.deny|index("Bash(kubectl *)")' "$C/.claude/settings.json"
+chk "personal ops: company aws deny lifted" sh -c "jq -e '.permissions.deny|map(select(startswith(\"Bash(aws\")))|index(\"Bash(aws *)\")|not' '$PO'"
+chk "globex ops: other company denies kept" sh -c "jq -r '.permissions.deny[]|select(startswith(\"Bash(kubectl\")|not)' '$C/.claude/settings.json' | while read -r x; do jq -e --arg x \"\$x\" '.permissions.deny|index(\$x)' '$GO' >/dev/null || exit 1; done"
+chk "globex ops: asks kept" sh -c "test \"\$(jq -c '.permissions.ask' '$GO')\" = \"\$(jq -c '.permissions.ask' '$C/.claude/settings.json')\""
+chk "globex ops: admin credential files Read-denied, read-only kubeconfig not" jq -e '(.permissions.deny|index("Read(~/.company-env/globex/kubeconfig)") and index("Read(~/.company-env/globex/aws-credentials)") and index("Read(~/.company-env/globex/gitlab-token)") and index("Edit(~/.company-env/globex/**)") and index("Read(~/.aws/**)") and index("Read(~/.kube/**)")) and (.permissions.deny|index("Read(~/.company-env/globex/kubeconfig-readonly)")|not)' "$GO"
+chk "globex ops: sandbox closes the env folder, reopens only the pointer" jq -e '(.sandbox.filesystem.denyRead|index("~/.company-env/globex") and index("~/.aws") and index("~/.kube")) and (.sandbox.filesystem.allowRead|index("~/.company-env/globex/kubeconfig-readonly")) and ([.sandbox.filesystem.allowRead[]|select(.=="~/.company-env/globex")]|length==0)' "$GO"
+chk "globex ops: API host allowed on the network" jq -e '.sandbox.network.allowedDomains|index("k8s.globex.example")' "$GO"
+chk "globex ops: ops files Edit-denied and denyWrite" jq -e '(.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json)")) and (.sandbox.filesystem.denyWrite|index("~/.claude/company-bin/globex/ops"))' "$GO"
+chk "globex company settings protect the ops settings" jq -e '(.permissions.deny|index("Edit(~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json)")) and (.sandbox.filesystem.denyWrite|index("~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json"))' "$C/.claude/settings.json"
+chk "globex ops: ops-guard hook added, company hooks kept" sh -c "jq -e '[.hooks.PreToolUse[].hooks[].command|select(test(\"ops-guard.py\\\" globex\$\"))]|length==1' '$GO' && test \"\$(jq -c '.hooks.PreToolUse' '$C/.claude/settings.json')\" = \"\$(jq -c '.hooks.PreToolUse[:-1]' '$GO')\""
+chk "globex ops: defaultMode acceptEdits" jq -e '.permissions.defaultMode=="acceptEdits"' "$GO"
+chk "globex: kubectl-ro pinned to the read-only kubeconfig" sh -c "grep -q 'KCFG=\"$EG/kubeconfig-readonly\"' '$OB/globex/ops/kubectl-ro' && grep -q 'KCTX=\"globex-ro\"' '$OB/globex/ops/kubectl-ro' && test \"\$(stat -c %a '$OB/globex/ops/kubectl-ro')\" = 555"
+chk "acme: no kubectl-ro (no kube pointer)" test ! -e "$OB/acme/ops/kubectl-ro"
+chk "ops-claude: zsh -n" zsh -n "$OB/globex/ops-claude"
+mkdir -p "$C/repos/backend/core/wt"
+chk "ops-claude dry run in globex: ready, kube on, aws off" sh -c "cd '$C/repos/backend/core/wt' && GH_TOKEN=s3cret '$OB/globex/ops-claude' --ops-dry-run > '$T/odr' && grep -q 'ready:     yes' '$T/odr' && grep -q 'kubernetes: on' '$T/odr' && grep -q 'aws:       off' '$T/odr' && ! grep -q s3cret '$T/odr'"
+chk "ops-claude dry run outside globex: not ready, non-zero" sh -c "cd '$HOME/elsewhere' && ! '$OB/globex/ops-claude' --ops-dry-run | grep -q 'ready:     yes'"
+chk "ops-claude refuses to start outside globex" sh -c "cd '$K' && ! '$OB/globex/ops-claude' 2>/dev/null"
+printf '#!/bin/sh\nprintf "ARGS %%s\\n" "$@"\nenv | grep -E "^(CLAUDE_COMPANY=|CLAUDE_COMPANY_SETTINGS=|CLAUDE_OPS_ROLE=|KUBECONFIG=|AWS_|GH_TOKEN=|GITLAB_TOKEN=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
+(cd "$C/repos/backend/core/wt" && PATH="$HOME/bin:$PATH" GH_TOKEN=s3cret GITLAB_TOKEN=s3cret AWS_PROFILE=admin KUBECONFIG="$EG/kubeconfig" "$OB/globex/ops-claude" -p hi > "$T/orun" 2>&1)
+chk "ops-claude run: acceptEdits + role prompt + extra args" sh -c "grep -qx 'ARGS acceptEdits' '$T/orun' && grep -qx 'ARGS --append-system-prompt' '$T/orun' && grep -qx 'ARGS # Ops role (globex)' '$T/orun' && grep -qx 'ARGS hi' '$T/orun'"
+chk "ops-claude run: through the launcher with the ops settings" sh -c "grep -qx 'CLAUDE_COMPANY=globex' '$T/orun' && grep -qx 'ARGS $GO' '$T/orun'"
+chk "ops-claude run: tokens dropped, kube pinned to the read-only file, AWS files closed" sh -c "! grep -q s3cret '$T/orun' && grep -qx 'KUBECONFIG=$EG/kubeconfig-readonly' '$T/orun' && grep -qx 'AWS_SHARED_CREDENTIALS_FILE=/dev/null' '$T/orun' && ! grep -q 'AWS_PROFILE=' '$T/orun'"
+mkdir -p "$PE/hobby/wt"
+(cd "$PE/hobby/wt" && PATH="$HOME/bin:$PATH" AWS_PROFILE=personal-admin "$OB/personal/ops-claude" > "$T/prun" 2>&1)
+chk "personal ops-claude: AWS pinned to the read-only profile and config" sh -c "grep -qx 'AWS_PROFILE=personal-ro' '$T/prun' && grep -qx 'AWS_CONFIG_FILE=$HOME/.company-env/personal/aws-config-readonly' '$T/prun' && grep -qx 'KUBECONFIG=/dev/null' '$T/prun'"
+chk "ops-claude --version goes through the launcher" sh -c "cd '$C/repos/backend/core/wt' && PATH='$HOME/bin:$PATH' '$OB/globex/ops-claude' --version | grep -qx 'ARGS --version'"
+oa2="$(APPLY=1 python3 "$S" "${OR[@]}" 2>&1)"
+chk "ops second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$oa2"
+refuse() { jq -n "$1" > "$T/opsbad.json"; ! python3 "$S" --ops-role --ops-config "$T/opsbad.json" >/dev/null 2>&1; }
+chk "ops refuses the full company kubeconfig" refuse '{globex:{kube:{kubeconfig:"kubeconfig",context:"x"}}}'
+chk "ops refuses a kubeconfig path outside the env folder" refuse '{globex:{kube:{kubeconfig:"../x",context:"x"}}}'
+chk "ops refuses an admin AWS role" refuse '{personal:{aws:{profile:"personal-admin",config:"aws-config-readonly"}}}'
+chk "ops refuses unknown keys" refuse '{globex:{kube:{kubeconfig:"k",context:"x",token:"t"}}}'
+chk "ops refuses an unknown company" refuse '{nope:{}}'
+chk "--ops-role needs --ops-config" sh -c "! python3 '$S' --ops-role >/dev/null 2>&1"
+o="$(python3 "$S" 2>&1)"
+chk "ops without the flag: not changed" grep -q 'not changed (no --ops-role)' <<<"$o"
+APPLY=1 python3 "$S" rollback "$tso" >/dev/null 2>&1
+chk "ops rollback restores the settings" test "$(snap)" = "$beforeo"
+chk "ops rollback removes ops-claude and the ops settings" sh -c "test ! -e '$OB/globex/ops-claude' && test ! -e '$GO'"
+printf '#!/bin/sh\nenv | grep -E "^(GIT_CONFIG_(COUNT|KEY_|VALUE_)|CLAUDE_COMPANY=|GH_CONFIG_DIR=|PATH=)" | sort\n' > "$HOME/bin/claude"; chmod 755 "$HOME/bin/claude"
+
+echo "[ops role, narrowed install (every --no-* flag, ops only)]"
+NO=(--no-merge-deny --no-ci-hook --no-git-write --no-git-include --no-gh-dir --no-edit-deny --no-preamble-gate)
+fsnap() { find "$HOME" "$T/real" -type f ! -path '*/session-fixes/*' ! -name '*.bak-sessfix-*' ! -path "$T/real/.cache/*" -print0 2>/dev/null | sort -z | xargs -0 cksum 2>/dev/null | sed "s#$T/real#\$HOME#" | sort -u; }
+fsnap > "$T/fs-before"
+cp "$C/.claude/settings.json" "$T/gx-before.json"
+on="$(APPLY=1 python3 "$S" "${NO[@]}" --company globex --company personal --company acme "${OR[@]}" 2>&1)"
+tsn="$(sed -n 's/.*rollback \([0-9T-]*\).*/\1/p' <<<"$on" | head -1)"
+fsnap > "$T/fs-after"
+changed="$(diff <(awk '{print $3}' "$T/fs-before" | sort) <(awk '{print $3}' "$T/fs-after" | sort) | grep '^[<>]' | sed 's/^[<>] //' | sort -u)
+$(join -j 3 <(sort -k3 "$T/fs-before") <(sort -k3 "$T/fs-after") 2>/dev/null | awk '$2!=$4 || $3!=$5 {print $1}')"
+printf '%s\n' "$changed" | grep -v '^$' > "$T/changed"
+chk "narrowed: rollback ts recorded" test -n "$tsn"
+chk "narrowed: only ops files and the 3 company settings changed" sh -c "! grep -vE '/company-bin/(globex|personal|acme)/(ops-claude|ops/)|/(acme|acme/globex|personal)/\.claude/(ops-settings|settings)\.json$' '$T/changed'"
+chk "narrowed: globex company settings only gain the ops-settings Edit deny and denyWrite" sh -c "test \"\$(jq -S 'del(.permissions.deny[]|select(.==\"Edit(~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json)\")) | del(.sandbox.filesystem.denyWrite[]|select(.==\"~/Documents/projects.nosync/acme/globex/.claude/ops-settings.json\"))' '$C/.claude/settings.json')\" = \"\$(jq -S . '$T/gx-before.json')\""
+chk "narrowed: user settings, launcher, hooks, gitconfigs, map untouched" sh -c "! grep -qE '^\\\$HOME/\\.claude/settings\\.json$|company-launch|/hooks/|\\.gitconfig$|company-map' '$T/changed'"
+chk "narrowed: something changed (the check above is not vacuous)" test -s "$T/changed"
+chk "narrowed: ops-claude installed" test -x "$OB/globex/ops-claude"
+chk "narrowed: no umbrella/hooli/initech ops files" sh -c "! grep -qE 'umbrella|hooli|initech' '$T/changed'"
+cp "$T/changed" "$T/changed-narrowed"
+APPLY=1 python3 "$S" rollback "$tsn" >/dev/null 2>&1
+fsnap > "$T/fs-rb"
+chk "narrowed rollback: file tree back to before" diff <(awk '{print $1,$3}' "$T/fs-before") <(awk '{print $1,$3}' "$T/fs-rb")
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

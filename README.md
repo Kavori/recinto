@@ -261,6 +261,7 @@ lib/orca-session.in        Orca worktrees and Claude sessions for a company's ow
                            (create/hooks also copy the main checkout's husky .husky/_ into worktrees)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
+tests/test-ops-guard.sh    ops-role guard hook tests (docs/ops-role.md)
 examples/companies.example.json
 examples/company-allows.example.json
 ```
