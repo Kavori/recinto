@@ -461,6 +461,44 @@ Round 13, still in `session-fixes.py` (and in `lib/generate.py` for a fresh inst
   committed repository `Read(./.env.*)`, which the cleanup PRs remove; that is not a company-settings
   deny.
 
+
+Round 14, still in `session-fixes.py` (Cryptospace only; not in `lib/generate.py`):
+
+- **`--cryptospace-core-pytest`: backend/core pytest through a narrow unsandboxed wrapper.**
+  Inside a Cryptospace Claude session, `just pytest` / `docker compose ... pytest` fails with
+  `permission denied while trying to connect to the docker API at unix:///var/run/docker.sock`.
+  A Docker socket is effectively host-root, because a container can mount the host filesystem,
+  so the company settings must not set `sandbox.network.allowUnixSockets` (or
+  `allowAllUnixSockets`) for `/var/run/docker.sock` or `~/.docker/run/docker.sock`. Excluding
+  `docker *` or `just *` from the sandbox is also too wide: those commands then have no
+  filesystem or network limits and can still `docker run -v /:/host`. This flag installs
+  `lib/core-pytest.in` as `~/.claude/company-bin/cryptospace/core-pytest` (mode 555) and adds
+  `sandbox.excludedCommands` only for that exact absolute path (and `path *`), with ask rules
+  for the path and the bare name. Run it by that full path, as the whole Bash command, in its
+  own Bash call. It runs only `docker compose --project-directory <core checkout or worktree>
+  -f <generated compose> run --rm -T --no-deps django pytest` plus allowlisted pytest args.
+  `--docker-bin` (default `/usr/local/bin/docker`) and `--git-bin` are baked in.
+- **Worktree `.envs/.local`.** cookiecutter-django local env is gitignored
+  (`.envs/.local/.django`, `.postgres`, `.web3`) and is not created by Orca worktree hooks
+  (those copy husky only). The files often hold a mix of local compose defaults and real
+  credentials, so they are not copied or symlinked into the worktree. The wrapper reads them
+  from the main checkout through absolute `env_file` paths in a generated compose file under
+  `~/.cache/company-isolation/cryptospace/core-pytest/` (mode 0700) and never prints values.
+  Cryptospace company settings also get `Read(**/.envs/**)` and `Edit(**/.envs/**)` denies
+  (the `--env-reads` name list does not cover cookiecutter `.envs/.local/*`). Create the
+  files in the main checkout outside the session if they are missing. `--no-deps` does not
+  start postgres; start the local stack outside the session if tests need it.
+
+  ```
+  python3 scripts/session-fixes.py --company cryptospace --cryptospace-core-pytest   # dry run
+  APPLY=1 python3 scripts/session-fixes.py --company cryptospace --cryptospace-core-pytest
+  APPLY=1 python3 scripts/session-fixes.py rollback <ts>
+  ```
+
+  Restart the Cryptospace Claude session after applying.
+
+Tests: `tests/test-core-pytest.sh`, `tests/test-session-fixes.sh`.
+
 ## Repository rules this template cannot change
 
 A repository's committed `.claude/settings.json` loads in every session started in it. Two consequences:

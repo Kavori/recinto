@@ -4,6 +4,35 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 14 (2026-11-24)
+
+Cryptospace-only compose pytest helper, so a session can run backend/core tests without opening
+the Docker socket to every sandboxed command.
+
+- **`--cryptospace-core-pytest`:** installs `lib/core-pytest.in` as
+  `~/.claude/company-bin/cryptospace/core-pytest` (mode 555). It runs only
+  `docker compose --project-directory <core checkout or worktree> -f <generated compose>
+  run --rm -T --no-deps django pytest` plus allowlisted pytest args (paths, `-k`/`-m`,
+  `--reuse-db`, and a short list of other pytest flags). Docker and compose flags are
+  refused. The company settings get `sandbox.excludedCommands` for that exact absolute path
+  (and `path *`), ask rules for the path and the bare name, denyWrite + Edit deny for
+  `~/.claude/company-bin`, and Read/Edit denies for `**/.envs/**`. Other companies are
+  left alone.
+- **A Docker socket is effectively host-root** (a container can mount the host filesystem).
+  This is narrower than `sandbox.network.allowUnixSockets` for `/var/run/docker.sock` (or
+  `allowAllUnixSockets`, which must not be used) and narrower than excluding `docker *` or
+  `just *` from the sandbox. Those options would let a session run arbitrary `docker run -v`.
+- **`.envs/.local` is not copied into Orca worktrees.** cookiecutter-django local env lives
+  in the main checkout's gitignored `.envs/.local/` (`.django`, `.postgres`, `.web3`). The
+  helper points compose at those files via absolute `env_file` paths in a generated compose
+  file under `~/.cache/company-isolation/cryptospace/core-pytest/` (0700). It never prints
+  their values. If `.django` or `.postgres` are missing, it tells you to create them in the
+  main checkout outside the session. Current `--env-reads` name lists do not cover
+  `.envs/.local/*`; the new `**/.envs/**` denies close that gap for Cryptospace.
+- Restart the Cryptospace Claude session after applying (sandbox exceptions load at start).
+
+- Tests: `tests/test-core-pytest.sh` 31, `tests/test-session-fixes.sh` 873 (was 854).
+
 ## Round 13 (2026-11-24)
 
 Write() path denies, ci-guard crash, pnpm EPERM from broad plant-file globs, golangci-lint cache, and public env files.
