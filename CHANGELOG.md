@@ -4,6 +4,13 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Docs (2026-11-24): KHQ MCP 404 hint and board keys
+
+Documented how company sessions load KHQ, that auth is a `khq_ag_` agent token bound at
+mint time (not a project header), the live board keys (Cryptospace is `crypto-space`), and
+why MCP 404s say `tenant (none)` when the usual cause is a wrong `project` key or
+`tasks_show` called with a board ref instead of the task UUID. See docs/khq-mcp.md.
+
 ## Round 16 (2026-11-24)
 
 Cryptospace backend/core DB-backed `just` recipes and Crisol evidence capture, for the KYC
@@ -45,7 +52,6 @@ ops overlay copies them.
   session after applying.
 
 - Tests: `tests/test-core-just.sh` 80, `tests/test-session-fixes.sh` 985 (was 947 after round 15).
-
 ## Round 15 (2026-11-24): ops role (session-fixes --ops-role)
 
 * `--ops-role --ops-config FILE`: per company, `ops-claude` (555), `ops/ops-guard.py`, `ops/ops.md`,

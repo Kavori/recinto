@@ -95,7 +95,8 @@ and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are ne
 * `baseline.unsandboxed_ask_tools`: run outside the sandbox but always ask (default docker).
 * `baseline.default_shared_mcp_allow`: shared servers a company gets unless it sets
   `shared_mcp_allow` itself. Example default: `playwright`, `khq`, `mobile`, `metro-mcp`
-  (set khq's real URL in `shared_mcp_servers`). A company that lists its own
+  (set khq's real URL and `Authorization` in `shared_mcp_servers`; see
+  [docs/khq-mcp.md](docs/khq-mcp.md)). A company that lists its own
   `shared_mcp_allow` replaces the default (`[]` = none, or the default plus extras).
 * `shared_mcp_servers`: definitions of shared servers. `{company}` and `{home}` are filled in
   per company (MCP args are not shell-expanded; never use `~` there). Optional
@@ -197,7 +198,9 @@ that ship `.vscode/`, `.idea/` or `.claude/settings*.json` still can't be instal
     a security boundary and doesn't apply to redirects; treat it as a guard rail;
   * drop it for a company with `"shared_mcp_allow": []`.
 * All MCP servers run outside the sandbox. `mobile` and `metro-mcp` can drive local
-  simulators/devices and the Metro bundler, and `khq` is shared across companies by design;
+  simulators/devices and the Metro bundler, and `khq` is shared across companies by design
+  (see [docs/khq-mcp.md](docs/khq-mcp.md) for the agent-token header, board keys, and the
+  404 hint that says tenant (none));
   keep only servers you trust in `default_shared_mcp_allow`.
 * WebFetch is allowed by default and can send data out in a URL. Add `"WebFetch"` to a
   company's permission deny list (or use `claude-investigate`) if that matters.
@@ -256,6 +259,7 @@ docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
 docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
 docs/orca-agent-environment.md  role tabs, orchestration mail, and outside unblocking (pointer to the full decision)
+docs/khq-mcp.md              KHQ MCP token, board keys, and the 404 'tenant (none)' hint
 lib/kubectl-ro.in          kubectl-ro wrapper template
 lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
 lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)

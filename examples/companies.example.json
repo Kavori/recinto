@@ -57,7 +57,10 @@
     },
     "khq": {
       "type": "http",
-      "url": "https://mcp.khq.example/mcp"
+      "url": "https://mcp.khq.example/mcp",
+      "headers": {
+        "Authorization": "Bearer khq_ag_REPLACE_ME"
+      }
     },
     "mobile": {
       "type": "stdio",
