@@ -371,6 +371,52 @@ Each changed file is backed up as `<file>.bak-sessfix-<ts>` and listed in
 Re-run it after cloning a repository or adding a worktree, then restart the company's sessions.
 Tests: `tests/test-session-fixes.sh`.
 
+### Round 11: secret files, pnpm locks, watchman, Crisol artifacts, husky in worktrees
+
+Flags: `--env-reads --pnpm-locks --watchman-off --crisol-artifacts`, plus `--orca-helper` for the new
+orca-session. Each is idempotent and rolls back with `rollback <ts>`; restart company sessions after
+applying (sandbox rules, PATH and excludedCommands load at session start).
+
+- **`--env-reads`: the secret-file denies live in the company settings.** Every company gets Read and
+  Edit denies, at any depth, for the names that are never committed: `.env`, `.env.local`,
+  `.env.*.local`, `.dev.vars`, `.dev.vars.local`, `.env.keys`, `firebase-adminsdk-*.json`,
+  `serviceAccount*.json`, `AuthKey_*.p8`. Untracked secret-looking files found in a checkout or
+  worktree (`.env.<x>`, `.dev.vars.<x>`, `local.yaml`/`local.yml`; template suffixes such as
+  `.example`, `.sample`, `.template` excluded; `node_modules` and the other pruned folders skipped) get
+  `Read(//<path>)` and `Edit(//<path>)`. Tracked files stay readable (`.env.example`, Expo's committed
+  `.env.development`/`.env.production`, `.dev.vars.example`), so `git status`, lint-staged and
+  `expo lint` work. A tracked file that matches the secret list is reported. With this in place a
+  repository's own `permissions` block can go (see below). `lib/generate.py` writes the same static list.
+- **`--pnpm-locks`: pnpm's process locks.** pnpm 11+ keeps them in `$XDG_RUNTIME_DIR` or `/tmp`
+  (`pnpm-store-operation-locks-<uid>`, `pnpm-dir-locks-<uid>`, `pnpm-modules-swaps-<uid>`,
+  `pnpm-verify-deps-install-locks-<uid>`); `/tmp` is not writable in the sandbox, so `pnpm install`,
+  and `pnpm lint/test/typecheck` through `verifyDepsBeforeRun`, stopped on
+  `ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK`. The user `allowWrite` gets exactly those four folders
+  (`/tmp` and `/private/tmp` spellings), created 0700 on apply. The store (`~/Library/pnpm`) was
+  already writable; the `<pkg>_tmp_<pid>` folders pnpm writes inside `node_modules` are in the repo.
+  Still blocked, by Claude Code's built-in protected paths (no setting opens them): packages that
+  ship `.vscode/`, `.idea/`, `.claude/settings*.json`, `.mcp.json` or shell rc files (dockerode,
+  resolve). Install those outside the session (Orca terminal or your shell), then lint/test inside.
+- **`--watchman-off`: jest and metro without watchman.** A `watchman` stub (mode 555) in each
+  company's `company-bin`, first on the session PATH, exits 1, so jest and metro use their own
+  crawler (jest 29 treats it as not installed; jest 30 logs one "Retrying once with node crawler"
+  warning). Watchman's state folder is not opened: the daemon runs outside the sandbox and its
+  triggers run commands there. `jest --no-watchman` in scripts avoids the warning.
+- **`--crisol-artifacts`: Crisol's subagent writes.** Edit allow rules for `docs/ai/features/**`,
+  `docs/ai/records/**`, `docs/ai/debt/**` and `docs/ai/lessons-index.md`, so background subagents
+  (analyzer `analysis-N.md`, curator `lessons.md` and records) need no prompt they can't show. No
+  sandbox path changes (these are inside the repository); `state.json` and evidence stay with
+  Crisol's guard hook, and no state.json deny is added. `.claude/skills/crisol-feat/local/lessons.md`
+  stays a built-in protected path (crisol-sync --write or a human).
+- **husky in worktrees (orca-session).** `husky` can't install in a session: it runs
+  `git config core.hooksPath .husky/_` (".git/config: could not lock config file") and `.husky` is
+  write-denied anyway. Hooks in a linked worktree need the generated `.husky/_` there. `orca-session
+  create` now copies the main checkout's `.husky/_` (regular files only, nothing overwritten, no git
+  config written) into the new worktree when `core.hooksPath` is `.husky/_` or `.husky`; `orca-session
+  hooks WORKTREE` does it for an existing worktree. The main checkout's `.husky/**` is write-denied to
+  sessions, so what is copied is what `npm install` generated outside them. If the main checkout has
+  no `.husky/_`, run `npm install` there outside Claude sessions.
+
 ## Repository rules this template cannot change
 
 A repository's committed `.claude/settings.json` loads in every session started in it. Two consequences:
@@ -389,7 +435,9 @@ A repository's committed `.claude/settings.json` loads in every session started 
   those lines into a bad pathspec and fails before any task runs. Replace `Read(./.env.*)` with
   `Read(./.env.local)` and `Read(./.env.*.local)` (keep `Read(./.env)` and the Edit/Write denies);
   tracked files are in git history anyway. The `--env-templates` dry run lists the tracked files each
-  such rule hides.
+  such rule hides. From round 11 (`--env-reads`) the company settings carry the secret denies, so the
+  repository's whole `permissions` block can be removed (the `--env-reads` dry run lists each
+  repository that still has one). Crisol's scaffold no longer writes one.
 - **`expo lint` loads `.env` files** through `@expo/env`, which skips missing (ENOENT) and EACCES
   files but stops on the sandbox's EPERM, so it fails on the denied `.env`. Lint needs no env values:
   use `EXPO_NO_DOTENV=1 expo lint` in the repository's script. The dry run reports scripts without it.

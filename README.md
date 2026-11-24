@@ -180,6 +180,11 @@ From a repo in company A, in a fresh terminal:
 
 ## Known gaps
 
+Round 11 (see [CHANGELOG.md](CHANGELOG.md) and docs/git-in-sessions.md): secret-file Read/Edit denies
+are in the company settings, so repositories need no `.claude/settings.json` permission rules; packages
+that ship `.vscode/`, `.idea/` or `.claude/settings*.json` still can't be installed inside a session
+(Claude Code's built-in protected paths), so run those installs outside it.
+
 * **The sandbox covers shell commands only.** File tools (Read/Edit) are covered by the
   permission deny rules; WebFetch/WebSearch, MCP servers and hooks run outside the sandbox.
 * **Playwright MCP is a known exception.** It runs outside the sandbox and its browser can open
@@ -249,6 +254,7 @@ docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, a
 lib/kubectl-ro.in          kubectl-ro wrapper template
 lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
 lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)
+                           (create/hooks also copy the main checkout's husky .husky/_ into worktrees)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 examples/companies.example.json
