@@ -4,6 +4,18 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 15 (2026-11-24): ops role (session-fixes --ops-role)
+
+* `--ops-role --ops-config FILE`: per company, `ops-claude` (555), `ops/ops-guard.py`, `ops/ops.md`,
+  optional pinned `kubectl-ro`, and `<company>/.claude/ops-settings.json` (444). See docs/ops-role.md.
+* `lib/ops-guard.py`: PreToolUse hook for ops sessions; `tests/test-ops-guard.sh` (112 checks).
+* Overlay file rules are Read/Edit only (no Write rules, which never match).
+* Config pointers are validated: no full kubeconfig, no admin AWS role, file names only.
+* `ops/cryptospace/`: the read-only ServiceAccount `kube-system/claude-readonly` (ClusterRole rule
+  set + RoleBindings in the three app namespaces), applied 2026-11-24 15:15 Madrid after Enrique's
+  yes, with the kubeconfig, renewal and rollback steps. `ops/ops-config.json`: Cryptospace (kube
+  pointer) and CINCEL (no cloud access).
+
 ## Round 14 (2026-11-24)
 
 Cryptospace-only compose pytest helper, so a session can run backend/core tests without opening

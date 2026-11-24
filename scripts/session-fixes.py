@@ -179,6 +179,15 @@ What it does (each part is idempotent; a second run reports 0 changes):
      effectively host-root (a container can mount the host filesystem); this is narrower than
      sandbox.network.allowUnixSockets or excluding docker/just from the sandbox. Other companies
      are left alone. Restart the Cryptospace session after applying.
+  31. --ops-role --ops-config FILE (round 15): the ops role per company listed in FILE.
+     ~/.claude/company-bin/<co>/ops-claude (555) starts Claude Code through the company launcher in
+     acceptEdits mode with <company>/.claude/ops-settings.json (444): the company settings with the
+     ops overlay (read-only kubectl/aws allows, mutating and secret denies, credential folders
+     closed except the read-only pointers, the ops-guard PreToolUse hook, no coder allow lists), and
+     appends the role file ops.md. FILE holds pointers only: a read-only kubeconfig file name in
+     ~/.company-env/<co> (never the full `kubeconfig` unless accept_full) with its context and API
+     hosts, and an AWS profile whose role is not admin. Nothing creates kubeconfigs, identities or
+     tokens. The company settings get Edit and denyWrite rules for the ops settings file.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -261,6 +270,114 @@ GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only i
                       "  local gd=\"${GIT_CONFIG_COUNT:-0}\"\n"
                       "  local -x GIT_CONFIG_COUNT=$((gd + 2)) \"GIT_CONFIG_KEY_$gd=branch.autoSetupMerge\" \"GIT_CONFIG_VALUE_$gd=false\" \\\n"
                       "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
+
+
+KUBE_MUTATE = ("apply", "create", "delete", "edit", "patch", "replace", "scale", "autoscale", "rollout", "exec",
+               "attach", "cp", "port-forward", "proxy", "run", "expose", "label", "annotate", "taint", "drain",
+               "cordon", "uncordon", "set", "debug", "certificate", "plugin")
+OPS_DENY = ([f"Bash(kubectl {v}*)" for v in KUBE_MUTATE] + [f"Bash(kubectl * {v} *)" for v in KUBE_MUTATE]
+            + ["Bash(kubectl get secret*)", "Bash(kubectl get secrets*)", "Bash(kubectl * get secret*)",
+               "Bash(kubectl get * secret*)", "Bash(kubectl describe secret*)", "Bash(kubectl * describe secret*)",
+               "Bash(kubectl config use-context*)", "Bash(kubectl config set*)", "Bash(kubectl config view*)"]
+            + [f"Bash(kubectl * {f}*)" for f in ("--kubeconfig", "--context", "--token", "--as", "--server", "--raw",
+                                                  "--user", "--cluster", "--insecure-skip-tls-verify")]
+            + ["Bash(aws secretsmanager get-secret-value*)", "Bash(aws secretsmanager batch-get-secret-value*)",
+               "Bash(aws ssm get-parameter*)", "Bash(aws sts get-session-token*)", "Bash(aws sts get-federation-token*)",
+               "Bash(aws sts assume-role*)", "Bash(aws ecr get-login*)", "Bash(aws eks get-token*)",
+               "Bash(aws kms decrypt*)", "Bash(aws configure*)", "Bash(aws sso*)", "Bash(aws login*)",
+               "Bash(aws * --profile*)", "Bash(aws * --endpoint-url*)"]
+            + ["Bash(git push*)", "Bash(git merge*)", "Bash(gh pr merge*)", "Bash(glab mr merge*)"])
+OPS_ALLOW_KUBE = ["Bash(kubectl get *)", "Bash(kubectl describe *)", "Bash(kubectl logs *)", "Bash(kubectl top *)",
+                  "Bash(kubectl version*)", "Bash(kubectl api-resources*)", "Bash(kubectl-ro)", "Bash(kubectl-ro *)"]
+OPS_ALLOW_AWS = ["Bash(aws * describe-*)", "Bash(aws * list-*)", "Bash(aws * get-*)", "Bash(aws s3 ls*)",
+                 "Bash(aws logs tail *)", "Bash(aws logs filter-log-events *)"]
+OPS_SAFE = r"[A-Za-z0-9._@+/-]+"
+
+
+def ops_check(co, cfg, env_dir):
+    """Validate one company's ops pointers; returns (kube, aws) dicts or None each."""
+    import re
+    if not isinstance(cfg, dict) or set(cfg) - {"kube", "aws"}:
+        die(f"--ops-config {co}: only kube and aws keys")
+    kube, aws = cfg.get("kube"), cfg.get("aws")
+    if kube is not None:
+        if not isinstance(kube, dict) or set(kube) - {"kubeconfig", "context", "api_hosts", "accept_full"}:
+            die(f"--ops-config {co}.kube: kubeconfig, context, api_hosts (accept_full)")
+        kc = kube.get("kubeconfig", "")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", kc) or kc.startswith("."):
+            die(f"--ops-config {co}.kube.kubeconfig: a file name in {tilde(os.path.join(env_dir, co))}")
+        if kc == "kubeconfig" and kube.get("accept_full") is not True:
+            die(f"--ops-config {co}.kube: the full company kubeconfig is not a read-only identity "
+                "(build kubeconfig-readonly from the read-only ServiceAccount; see docs/ops-role.md)")
+        if not re.fullmatch(OPS_SAFE, kube.get("context", "")):
+            die(f"--ops-config {co}.kube.context missing or unsafe")
+        hosts = kube.get("api_hosts", [])
+        if not isinstance(hosts, list) or not all(isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.-]+", h) for h in hosts):
+            die(f"--ops-config {co}.kube.api_hosts: a list of host names")
+    if aws is not None:
+        if not isinstance(aws, dict) or set(aws) - {"profile", "config", "hosts"}:
+            die(f"--ops-config {co}.aws: profile, config, hosts")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", aws.get("profile", "")):
+            die(f"--ops-config {co}.aws.profile missing or unsafe")
+        cf = aws.get("config", "")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", cf) or cf.startswith("."):
+            die(f"--ops-config {co}.aws.config: a file name in {tilde(os.path.join(env_dir, co))}")
+        hosts = aws.get("hosts", [])
+        if not isinstance(hosts, list) or not all(isinstance(h, str) and re.fullmatch(r"[A-Za-z0-9.*-]+", h) for h in hosts):
+            die(f"--ops-config {co}.aws.hosts: a list of host names")
+        role = aws_profile_role(os.path.join(env_dir, co, cf), aws["profile"])
+        if role and re.search(r"admin|poweruser|fullaccess|owner", role, re.I):
+            die(f"--ops-config {co}.aws: profile {aws['profile']} uses role {role}, which is not read-only")
+    return kube, aws
+
+
+def aws_profile_role(path, profile):
+    """sso_role_name or role_arn of a profile (no other keys are read); None when unknown."""
+    if not os.path.isfile(path):
+        return None
+    cur = None
+    for line in open(path):
+        t = line.strip()
+        if t.startswith("["):
+            cur = t.strip("[]").strip()
+            continue
+        if cur in (f"profile {profile}", profile) and "=" in t:
+            k, v = (x.strip() for x in t.split("=", 1))
+            if k in ("sso_role_name", "role_arn"):
+                return v
+    return None
+
+
+def ops_overlay(ns, co, kube, aws, env_dir, guard_cmd, ops_paths):
+    """The ops settings: the company settings with the ops overlay."""
+    o = json.loads(json.dumps(ns))
+    pm = o.setdefault("permissions", {})
+    deny = [x for x in pm.get("deny") or []
+            if not (kube and x.startswith("Bash(kubectl")) and not (aws and x.startswith("Bash(aws"))]
+    ed = tilde(os.path.join(env_dir, co))
+    keep = {kube["kubeconfig"]} if kube else set()
+    if aws:
+        keep.add(aws["config"])
+    names = sorted(os.listdir(os.path.join(env_dir, co))) if os.path.isdir(os.path.join(env_dir, co)) else []
+    cred = [f"Read({ed}/{n})" for n in names if n not in keep] + [f"Edit({ed}/**)", "Read(~/.aws/**)", "Edit(~/.aws/**)",
+                                                                  "Read(~/.kube/**)", "Edit(~/.kube/**)"]
+    pm["deny"] = addu(deny, OPS_DENY + cred + [f"Edit({tilde(p)})" for p in ops_paths])
+    pm["allow"] = (OPS_ALLOW_KUBE if kube else []) + (OPS_ALLOW_AWS if aws else [])
+    pm["defaultMode"] = "acceptEdits"
+    sb = o.setdefault("sandbox", {})
+    fs = sb.setdefault("filesystem", {})
+    fs["allowRead"] = [x for x in fs.get("allowRead") or [] if not (x == ed or x.startswith(ed + "/"))] \
+        + [f"{ed}/{n}" for n in sorted(keep)]
+    fs["denyRead"] = addu(fs.get("denyRead"), [ed, "~/.aws", "~/.kube"])
+    fs["denyWrite"] = addu(fs.get("denyWrite"), [tilde(p) for p in ops_paths])
+    net = sb.setdefault("network", {})
+    hosts = (kube or {}).get("api_hosts", []) + (aws or {}).get("hosts", [])
+    if hosts:
+        net["allowedDomains"] = addu(net.get("allowedDomains"), hosts)
+    pre = o.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    if not any("ops-guard.py" in json.dumps(h) for h in pre):
+        pre.append({"matcher": "Bash", "hooks": [{"type": "command", "command": guard_cmd, "timeout": 15, "onFailure": "block"}]})
+    return o
 
 
 GUARD_DENY = ["Bash(rm -rf*)", "Bash(rm -fr*)", "Bash(rm -Rf*)", "Bash(rm -fR*)", "Bash(rm -r -f*)", "Bash(rm -f -r*)",
@@ -737,6 +854,10 @@ def main():
                     help="replace //**/.claude/settings*.json and //**/.envrc with per-folder rules")
     ap.add_argument("--golangci-cache", action="store_true",
                     help="company-scoped GOLANGCI_LINT_CACHE on allowWrite")
+    ap.add_argument("--ops-role", action="store_true", help="ops-claude per company in --ops-config (round 15)")
+    ap.add_argument("--ops-config", help='JSON {"<co>": {"kube": {...}, "aws": {...}}}: read-only pointers only')
+    ap.add_argument("--kubectl-bin", default=shutil.which("kubectl") or "/opt/homebrew/bin/kubectl")
+    ap.add_argument("--direnv-bin", default=shutil.which("direnv") or "")
     ap.add_argument("--guard-denies", action="store_true", help="company Bash denies for rm -rf (all forms) and git reset --hard")
     ap.add_argument("--guard-skip", action="append", default=[], help="company left out of --guard-denies (repeatable)")
     ap.add_argument("--company-allows", help='JSON {"<co>": {"<repo>": ["Bash(...)", ...]}}: repo allow lists moved to the company')
@@ -838,6 +959,18 @@ def main():
         if "*" in p.get("no_prompt_repos", []):
             die(f"--ci-policy {co}: '*' in no_prompt_repos would skip the prompt everywhere")
     roots = {co: [os.path.realpath(exp(r)) for r in c.get("roots", [])] for co, c in comps.items()}
+    ops = {}
+    if a.ops_role:
+        if not a.ops_config:
+            die("--ops-role needs --ops-config")
+        for co, cfg in load(a.ops_config).items():
+            if co.startswith("_"):
+                continue
+            if co not in comps:
+                die(f"--ops-config names {co}, which is not in the map")
+            if any(":" in r for r in roots[co]):
+                die(f"{co}: a folder with ':' cannot be pinned in ops-claude")
+            ops[co] = ops_check(co, cfg, a.env_dir)
     for co in a.guard_skip:
         if co not in comps:
             die(f"--guard-skip names {co}, which is not in the map")
@@ -1209,6 +1342,17 @@ def main():
             if any(x.startswith(f"Bash({CORE_PYTEST}") or x.startswith(f"Bash({helper_path(a.bin_root, co, CORE_PYTEST)}")
                    for x in pm.get("allow", []) or []):
                 warn.append(f"{co}: allow rule for {CORE_PYTEST} found; the ask rule still wins")
+        if co in ops:
+            kube, aws = ops[co]
+            obin = os.path.join(a.bin_root, co, "ops")
+            osp = os.path.join(os.path.dirname(os.path.dirname(sp)), ".claude", "ops-settings.json")
+            paths = [osp, obin, os.path.join(a.bin_root, co, "ops-claude")]
+            pm = ns.setdefault("permissions", {})
+            pm["deny"] = addu(pm.get("deny"), [f"Edit({tilde(osp)})"])
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), [tilde(osp)])
+            gcmd = f'"{a.helper_python}" "{os.path.join(obin, "ops-guard.py")}" {co}'
+            ops_out[co] = (osp, obin, ops_overlay(ns, co, kube, aws, a.env_dir, gcmd, paths))
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
     # ---- gh config folders -------------------------------------------------------------------
@@ -1335,6 +1479,48 @@ def main():
                 t = t.replace(k, v)
             plan.stage(h, t, 0o555)
             helpers.append((co, h))
+
+    # ---- ops role (round 15) -------------------------------------------------------------------
+    ops_report = []
+    if a.ops_role:
+        def src_of(n):
+            return next((p for p in (os.path.join(here, n), os.path.join(here, "..", "lib", n)) if os.path.isfile(p)), None) \
+                or die(f"{n} not found next to this script or in ../lib")
+        wsrc, gsrc, rsrc = open(src_of("ops-claude.in")).read(), open(src_of("ops-guard.py")).read(), open(src_of("ops.md")).read()
+        ksrc = None
+        for co, (osp, obin, ov) in ops_out.items():
+            kube, aws = ops[co]
+            h = helper_path(a.bin_root, co, "ops-claude")
+            ed = os.path.join(a.env_dir, co)
+            vals = {"@CO@": co, "@OPS_SETTINGS@": osp, "@ROLE@": os.path.join(obin, "ops.md"), "@OPS_BIN@": obin,
+                    "@LAUNCHER@": a.launcher, "@DIRENV@": a.direnv_bin, "@SELF@": h,
+                    "@KUBECONFIG@": os.path.join(ed, kube["kubeconfig"]) if kube else "",
+                    "@AWS_PROFILE@": aws["profile"] if aws else "", "@AWS_CONFIG@": os.path.join(ed, aws["config"]) if aws else "",
+                    "@ROOTS@": ":".join(roots[co])}
+            t = wsrc
+            for k, v in vals.items():
+                if any(c in v for c in '"\\\n$`'):
+                    die(f"unsupported character in {k} value {v}")
+                t = t.replace(k, v)
+            plan.stage(h, t, 0o555)
+            plan.stage(os.path.join(obin, "ops-guard.py"), gsrc, 0o555)
+            plan.stage(os.path.join(obin, "ops.md"), rsrc.replace("@CO@", co), 0o444)
+            plan.stage(osp, dump(ov), 0o444)
+            if kube:
+                ksrc = ksrc or open(src_of("kubectl-ro.in")).read()
+                kt = ksrc
+                for k, v in (("__CO__", co), ("__KUBECONFIG__", vals["@KUBECONFIG@"]), ("__CONTEXT__", kube["context"]),
+                             ("__KUBECTL__", a.kubectl_bin), ("__AWSDIR__", "")):
+                    kt = kt.replace(k, v)
+                plan.stage(os.path.join(obin, "kubectl-ro"), kt, 0o555)
+                if not os.path.isfile(vals["@KUBECONFIG@"]):
+                    warn.append(f"{co}: ops kubeconfig {tilde(vals['@KUBECONFIG@'])} does not exist yet; ops-claude starts with "
+                                "Kubernetes off until it is built from the read-only ServiceAccount (docs/ops-role.md)")
+            if aws and not os.path.isfile(vals["@AWS_CONFIG@"]):
+                warn.append(f"{co}: ops AWS config {tilde(vals['@AWS_CONFIG@'])} does not exist yet; AWS stays off")
+            ops_report.append(f"  {co}: {tilde(h)}; settings {tilde(osp)}; kubernetes "
+                              f"{'pointer ' + tilde(vals['@KUBECONFIG@']) + ' (' + kube['context'] + ')' if kube else 'off'}; "
+                              f"aws {'profile ' + aws['profile'] if aws else 'off'}")
 
     # ---- crisol-sync and branch-upstream helpers ----------------------------------------------
     crisol_helpers = []
@@ -1716,6 +1902,14 @@ def main():
         say(f"  every company allows: {', '.join(CRISOL_ALLOW)}")
     else:
         say("  not changed (no --crisol-artifacts)")
+    say("[ops role (round 15)]")
+    if a.ops_role:
+        for l in ops_report or ["  no company in --ops-config"]:
+            say(l)
+        if ops_report:
+            say("  open: orca terminal create --worktree path:<abs> --title ops --command ~/.claude/company-bin/<co>/ops-claude --json")
+    else:
+        say("  not changed (no --ops-role)")
     say("[guard denies (round 12)]")
     if a.guard_denies:
         say(f"  rules: {', '.join(GUARD_DENY)}")
@@ -1821,6 +2015,7 @@ allow_report = []
 guard_report = []
 plant_report = []
 golangci_dirs = []
+ops_out = {}
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,13 @@
+{
+  "_comment": "session-fixes --ops-role --ops-config ops/ops-config.json. Pointers only, no credentials. Lines active on 2026-11-24: cryptospace and cincel.",
+  "cryptospace": {
+    "kube": {
+      "kubeconfig": "kubeconfig-readonly",
+      "context": "cryptospace-readonly",
+      "api_hosts": [
+        "564131BD8FB29A45007536FC26041CA0.gr7.us-east-1.eks.amazonaws.com"
+      ]
+    }
+  },
+  "cincel": {}
+}
