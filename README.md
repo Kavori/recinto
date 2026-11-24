@@ -261,4 +261,5 @@ lib/orca-session.in        Orca worktrees and Claude sessions for a company's ow
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 examples/companies.example.json
+examples/company-allows.example.json
 ```

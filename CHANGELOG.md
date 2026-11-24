@@ -4,6 +4,24 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 12 (2026-11-24)
+
+Repository allow lists move into the company settings: `--company-allows FILE`
+(`examples/company-allows.example.json`). This goes with removing the committed `permissions` blocks from
+the repositories.
+
+- FILE maps company, then source repository, to rules. Each rule is checked before anything is
+  written. Accepted: `Bash(<command>)` with a fixed command word, `mcp__<server>__<tool>` without
+  wildcards, and bare `Read`/`Glob`/`Grep`. Refused, and the run stops: Edit/Write/WebFetch, `Bash(*)`,
+  shell operators, `rm`, `sudo`, shells, `curl`/`ssh`, cloud and cluster tools, `git push/reset/clean/config`,
+  `gh pr merge`, `glab mr merge`, `gh auth`, `docker run/exec`, and word prefixes of those (`git *`).
+- Bare `Read`/`Glob`/`Grep` become `Read(//<folder>/**)` for the company's own folders. A folder that
+  holds a nested company (for example kavori/cryptospace) is left out, so the rule never reaches
+  another company.
+- Deny and ask rules are not touched and still win. The report names every allow that an ask or
+  deny shadows (for example `docker compose` under an ask on `docker`).
+- Rules are only added. To take one back, delete it from the company settings or run `rollback <ts>`.
+
 ## Round 11 (2026-11-24)
 
 Env unblock, template side. New flags: `--env-reads`, `--pnpm-locks`, `--watchman-off`,

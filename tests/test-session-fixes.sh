@@ -1010,6 +1010,79 @@ chk "round 11 rollback restores settings, launcher, map" test "$(snap)" = "$befo
 chk "round 11 rollback removes the stubs and helpers" test -z "$(find "$HOME/.claude/company-bin" -name watchman -o -name orca-session 2>/dev/null)"
 git -C "$PY" worktree remove --force "$HO/client/worktrees/h1"; git -C "$PY" worktree remove --force "$HO/client/worktrees/h2"
 
+echo "[round 12: repository allow lists moved into the company settings (--company-allows)]"
+CA="$T/allows.json"
+cat > "$CA" <<'X'
+{"_comment": "repo allow lists, by company and source repository",
+ "acme": {"website": ["Read", "Glob", "Grep", "Bash(npm run dev)", "Bash(git status*)", "Bash(ls*)"],
+          "shop": ["Bash(pnpm exec *)", "Bash(docker compose -f docker/dev.yml ps)", "mcp__khq__khqctl_wiki_get",
+                   "Bash(psql \"postgresql://postgres:postgres@127.0.0.1:54322/postgres\" *)"]},
+ "globex": {"backend/core": ["Bash(just :*)", "Bash(ruff :*)", "Bash(git diff:*)"]}}
+X
+jq '.permissions.ask = ((.permissions.ask // []) + ["Bash(docker*)"])' "$KS" > "$T/k" && mv "$T/k" "$KS"
+declare -A al12 dn12; for co in umbrella hooli acme globex initech personal; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  al12[$co]="$(jq -c '.permissions.allow // []' "$f")"; dn12[$co]="$(jq -c '[(.permissions.deny // [])|unique, (.permissions.ask // [])|unique]' "$f")"; done
+before12="$(snap)"
+o12="$(python3 "$S" --company-allows "$CA" 2>&1)"
+chk "round 12 dry run writes nothing" test "$(snap)" = "$before12"
+chk "r12 dry run: acme summary" grep -q 'acme: .* allow rule(s) from website, shop' <<<"$o12"
+chk "r12 dry run: docker allow reported as shadowed by the ask rule" grep -q 'Bash(docker compose -f docker/dev.yml ps) (from shop) overlaps Bash(docker\*)' <<<"$o12"
+chk "r12 dry run: bare Read narrowed, nested companies left out" sh -c "grep -q 'acme: Read (from website) narrowed to the company' <<'Y' && grep -q 'left out (holds another company): .*acme/globex' <<'Y2'
+$o12
+Y
+$o12
+Y2"
+o12="$(APPLY=1 python3 "$S" --company-allows "$CA" 2>&1)"
+ts12="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o12")"
+chk "round 12 apply prints rollback ts" test -n "$ts12"
+for r in 'Bash(npm run dev)' 'Bash(git status*)' 'Bash(pnpm exec *)' 'mcp__khq__khqctl_wiki_get' 'Bash(psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" *)'; do
+  chk "acme allow: $r" jq -e --arg r "$r" '.permissions.allow|index($r)' "$KS"
+done
+chk "acme: no bare Read/Glob/Grep allow" test "$(jq '[.permissions.allow[]|select(.=="Read" or .=="Glob" or .=="Grep")]|length' "$KS")" = 0
+chk "acme: Read narrowed to its own folders (internal, shop, tools)" sh -c "for d in internal shop tools; do jq -e --arg r \"Read(//${PR#/}/acme/\$d/**)\" '.permissions.allow|index(\$r)' '$KS' >/dev/null || exit 1; done"
+chk "acme: no Read allow reaches globex, initech or the whole acme folder" test "$(jq --arg g "//${PR#/}/acme/globex" --arg i "//${PR#/}/acme/initech" --arg a "Read(//${PR#/}/acme/**)" '[.permissions.allow[]|select(startswith("Read(" + $g) or startswith("Read(" + $i) or .==$a)]|length' "$KS")" = 0
+chk "globex allows: just, ruff, git diff" test "$(jq '[.permissions.allow[]|select(.=="Bash(just :*)" or .=="Bash(ruff :*)" or .=="Bash(git diff:*)")]|length' "$CRS")" = 3
+chk "globex: none of acme's rules" test "$(jq '[.permissions.allow[]|select(test("npm run dev|pnpm|mcp__khq|psql"))]|length' "$CRS")" = 0
+for co in umbrella hooli initech personal; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: allow list unchanged" test "$(jq -c '.permissions.allow // []' "$f")" = "${al12[$co]}"; done
+for co in umbrella hooli acme globex initech personal; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: deny and ask rules unchanged (they still win)" test "$(jq -c '[(.permissions.deny // [])|unique, (.permissions.ask // [])|unique]' "$f")" = "${dn12[$co]}"; done
+chk "user: merge denies kept" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Bash(glab mr merge*)" or .=="Bash(gh pr merge*)")]|length')" = 2
+o12b="$(APPLY=1 python3 "$S" --company-allows "$CA" 2>&1)"
+chk "round 12 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o12b"
+o="$(python3 "$S" 2>&1)"
+chk "r12 without the flag: not changed" grep -q 'not changed (no --company-allows)' <<<"$o"
+bad12() { printf '{"acme": {"r": [%s]}}' "$2" > "$T/bad.json"; local before o; before="$(snap)"; o="$(python3 "$S" --company-allows "$T/bad.json" 2>&1)"; local rc=$?
+  chk "r12 refuses $1" sh -c "test $rc != 0 && test '$(snap)' = '$before' && grep -q -- '--company-allows acme/r' <<'Y'
+$o
+Y"; }
+bad12 "rm" '"Bash(rm -rf:*)"'
+bad12 "a bare Bash wildcard" '"Bash(*)"'
+bad12 "a bare Bash" '"Bash"'
+bad12 "Edit allows" '"Edit(**)"'
+bad12 "Write allows" '"Write(**/src/**)"'
+bad12 "WebFetch" '"WebFetch"'
+bad12 "git push" '"Bash(git push origin*)"'
+bad12 "git reset" '"Bash(git reset:*)"'
+bad12 "gh pr merge" '"Bash(gh pr merge 1)"'
+bad12 "glab mr merge" '"Bash(glab mr merge*)"'
+bad12 "a word prefix of a refused command (git *)" '"Bash(git *)"'
+bad12 "aws" '"Bash(aws s3 ls)"'
+bad12 "kubectl" '"Bash(kubectl get pods)"'
+bad12 "curl" '"Bash(curl https://x)"'
+bad12 "sudo" '"Bash(sudo ls)"'
+bad12 "a shell" '"Bash(bash -c x)"'
+bad12 "shell operators" '"Bash(npm run x && curl y)"'
+bad12 "an MCP wildcard" '"mcp__khq__*"'
+bad12 "a leading wildcard" '"Bash(* --version)"'
+printf '{"nope": {"r": ["Bash(ls)"]}}' > "$T/bad.json"
+chk "r12 refuses a company not in the map" sh -c "! python3 '$S' --company-allows '$T/bad.json' >/dev/null 2>&1"
+printf '{"acme": ["Bash(ls)"]}' > "$T/bad.json"
+chk "r12 refuses a list without source repositories" sh -c "! python3 '$S' --company-allows '$T/bad.json' >/dev/null 2>&1"
+APPLY=1 python3 "$S" rollback "$ts12" >/dev/null 2>&1
+chk "round 12 rollback restores the settings" test "$(snap)" = "$before12"
+chk "example allows file is valid and passes the checks" sh -c "cd '$T' && python3 '$S' --company-allows '$R/examples/company-allows.example.json' >/dev/null 2>&1"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

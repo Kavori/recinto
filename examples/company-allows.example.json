@@ -1,0 +1,10 @@
+{
+  "_comment": "session-fixes.py --company-allows: allow rules that used to sit in a repository's committed .claude/settings.json, moved into its company's settings. Keys are companies from the company map, then the source repository (for the report), then the rules. Bare Read/Glob/Grep are narrowed to the company's own folders.",
+  "acme": {
+    "website": ["Read", "Glob", "Grep", "Bash(npm run dev)", "Bash(npm run build)", "Bash(git status*)", "Bash(git log*)", "Bash(ls*)"],
+    "api": ["Bash(npx vitest run)", "Bash(npx vitest run *)", "Bash(npm run lint)", "Bash(supabase status)", "mcp__khq__khqctl_wiki_get"]
+  },
+  "globex": {
+    "backend/core": ["Bash(just :*)", "Bash(ruff :*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"]
+  }
+}

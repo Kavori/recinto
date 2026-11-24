@@ -146,7 +146,14 @@ What it does (each part is idempotent; a second run reports 0 changes):
   25. orca-session (with --orca-helper): `create` copies the main checkout's generated .husky/_ into the
      new worktree when core.hooksPath is .husky/_ (or .husky), so hooks run in worktrees without husky
      writing the locked .git/config; `hooks WORKTREE` does the same for an existing worktree.
-
+  26. --company-allows FILE (round 12): the repositories' own allow lists move into the company
+     settings. FILE maps company -> {source repo -> [rules]}; every rule is checked first: only
+     Bash(<command>) with a fixed command word, mcp__<server>__<tool> without wildcards, and bare
+     Read/Glob/Grep. Bare Read/Glob/Grep become Read(//<folder>/**) for the company's own folders (a
+     nested company's folder is left out), so they never reach another company. Rules for merges, push,
+     reset, rm, sudo, cloud and cluster tools, shells, curl/ssh and Edit/Write/WebFetch are refused.
+     Deny and ask rules still win over allow; the report names every allow an ask or deny overlaps.
+     Rules are only added: to take one back, delete it from the company settings by hand.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -226,6 +233,74 @@ GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only i
                       "  local gd=\"${GIT_CONFIG_COUNT:-0}\"\n"
                       "  local -x GIT_CONFIG_COUNT=$((gd + 2)) \"GIT_CONFIG_KEY_$gd=branch.autoSetupMerge\" \"GIT_CONFIG_VALUE_$gd=false\" \\\n"
                       "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
+
+
+ALLOW_TOOLS = ("Read", "Glob", "Grep")
+ALLOW_REFUSED = ("rm", "sudo", "su", "aws", "gcloud", "az", "kubectl", "helm", "tofu", "terraform", "ssh", "scp",
+                 "sftp", "rsync", "curl", "wget", "nc", "eval", "exec", "bash", "sh", "zsh", "env", "xargs",
+                 "chmod", "chown", "ln", "dd", "security", "launchctl", "osascript", "op", "git push", "git reset",
+                 "git clean", "git config", "git remote add", "git remote set-url", "gh pr merge", "glab mr merge",
+                 "gh auth", "glab auth", "gh secret", "glab variable", "gh release", "docker run", "docker exec")
+
+
+def allow_problem(rule):
+    """None when a repository allow rule may move into the company settings, else why not."""
+    import re
+    if rule in ALLOW_TOOLS:
+        return None
+    if re.fullmatch(r"mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+", rule):
+        return None
+    m = re.fullmatch(r"Bash\((.+)\)", rule, re.S)
+    if not m:
+        return "only Bash(...), mcp__<server>__<tool> and bare Read/Glob/Grep move to the company settings"
+    cmd = m.group(1).strip()
+    if any(t in cmd for t in (";", "&", "|", "`", "$(", ">", "<", "\n")):
+        return "shell operators in an allow rule"
+    word = re.sub(r"(:\*|\*)$", "", cmd).strip()
+    if not word or not re.match(r"[A-Za-z0-9._/-]", word) or word.startswith(("*", "-")):
+        return "the rule has no fixed command word"
+    words = word.split()
+    for bad in ALLOW_REFUSED:
+        b = bad.split()
+        if words[:len(b)] == b or (len(words) < len(b) and b[:len(words)] == words and cmd.endswith("*")):
+            return f"'{bad}' commands are never pre-approved"
+    return None
+
+
+def allow_cmd(rule):
+    """The command text of a Bash(...) rule with its trailing wildcard removed."""
+    return rule[5:-1].strip().removesuffix(":*").removesuffix("*").strip() if rule.startswith("Bash(") else None
+
+
+def shadowed_by(rule, others):
+    """The first deny/ask rule that wins over a Bash allow rule (prefix overlap), or None."""
+    c = allow_cmd(rule)
+    if c is None:
+        return None
+    for o in others:
+        oc = allow_cmd(o)
+        if oc and (c.startswith(oc) or oc.startswith(c)):
+            return o
+    return None
+
+
+def read_scopes(co, roots):
+    """Folders a bare Read/Glob/Grep allow is narrowed to: the company's roots, minus nested companies."""
+    out, left = [], []
+    for r in roots[co]:
+        nested = [x for o, rs in roots.items() if o != co for x in rs if inside(x, r) and x != r]
+        if not nested:
+            out.append(r)
+            continue
+        for n in sorted(os.listdir(r)) if os.path.isdir(r) else []:
+            p = os.path.join(r, n)
+            if n.startswith(".") or not os.path.isdir(p) or os.path.islink(p):
+                continue
+            if any(inside(x, p) or inside(p, x) for x in nested):
+                left.append(p)
+                continue
+            out.append(p)
+    return out, left
 
 
 def pnpm_lock_paths(uid, tmp=None):
@@ -516,6 +591,7 @@ def main():
     ap.add_argument("--pnpm-tmp", help=argparse.SUPPRESS)   # tests: one temp folder instead of /tmp and /private/tmp
     ap.add_argument("--watchman-off", action="store_true", help="watchman stub on the session PATH (jest/metro crawl without it)")
     ap.add_argument("--crisol-artifacts", action="store_true", help="Edit allow for Crisol's docs/ai artifact folders")
+    ap.add_argument("--company-allows", help='JSON {"<co>": {"<repo>": ["Bash(...)", ...]}}: repo allow lists moved to the company')
     ap.add_argument("--crisol-helpers", action="store_true", help="install crisol-sync and branch-upstream for every company")
     ap.add_argument("--crisol-templates", default=os.path.join(HOME, ".claude/skills/crisol-bootstrap/templates"))
     ap.add_argument("--git-bin", default="/usr/bin/git")
@@ -598,6 +674,22 @@ def main():
         if "*" in p.get("no_prompt_repos", []):
             die(f"--ci-policy {co}: '*' in no_prompt_repos would skip the prompt everywhere")
     roots = {co: [os.path.realpath(exp(r)) for r in c.get("roots", [])] for co, c in comps.items()}
+    allows = {}
+    if a.company_allows:
+        for co, repos in load(a.company_allows).items():
+            if co.startswith("_"):
+                continue
+            if co not in comps:
+                die(f"--company-allows names {co}, which is not in the map")
+            if not isinstance(repos, dict) or not all(isinstance(v, list) and all(isinstance(x, str) for x in v)
+                                                      for v in repos.values()):
+                die(f"--company-allows {co}: a map of repository -> list of rules")
+            for repo, rules in repos.items():
+                for r in rules:
+                    why = allow_problem(r)
+                    if why:
+                        die(f"--company-allows {co}/{repo}: {r}: {why}")
+            allows[co] = repos
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     plan = Plan(apply, ts)
     warn = []
@@ -820,6 +912,31 @@ def main():
             for x in pm.get("deny") or []:
                 if "docs/ai" in x and "state.json" not in x:
                     warn.append(f"{co}: deny rule {x} overrides the Crisol artifact allow rules")
+        if co in allows:
+            pm = ns.setdefault("permissions", {})
+            up = us.get("permissions") or {}
+            winners = (pm.get("deny") or []) + (pm.get("ask") or []) + (up.get("deny") or []) + (up.get("ask") or [])
+            lines = []
+            scopes, left = read_scopes(co, roots)
+            add, done = [], set()
+            for repo, rules in allows[co].items():
+                for r in rules:
+                    rs = [f"Read(//{p.lstrip('/')}/**)" for p in scopes] if r in ALLOW_TOOLS else [r]
+                    for x in rs:
+                        if x not in add:
+                            add.append(x)
+                    if r in ALLOW_TOOLS and r not in done:
+                        done.add(r)
+                        lines.append(f"  {co}: {r} (from {repo}) narrowed to the company's own folders: "
+                                            + ", ".join(tilde(p) for p in scopes))
+                        for p in left:
+                            lines.append(f"    left out (holds another company): {tilde(p)}")
+                    w = shadowed_by(r, winners)
+                    if w:
+                        lines.append(f"  {co}: {r} (from {repo}) overlaps {w}, which wins where both match")
+            new_rules = [x for x in add if x not in (pm.get("allow") or [])]
+            pm["allow"] = addu(pm.get("allow"), add)
+            allow_report.extend([f"  {co}: {len(add)} allow rule(s) from {', '.join(allows[co])}; {len(new_rules)} new"] + lines)
         if a.orca_runtime_read:
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["allowRead"] = addu(fs.get("allowRead"), [a.orca_file])
@@ -1321,6 +1438,12 @@ def main():
         say(f"  every company allows: {', '.join(CRISOL_ALLOW)}")
     else:
         say("  not changed (no --crisol-artifacts)")
+    say("[company allows (round 12)]")
+    if a.company_allows:
+        for l in allow_report or ["  no company in the file"]:
+            say(l)
+    else:
+        say("  not changed (no --company-allows)")
     say("[nested .envrc]")
     if a.nested_envrc:
         for l in envrc_report or ["  none found"]:
@@ -1397,6 +1520,7 @@ plan_extra, pending, fixes_report, mirror_report, gh_log_report = {}, {}, [], []
 wt_report, wt_dropped = [], []
 husky_report, env_report, envrc_report = [], [], []
 secret_report = []
+allow_report = []
 
 if __name__ == "__main__":
     main()

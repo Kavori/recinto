@@ -371,6 +371,17 @@ Each changed file is backed up as `<file>.bak-sessfix-<ts>` and listed in
 Re-run it after cloning a repository or adding a worktree, then restart the company's sessions.
 Tests: `tests/test-session-fixes.sh`.
 
+### Round 12: repository allow lists in the company settings
+
+Flag: `--company-allows FILE`; see `examples/company-allows.example.json`. Run it together with removing
+the `permissions` blocks from the committed `.claude/settings.json` files. A repository's deny rules
+override the company template, and its allow rules applied to that one repository only.
+
+- The rules apply in every session of that company. Only the company's own list is used, and
+  bare `Read`/`Glob`/`Grep` are narrowed to the company's own folders.
+- Refused rules stop the run before anything is written (see CHANGELOG, round 12).
+- Deny and ask rules win over allow. The report lists the allows they shadow.
+
 ### Round 11: secret files, pnpm locks, watchman, Crisol artifacts, husky in worktrees
 
 Flags: `--env-reads --pnpm-locks --watchman-off --crisol-artifacts`, plus `--orca-helper` for the new
