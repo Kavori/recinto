@@ -1,0 +1,217 @@
+#!@PYTHON@ -I
+"""branch-upstream: record origin as the upstream of a branch, in one of THIS company's repositories.
+
+  branch-upstream [--repo REPO] [--dry-run] BRANCH
+
+Sets exactly two keys in the repository's .git/config, with git config --file:
+  branch.BRANCH.remote = origin
+  branch.BRANCH.merge  = refs/heads/BRANCH
+and prints them before and after. Nothing else: no other key, remote or file. BRANCH must pass
+git check-ref-format --branch and exist locally; the repository must have a remote named origin.
+REPO (default: the current folder's checkout, a worktree too) must be inside this company's folders
+(symlinks are resolved first). --dry-run shows the change without writing.
+
+Run it by its full path (@SELF@), as the whole Bash command in its own Bash call: only that runs
+outside the sandbox (sessions can't write .git/config), and Claude asks before every run.
+"""
+import os, pwd, re, subprocess, sys
+
+COMPANY = "@COMPANY@"
+MAP = "@MAP@"
+SELF = "@SELF@"
+STALE = (" If you ran it alone and still see this, this session started before the helper was installed (or"
+         " SANDBOX_RUNTIME=1 shows it is sandboxed): Claude Code reads its sandbox exceptions only when a"
+         " session starts, so start a new session, or ask the human to run the command in a terminal.")
+GIT = "@GIT@"
+REMOTE = "origin"
+
+
+def die(msg, code=2):
+    sys.stderr.write(f"branch-upstream: {msg}\n")
+    sys.exit(code)
+
+
+def usage():
+    sys.stderr.write(__doc__.replace("@SELF@", SELF).split("\n", 1)[1])
+    sys.exit(2)
+
+
+def inside(p, root):
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def load_roots():
+    import json
+    try:
+        with open(MAP) as f:
+            comps = json.load(f)["companies"]
+    except (OSError, ValueError, KeyError):
+        die(f"cannot read the company map {MAP}")
+    if COMPANY not in comps:
+        die(f"{COMPANY} is not in the company map")
+    return [(co, os.path.realpath(os.path.expanduser(r))) for co, c in comps.items() for r in c.get("roots", [])]
+
+
+def owner(p, roots):
+    best = None
+    for co, r in roots:
+        if inside(p, r) and (best is None or len(r) > len(best[1])):
+            best = (co, r)
+    return best[0] if best else None
+
+
+def own(p, roots, what):
+    rp = os.path.realpath(p)
+    o = owner(rp, roots)
+    if o != COMPANY:
+        die(f"{what} {rp} is {'in ' + o + chr(39) + 's folder' if o else 'outside every company folder'}; "
+            f"only {COMPANY}'s folders are allowed")
+    return rp
+
+
+def git(args, check=True):
+    """git with a fixed environment and no system or global config; never reads the repository's own config
+    except through --file."""
+    pw = pwd.getpwuid(os.getuid())
+    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "PATH": "/usr/bin:/bin", "LANG": "C",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run([GIT] + args, cwd="/", env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        die(f"cannot run git ({type(e).__name__})")
+    if check and r.returncode != 0:
+        die("git: " + (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1][:300], 1)
+    return r
+
+
+def common_dir(start, roots):
+    """(checkout, common .git folder) without running git in the repository."""
+    d = start
+    while not os.path.lexists(os.path.join(d, ".git")):
+        if os.path.dirname(d) == d:
+            die(f"{start} is not inside a git checkout")
+        d = os.path.dirname(d)
+    g = os.path.join(d, ".git")
+    if os.path.islink(g):
+        die(f"{g} is a symlink; refused")
+    if os.path.isfile(g):
+        with open(g) as f:
+            m = re.fullmatch(r"gitdir: (.+)\n?", f.read())
+        if not m:
+            die(f"{g} is not a worktree link")
+        gd = m.group(1) if os.path.isabs(m.group(1)) else os.path.join(d, m.group(1))
+        try:
+            with open(os.path.join(gd, "commondir")) as f:
+                c = f.read().strip()
+        except OSError:
+            die(f"{gd} has no commondir")
+        g = c if os.path.isabs(c) else os.path.join(gd, c)
+    g = own(g, roots, "git folder")
+    cfg = os.path.join(g, "config")
+    if os.path.islink(cfg) or not os.path.isfile(cfg):
+        die(f"{cfg} is not a regular file; refused")
+    return d, g, cfg
+
+
+def show(cfg, b):
+    out = {}
+    for k in ("remote", "merge"):
+        r = git(["config", "--file", cfg, "--get", f"branch.{b}.{k}"], check=False)
+        out[k] = r.stdout.strip() if r.returncode == 0 else None
+    return out
+
+
+def snapshot(cfg):
+    return git(["config", "--file", cfg, "--list", "--null"]).stdout
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+    if os.environ.get("CLAUDE_COMPANY") != COMPANY:
+        die(f"this is {COMPANY}'s tool; the session's CLAUDE_COMPANY is {os.environ.get('CLAUDE_COMPANY') or 'not set'}")
+    pos, repo, dry, i = [], None, False, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--dry-run":
+            dry = True
+        elif a == "--repo" or a.startswith("--repo="):
+            if repo is not None:
+                die("--repo given twice")
+            if a == "--repo":
+                i += 1
+                if i >= len(argv):
+                    die("--repo needs a folder")
+                repo = argv[i]
+            else:
+                repo = a.split("=", 1)[1]
+        elif a == "--remote" or a.startswith("--remote="):
+            v = a.split("=", 1)[1] if "=" in a else (argv[i + 1] if i + 1 < len(argv) else "")
+            i += 0 if "=" in a else 1
+            if v != REMOTE:
+                die(f"only the remote {REMOTE} is supported")
+        elif a == "--":
+            pos += argv[i + 1:]
+            break
+        elif a.startswith("-"):
+            die(f"option {a} is not supported (only --repo, --dry-run)")
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) != 1:
+        usage()
+    b = pos[0]
+    if not b or b.startswith("-") or b in ("HEAD", "@") or "@{" in b:
+        die(f"{b!r} is not a supported branch name")
+    r = git(["check-ref-format", "--branch", b], check=False)
+    if r.returncode != 0 or r.stdout.strip() != b:
+        die(f"{b!r} is not a valid branch name (git check-ref-format --branch)")
+    roots = load_roots()
+    start = own(repo if repo else os.getcwd(), roots, "folder")
+    top, gdir, cfg = common_dir(start, roots)
+    if git(["config", "--file", cfg, "--get", f"remote.{REMOTE}.url"], check=False).returncode != 0:
+        die(f"{top} has no remote named {REMOTE}")
+    if git(["--git-dir", gdir, "-c", "core.fsmonitor=false", "show-ref", "--verify", "--quiet", f"refs/heads/{b}"],
+           check=False).returncode != 0:
+        die(f"{top} has no local branch {b}")
+    want = {"remote": REMOTE, "merge": f"refs/heads/{b}"}
+    before = show(cfg, b)
+    print(f"repository: {top}")
+    print(f"config:     {cfg}")
+    for k in ("remote", "merge"):
+        print(f"before: branch.{b}.{k} = {before[k] if before[k] is not None else '(not set)'}")
+    if before == want:
+        print("already set; nothing to change")
+        return
+    if dry:
+        for k in ("remote", "merge"):
+            print(f"after (dry run, not written): branch.{b}.{k} = {want[k]}")
+        return
+    try:
+        os.close(os.open(cfg, os.O_WRONLY | os.O_APPEND))
+    except PermissionError:
+        die(f"cannot write {cfg}, so this ran inside the sandbox. Run it by its full path, {SELF}, as the whole Bash "
+            "command, in its own Bash call (no cd &&, ;, pipes, redirects, env prefixes or $(...)); pass --repo REPO."
+            + STALE)
+    snap = snapshot(cfg)
+    for k in ("remote", "merge"):
+        git(["config", "--file", cfg, f"branch.{b}.{k}", want[k]])
+    after = show(cfg, b)
+    for k in ("remote", "merge"):
+        print(f"after:  branch.{b}.{k} = {after[k]}")
+    # nothing but the two keys may have changed
+    strip = lambda s: sorted(e for e in s.split("\0") if e and not e.lower().startswith(f"branch.{b.lower()}.remote\n")
+                             and not e.lower().startswith(f"branch.{b.lower()}.merge\n"))
+    if strip(snap) != strip(snapshot(cfg)) or after != want:
+        die("WARNING: the config changed in an unexpected way; check it", 1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"internal error ({type(e).__name__})", 1)

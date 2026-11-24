@@ -77,10 +77,17 @@ and literal `sh -c '...'` scripts, is a known read with a literal subcommand:
 `glab issue list|view`, `glab repo view`, `glab auth status`, `glab job trace|view`, and plain-GET
 `gh api`/`glab api` reads. Redirects (`> file`, `2>&1`, `< file`), pipes (`| grep`, `| jq`) and variables
 or `$( )` used as arguments (`gh run view "$id" --log-failed`) are fine. It still asks when the command uses
-`eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command, glab/gh handed to another
-program (`xargs`, `env`, `find -exec`, ...), interpreter code that mentions glab/gh (`python -c`,
-`node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand (`gh $SUB view`), or any other
-glab/gh call.
+`eval`, backticks, `sh -c` with a variable, a `$VAR` or `$( )` as a command that could start CI work
+(no arguments, or gh/glab, `gh workflow`, `glab ci` ... in its place would make a CI verb or a non-GET
+api call), glab/gh handed to another program (`xargs`, `env`, `find -exec`, ...), interpreter code that
+mentions glab/gh (`python -c`, `node -e`, `perl -e`, `awk`, ...), a variable as the glab/gh subcommand
+(`gh $SUB view`), or any other glab/gh call.
+A `$VAR` command word that can't be CI work does not prompt: `$B/tool ...` (judged by its last path
+part), a `$B` set to a literal earlier in the same command, or `$GH run view 1` (a read whatever it
+holds). Heredoc bodies are data: a shell, `eval`, `xargs`, `ssh` or `source` reading a heredoc that
+mentions glab/gh asks; an interpreter (`python3 - <<EOF`, `node <<EOF` ...) asks only when that body
+can also start a process (`subprocess`, `os.system`, `child_process`, `system(`, backticks ...), so a
+script that writes HTML or docs naming `gh pr create` runs without a prompt.
 
 **Why this design:**
 - **Prompting is the default.** A new repository, typically a new infra repo, prompts until someone lists it as safe. `prompt_repos` always wins, so a broad `no_prompt_repos` glob can't cover infra by accident. A bare `*` in `no_prompt_repos` is refused.
@@ -233,8 +240,8 @@ What it changes, and nothing else:
 
 **Built-in Claude Code sandbox limits (same in every company, not set by these settings):**
 - No writes under `.claude/skills`, `.claude/agents` or `.claude/commands` in the project, and
-  `allowWrite` can't open them. A write-mode `crisol-sync` must run outside the session
-  (`crisol-sync --check` works). The same applies to `lessons.md` and other files kept under
+  `allowWrite` can't open them. A write-mode `crisol-sync` must run outside the sandbox: use the
+  `crisol-sync` helper (`--crisol-helpers`). The same applies to `lessons.md` and other files kept under
   `.claude/skills`.
 - `diff -`, `diff /dev/fd/0` and `diff <(...)` fail with "Operation not permitted" even with no rules.
   Use `git diff --no-index -- - FILE`, `cmp - FILE`, or write to `$TMPDIR` and diff two files.
@@ -249,6 +256,9 @@ What it changes, and nothing else:
 - Crisol `state.json` denies committed in a repository's `.claude/settings.json` also become
   sandbox denies, so `crisol-state` can't write. Remove them in the repository. Crisol's
   `guard-artifacts.sh` hook still blocks direct Edit/Write of `state.json`.
+
+- `--crisol-helpers`: installs `lib/crisol-sync.in` and `lib/branch-upstream.in` for every company; see below.
+  `--crisol-templates` and `--git-bin` (default `/usr/bin/git`) are written into each copy.
 
 - `--orca-helper`: installs `lib/orca-session.in` as `~/.claude/company-bin/<co>/orca-session` (mode 555)
   for every company; see below. `--helper-python` (default `/usr/bin/python3`) and `--orca-cli`
@@ -288,6 +298,48 @@ Claude ask before every run (ask beats allow, and "don't ask again" can't skip i
 change the helper: `~/.claude/company-bin` is in the sandbox `denyWrite` and has an `Edit(...)` deny.
 Tests: `tests/test-session-fixes.sh` (fake Orca CLI).
 
+### Crisol sync and branch upstreams: `lib/crisol-sync.in`, `lib/branch-upstream.in`
+
+`--crisol-helpers` installs two narrow helpers for every company, set up like `orca-session`:
+`~/.claude/company-bin/<co>/crisol-sync` and `.../branch-upstream`, mode 555, only their exact
+paths in `sandbox.excludedCommands`, ask rules for the path and the bare name (Claude asks before
+every run, `bypassPermissions` too), denyWrite + Edit deny on `~/.claude/company-bin`. Both refuse a
+repository or worktree outside the session's own company (`CLAUDE_COMPANY`, realpath), and the
+company guard hook already blocks such paths in the command.
+
+`crisol-sync [REPO] [--write [--force]] [--json] [--source DIR]`
+- `--check` by default; writing needs `--write`; `--force` only with `--write`. Never commits, never runs git.
+- Runs the installed Crisol copy, `~/.claude/skills/crisol-bootstrap/templates/crisol-feat/bin/crisol-sync`
+  (`--crisol-templates`), with `python3 -I -B` and a fixed environment, never the repository's copy (a
+  session can change repository files; it reports whether the repository's copy matches). That
+  templates folder gets denyWrite + Edit deny in every company, and the helper refuses it when it is
+  a symlink or group/other writable.
+- `--source` must be inside the templates folder. Symlinked or hard-linked targets under
+  `.claude/skills/crisol-feat` and `.claude/agents` (and symlinks on the way there) are refused.
+- Needed because `.claude/skills` is a built-in sandbox write deny: write mode can't run in a session otherwise.
+
+`branch-upstream [--repo REPO] [--dry-run] BRANCH`
+- Sets only `branch.<b>.remote=origin` and `branch.<b>.merge=refs/heads/<b>`, with `git config --file`
+  on the repository's common config (from a worktree too), and prints before and after. `--dry-run`
+  writes nothing.
+- Refuses names that fail `git check-ref-format --branch`, `HEAD`, `@{...}`, branches that don't exist
+  locally, repositories without `origin`, any other remote, key or option. Checks that nothing else in
+  the config changed. git runs with no system or global config and never reads the repository's
+  config except through `--file`.
+- `.git/config` stays read-only for sessions; `hooksPath`, `fsmonitor`, `sshCommand` and credential
+  settings are never touched.
+
+Both detect a sandboxed run (`cd DIR && ...`, pipes, `;`) and say to run them alone by full path.
+Claude Code reads `sandbox.excludedCommands` and the ask rules only when a session starts. A session
+started before a helper was installed runs it inside the sandbox (no prompt, auto mode allows it), so
+write mode fails with "so this ran inside the sandbox": the message now says to start a new session.
+Restart company sessions after every apply.
+
+`git worktree add` from a session fails with "could not create directory of '.git/worktrees/<n>':
+Operation not permitted" once a repository has a worktree: Claude Code's built-in sandbox protection
+of existing `.git/worktrees` entries, not a company rule. Use `orca-session create REPO NAME` for
+repositories registered in Orca, or create the worktree outside the session.
+
 ### Bitbucket pipelines: `lib/bb-pipelines`
 
 A read-only Pipelines viewer for sessions: `bb-pipelines <repo> [n]`, `bb-pipelines <repo> steps <build>`,
@@ -316,7 +368,54 @@ Checks and warnings in the dry run:
 
 Each changed file is backed up as `<file>.bak-sessfix-<ts>` and listed in
 `~/.claude/session-fixes/<ts>.json`, which `rollback <ts>` reads. A second run reports 0 changes.
-Re-run it after cloning a repository or adding a worktree. Tests: `tests/test-session-fixes.sh`.
+Re-run it after cloning a repository or adding a worktree, then restart the company's sessions.
+Tests: `tests/test-session-fixes.sh`.
+
+### Round 11: secret files, pnpm locks, watchman, Crisol artifacts, husky in worktrees
+
+Flags: `--env-reads --pnpm-locks --watchman-off --crisol-artifacts`, plus `--orca-helper` for the new
+orca-session. Each is idempotent and rolls back with `rollback <ts>`; restart company sessions after
+applying (sandbox rules, PATH and excludedCommands load at session start).
+
+- **`--env-reads`: the secret-file denies live in the company settings.** Every company gets Read and
+  Edit denies, at any depth, for the names that are never committed: `.env`, `.env.local`,
+  `.env.*.local`, `.dev.vars`, `.dev.vars.local`, `.env.keys`, `firebase-adminsdk-*.json`,
+  `serviceAccount*.json`, `AuthKey_*.p8`. Untracked secret-looking files found in a checkout or
+  worktree (`.env.<x>`, `.dev.vars.<x>`, `local.yaml`/`local.yml`; template suffixes such as
+  `.example`, `.sample`, `.template` excluded; `node_modules` and the other pruned folders skipped) get
+  `Read(//<path>)` and `Edit(//<path>)`. Tracked files stay readable (`.env.example`, Expo's committed
+  `.env.development`/`.env.production`, `.dev.vars.example`), so `git status`, lint-staged and
+  `expo lint` work. A tracked file that matches the secret list is reported. With this in place a
+  repository's own `permissions` block can go (see below). `lib/generate.py` writes the same static list.
+- **`--pnpm-locks`: pnpm's process locks.** pnpm 11+ keeps them in `$XDG_RUNTIME_DIR` or `/tmp`
+  (`pnpm-store-operation-locks-<uid>`, `pnpm-dir-locks-<uid>`, `pnpm-modules-swaps-<uid>`,
+  `pnpm-verify-deps-install-locks-<uid>`); `/tmp` is not writable in the sandbox, so `pnpm install`,
+  and `pnpm lint/test/typecheck` through `verifyDepsBeforeRun`, stopped on
+  `ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK`. The user `allowWrite` gets exactly those four folders
+  (`/tmp` and `/private/tmp` spellings), created 0700 on apply. The store (`~/Library/pnpm`) was
+  already writable; the `<pkg>_tmp_<pid>` folders pnpm writes inside `node_modules` are in the repo.
+  Still blocked, by Claude Code's built-in protected paths (no setting opens them): packages that
+  ship `.vscode/`, `.idea/`, `.claude/settings*.json`, `.mcp.json` or shell rc files (dockerode,
+  resolve). Install those outside the session (Orca terminal or your shell), then lint/test inside.
+- **`--watchman-off`: jest and metro without watchman.** A `watchman` stub (mode 555) in each
+  company's `company-bin`, first on the session PATH, exits 1, so jest and metro use their own
+  crawler (jest 29 treats it as not installed; jest 30 logs one "Retrying once with node crawler"
+  warning). Watchman's state folder is not opened: the daemon runs outside the sandbox and its
+  triggers run commands there. `jest --no-watchman` in scripts avoids the warning.
+- **`--crisol-artifacts`: Crisol's subagent writes.** Edit allow rules for `docs/ai/features/**`,
+  `docs/ai/records/**`, `docs/ai/debt/**` and `docs/ai/lessons-index.md`, so background subagents
+  (analyzer `analysis-N.md`, curator `lessons.md` and records) need no prompt they can't show. No
+  sandbox path changes (these are inside the repository); `state.json` and evidence stay with
+  Crisol's guard hook, and no state.json deny is added. `.claude/skills/crisol-feat/local/lessons.md`
+  stays a built-in protected path (crisol-sync --write or a human).
+- **husky in worktrees (orca-session).** `husky` can't install in a session: it runs
+  `git config core.hooksPath .husky/_` (".git/config: could not lock config file") and `.husky` is
+  write-denied anyway. Hooks in a linked worktree need the generated `.husky/_` there. `orca-session
+  create` now copies the main checkout's `.husky/_` (regular files only, nothing overwritten, no git
+  config written) into the new worktree when `core.hooksPath` is `.husky/_` or `.husky`; `orca-session
+  hooks WORKTREE` does it for an existing worktree. The main checkout's `.husky/**` is write-denied to
+  sessions, so what is copied is what `npm install` generated outside them. If the main checkout has
+  no `.husky/_`, run `npm install` there outside Claude sessions.
 
 ## Repository rules this template cannot change
 
@@ -331,6 +430,17 @@ A repository's committed `.claude/settings.json` loads in every session started 
   files at any depth in the repository, not only at its root. They block `.env.example`, and
   `git status` fails with "Operation not permitted" on such files. Deny the secret names instead (the list under
   `--env-templates`).
+  When such files are tracked (`.env.example`, or committed public `.env.development`), `git status`
+  and `git diff` print "Operation not permitted" for each, and lint-staged (the husky pre-commit) turns
+  those lines into a bad pathspec and fails before any task runs. Replace `Read(./.env.*)` with
+  `Read(./.env.local)` and `Read(./.env.*.local)` (keep `Read(./.env)` and the Edit/Write denies);
+  tracked files are in git history anyway. The `--env-templates` dry run lists the tracked files each
+  such rule hides. From round 11 (`--env-reads`) the company settings carry the secret denies, so the
+  repository's whole `permissions` block can be removed (the `--env-reads` dry run lists each
+  repository that still has one). Crisol's scaffold no longer writes one.
+- **`expo lint` loads `.env` files** through `@expo/env`, which skips missing (ENOENT) and EACCES
+  files but stops on the sandbox's EPERM, so it fails on the denied `.env`. Lint needs no env values:
+  use `EXPO_NO_DOTENV=1 expo lint` in the repository's script. The dry run reports scripts without it.
 
 The baseline `Edit(//**/.claude/settings*.json)` and `.envrc` denies, and the per-repository
 `.husky` denies, work the same way. They are write denies everywhere, so extracting an archive of a repository that contains

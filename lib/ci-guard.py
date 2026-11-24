@@ -124,6 +124,10 @@ TOOL_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(glab|gh)($|[^A-Za-z0-9_.-])")
 
 RUNNER_WORD = re.compile(r"(^|[^A-Za-z0-9_.-])(?:[A-Za-z0-9_./-]*/)?(sh|bash|zsh|dash|ksh|fish|eval|xargs|exec|env|sudo|doas"
                          r"|ssh|su|python[0-9.]*|node|nodejs|perl|ruby|php|osascript|deno|bun|lua|tclsh|awk|gawk)($|[^A-Za-z0-9_.-])")
+# code that can start a process from an interpreter heredoc body (python3 - <<EOF, node <<EOF ...)
+EXEC_MARK = re.compile(r"subprocess|\bos\.(system|popen|exec|spawn)|\bpty\.spawn|Popen|child_process|\bexec(Sync|File|FileSync)?\s*\("
+                       r"|\bspawn(Sync)?\s*\(|\bsystem\s*\(|\bqx\b|`|\beval\s*\(|IO\.popen|Open3|%x|shell_exec|passthru"
+                       r"|proc_open|do shell script|\bsh\s*\(|Deno\.(run|Command)|Bun\.spawn|\$\(")
 SOURCE_CMD = re.compile(r"(^|[;&|(\n`]|\$\(|\b(do|then|else)\b)\s*(\.|source)\s")
 
 
@@ -196,10 +200,19 @@ def strip_heredocs(cmd):
     for body, quoted in bodies:
         if not quoted and ("`" in body or "$(" in body) and TOOL_WORD.search(body):
             return rest, "unquoted heredoc with $( ) or backticks that mention glab/gh"
-    if any(TOOL_WORD.search(b) for b, _ in bodies):
-        m = RUNNER_WORD.search(rest) or SOURCE_CMD.search(rest)
+    tb = [b for b, _ in bodies if TOOL_WORD.search(b)]
+    if tb:
+        m = SOURCE_CMD.search(rest)
         if m:
-            return rest, f"a heredoc that mentions glab/gh, with {m.group(2) if m.re is RUNNER_WORD else m.group(3)} in the command"
+            return rest, f"a heredoc that mentions glab/gh, with {m.group(3)} in the command"
+        runners = [x.group(2) for x in RUNNER_WORD.finditer(rest)]
+        shells = [r for r in runners if not INTERPRETERS.match(r)]
+        if shells:
+            return rest, f"a heredoc that mentions glab/gh, with {shells[0]} in the command"
+        # an interpreter reading a heredoc: text that only names gh/glab (HTML, docs, strings) is data;
+        # code that can start a process asks
+        if runners and any(EXEC_MARK.search(b) for b in tb):
+            return rest, f"a heredoc that mentions glab/gh and can start processes, with {runners[0]} in the command"
     return rest, None
 
 def positionals(words, n=2):
@@ -242,6 +255,44 @@ def api_unquoted_var(cmd):
     return False
 
 
+def var_word(w, assigned):
+    """the literal a command word stands for, or None: $X/path, ${X}/path -> path's last part decides;
+    $X set earlier in the same command to a literal -> that literal."""
+    m = re.fullmatch(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(/[^$`]*)?", w)
+    if not m:
+        return None
+    name, tail = m.group(1) or m.group(2), m.group(3) or ""
+    v = assigned.get(name)
+    if v is not None and not re.search(r"[$`]", v):
+        return v + tail
+    if tail and not tail.endswith("/"):
+        return "VAR" + tail
+    return None
+
+
+VAR_PREFIXES = {"gh": ([], ["workflow"], ["run"]), "glab": ([], ["ci"], ["pipeline"], ["job"])}
+
+
+def var_could_start_ci(w, args):
+    """why an unknown command word ($X, ${X:-gh}, $(...)) with these arguments asks, or None.
+    Asks when it has no arguments (it may hold a whole command), when gh/glab in its place would start
+    CI work, or (unless the arguments are a known gh/glab read) when an unquoted value with a
+    subcommand ("gh workflow", "glab ci" ...) would. Anything else is clearly not a CI call."""
+    if not args:
+        return f"a variable or $( ) in command position ({w} with no arguments could hold any command)"
+    for t, prefixes in VAR_PREFIXES.items():
+        if ci_verb([t] + args) or (positionals([t] + args, 1) == ["api"] and not api_get([t] + args)):
+            return f"a variable or $( ) in command position ({w} {' '.join(args[:3])} would start CI work as {t})"
+    if any(is_read([t] + args) for t in VAR_PREFIXES):
+        return None
+    for t, prefixes in VAR_PREFIXES.items():
+        for pre in prefixes[1:]:
+            if ci_verb([t] + pre + args):
+                return (f"a variable or $( ) in command position ({w} {' '.join(args[:3])} would start CI work"
+                        f" as {' '.join([t] + pre)})")
+    return None
+
+
 def hidden(cmd, depth=0, strict=True):
     """None when nothing in cmd can hide a glab/gh call and no call starts CI work, else why not.
     strict: every glab/gh call must also be a known read (used for loops, quotes and $( ))."""
@@ -275,20 +326,37 @@ def hidden(cmd, depth=0, strict=True):
             return hidden(t.replace("$(", ";").replace(")", ";"), depth + 1, strict)
         return f"{t} passed as an argument"
 
+    assigned = {}
     for s in segs:
         i = 0
         while i < len(s) and (s[i] in KEYWORDS or ASSIGN.match(s[i])):
             if ASSIGN.match(s[i]):
-                r = inner(s[i].split("=", 1)[1])
+                k, v = s[i].split("=", 1)
+                r = inner(v)
                 if r:
                     return r
+                assigned[k] = v
             i += 1
         if i >= len(s):
             continue
         w, args = s[i], s[i + 1:]
-        base = os.path.basename(w)
         if "$" in w:
-            return "a variable or $( ) in command position"
+            lit = var_word(w, assigned)
+            if lit is None:
+                # unknown value: ask when it could hold a whole command (no arguments), or when gh/glab
+                # (or an unquoted "gh workflow", "glab ci" ...) in its place would start CI work
+                r = var_could_start_ci(w, args)
+                if r:
+                    return r
+                for t in args:
+                    r = inner(t)
+                    if r:
+                        return r
+                continue
+            w = lit
+            s = [w] + args
+            i = 0
+        base = os.path.basename(w)
         if base == "eval":
             return "eval"
         if base in ("glab", "gh"):

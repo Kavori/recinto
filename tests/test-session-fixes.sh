@@ -245,7 +245,6 @@ for r in a b; do gh run rerun 5 -R "$r"; done
 for r in a b; do gh workflow run deploy.yml -R "$r"; done
 bash -c "$CMD"; for r in a; do gh run list; done
 GH=gh; $GH run list
-for r in a; do ${T} run list; gh pr list; done
 ls | xargs gh run rerun
 ls | xargs -n1 gh run list
 for r in a; do gh $SUB list; gh run list; done
@@ -327,7 +326,6 @@ glab api projects/1/jobs/2/play -F x=1
 gh run view 1 | gh api -X DELETE repos/o/r/actions/runs/1
 eval "gh run view 1 --log-failed"
 echo `gh run list`
-$GH run view 1 --log
 $(echo gh) run view 1 --log
 ls | xargs gh run view
 env gh run view 1 --log
@@ -337,7 +335,6 @@ node -e "require('child_process').execSync('gh run view 1')"
 bash -c "$X"; gh run view 1
 gh $SUB view 1 --log
 gh run list > "$TMPDIR/x"; $CMD
-gh pr list 2>&1 | head; ${GH:-gh} run view 1
 gh api $ARGS
 gh api repos/o/r/actions/jobs/$job/logs
 X
@@ -590,6 +587,31 @@ o8="$(python3 "$S" $R8 2>&1)"
 chk "round 8 dry run writes nothing" test "$(snap)/$(esnap)" = "$before8/$ebefore8"
 chk "dry run names the shadowing .envrc" grep -q "acme: ~/Documents/projects.nosync/acme/aula/.envrc shadows the company .envrc; adds CLAUDE_COMPANY_SETTINGS, GH_CONFIG_DIR" <<<"$o8"
 chk "dry run reports the committed Read(./.env.*)" grep -q 'website/.claude/settings.json: Read(./.env.\*) (blocks reading .env.example' <<<"$o8"
+chk "r10: no tracked env files: no lint-staged note" sh -c "! grep -q 'tracked files it makes unreadable' <<'Y'
+$o8
+Y"
+printf 'X=1\n' > "$K/internal/repos/website/.env.development"; git -C "$K/internal/repos/website" add .env.development
+git -C "$K/internal/repos/website" -c user.email=t@t -c user.name=t commit -qm env --no-verify
+o10e="$(python3 "$S" --env-templates 2>&1)"
+chk "r10: tracked .env.development under Read(./.env.*): reported with the lint-staged cause and the repo change" sh -c "grep -q 'tracked files it makes unreadable: .env.development: git status' <<'Y' && grep -q 'replace Read(./.env.\*) with Read(./.env.local) and Read(./.env.\*.local)' <<'Y'
+$o10e
+Y
+$o10e
+Y"
+chk "r10: no expo lint script: no expo note" sh -c "! grep -q 'run expo lint' <<'Y'
+$o10e
+Y"
+printf '{"scripts":{"lint":"expo lint && npm run x","fmt":"prettier ."}}\n' > "$K/internal/repos/website/package.json"
+o10x="$(python3 "$S" --env-templates 2>&1)"
+chk "r10: expo lint under a committed .env read deny: reported with EXPO_NO_DOTENV" sh -c "grep -q 'script(s) lint run expo lint' <<'Y' && grep -q 'EXPO_NO_DOTENV=1 expo lint' <<'Y'
+$o10x
+Y
+$o10x
+Y"
+printf '{"scripts":{"lint":"EXPO_NO_DOTENV=1 expo lint"}}\n' > "$K/internal/repos/website/package.json"
+chk "r10: EXPO_NO_DOTENV already set: no expo note" sh -c "! python3 '$S' --env-templates 2>&1 | grep -q 'run expo lint'"
+rm -f "$K/internal/repos/website/package.json"
+git -C "$K/internal/repos/website" reset -q --hard HEAD~1
 # shellcheck disable=SC2086
 o8="$(APPLY=1 python3 "$S" $R8 2>&1)"
 ts8="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o8")"
@@ -696,6 +718,297 @@ EOF"
 )
 for c in "${hd_ask[@]}"; do chk "still asks (heredoc): ${c%%$'\n'*} ...$(tail -c 24 <<<"$c" | tr '\n' ' ')" test "$(ci "$HO" "$c" "$IS")" = ask; done
 chk "heredoc mentioning only reads with a shell: asks (fail safe)" test "$(ci "$HO" "$(printf 'bash <<EOF\ngh run list\nEOF')" "$IS")" = ask
+
+echo "[round 10: \$VAR command words and interpreter heredocs (re-smoke regressions)]"
+while IFS= read -r c; do
+  chk "no prompt (r10): $c" test "$(ci "$HO" "$c" "$IS")" = none
+done <<'X'
+B=.claude/skills/crisol-feat/bin; F=x; $B/crisol-state decision add --feature $F --answer "must not run write-mode crisol-sync" 2>&1
+$B/crisol-baseline capture --help 2>&1 | head -30; echo "do not run it"
+"$B"/crisol-state run --feature x
+${B}/crisol-state delete --id D1
+for r in a; do ${T} run list; gh pr list; done
+$GH run view 1 --log
+gh pr list 2>&1 | head; ${GH:-gh} run view 1
+$PY -m pytest -k run
+$X api repos/o/r/actions/runs
+X
+while IFS= read -r c; do
+  chk "still asks (r10): $c" test "$(ci "$HO" "$c" "$IS")" = ask
+done <<'X'
+$GH run rerun 5
+$GH workflow run deploy.yml
+$X run deploy.yml
+$X trigger 3
+$X api -X POST repos/o/r/actions/runs/1/rerun
+echo run; $CMD
+B=gh; $B run rerun 1
+$B/gh run rerun 1
+${B}/glab ci trigger 1
+B=/opt/bin; $B/gh workflow run x.yml
+$(which gh) run rerun 1
+X
+hd10_none=(
+  "python3 - <<'EOF'
+p='docs/ready-to-pr.html'
+s=open(p).read().replace('x','<code>gh pr create --base develop</code>')
+open(p,'w').write(s)
+EOF"
+  "node <<'EOF'
+console.log('run gh workflow run deploy.yml by hand')
+EOF"
+  "cat <<'EOF' | python3
+print('glab ci trigger is not used here')
+EOF"
+)
+for c in "${hd10_none[@]}"; do chk "no prompt (interpreter heredoc, text only): ${c%%$'\n'*}" test "$(ci "$HO" "$c" "$IS")" = none; done
+hd10_ask=(
+  "python3 - <<'EOF'
+import subprocess; subprocess.run(['gh','workflow','run','x'])
+EOF"
+  "node <<'EOF'
+require('child_process').execSync('gh run rerun 1')
+EOF"
+  "ruby <<'EOF'
+system('gh run rerun 1')
+EOF"
+  "perl <<'EOF'
+print \`gh run rerun 1\`;
+EOF"
+  "python3 - <<'EOF'
+import os; os.popen('glab ci trigger 3')
+EOF"
+  "python3 - <<'EOF' | bash
+print('gh run rerun 1')
+EOF"
+)
+for c in "${hd10_ask[@]}"; do chk "still asks (interpreter heredoc that can run gh): ${c%%$'\n'*} $(sed -n 2p <<<"$c")" test "$(ci "$HO" "$c" "$IS")" = ask; done
+
+echo "[round 9: crisol-sync and branch-upstream helpers]"
+TPL="$HOME/.claude/skills/crisol-bootstrap/templates"; TB9="$TPL/crisol-feat/bin"; mkdir -p "$TB9" "$TPL/crisol-feat/shared"
+cat > "$TB9/crisol-sync" <<'FCS'
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _crisol_lib
+a = sys.argv[1:]
+with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "fcs.log"), "a") as f:
+    f.write("ARGS " + " ".join(a) + "\nENV " + " ".join(sorted(os.environ)) + "\n")
+repo = a[a.index("--repo") + 1]
+if "--check" not in a:
+    with open(os.path.join(repo, ".claude", "skills", "crisol-feat", "shared", "synced.md"), "w") as f:
+        f.write("force\n" if "--force" in a else "synced\n")
+print("OK: fake crisol-sync")
+FCS
+echo 'X = 1' > "$TB9/_crisol_lib.py"; chmod 755 "$TB9/crisol-sync"; chmod 644 "$TB9/_crisol_lib.py"; chmod 755 "$TPL" "$TPL/crisol-feat" "$TB9"
+O9=(--crisol-helpers --helper-python "$(command -v python3)" --git-bin "$(command -v git)" --crisol-templates "$TPL")
+before9="$(snap)"
+o9="$(python3 "$S" "${O9[@]}" 2>&1)"
+chk "round 9 dry run writes nothing" sh -c "test '$(snap)' = '$before9' && test -z \"\$(find '$HOME/.claude/company-bin' -name crisol-sync -o -name branch-upstream 2>/dev/null)\""
+chk "round 9 dry run lists the helpers" grep -q 'company-bin/acme/crisol-sync (excluded from the sandbox only as this exact path' <<<"$o9"
+o9="$(APPLY=1 python3 "$S" "${O9[@]}" 2>&1)"
+ts9="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o9")"
+chk "round 9 apply prints rollback ts" test -n "$ts9"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  for n in crisol-sync branch-upstream; do
+    h="$HOME/.claude/company-bin/$co/$n"
+    chk "$co: $n installed, mode 555, own company, python -I" sh -c "test \"\$(stat -c %a '$h' 2>/dev/null || stat -f %Lp '$h')\" = 555 && grep -q '^COMPANY = \"$co\"$' '$h' && head -1 '$h' | grep -q '^#!/.*python3 -I$'"
+    chk "$co: $n excluded only as its exact path" test "$(cfg "$f" "[.sandbox.excludedCommands[]|select(contains(\"$n\"))]")" = "[\"$h\",\"$h *\"]"
+    chk "$co: $n ask rules (full path and bare name)" test "$(cfg "$f" "[.permissions.ask[]|select(.==\"Bash($h*)\" or .==\"Bash($n*)\")]|length")" = 2
+  done
+  chk "$co: templates and company-bin write-denied" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/.claude/company-bin" or .=="~/.claude/skills/crisol-bootstrap/templates")), (.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)" or .=="Edit(~/.claude/skills/crisol-bootstrap/templates/**)"))]|length')" = 4
+  chk "$co: no ~/.ssh or ~/.config/gh opened" test "$(cfg "$f" '[.sandbox.filesystem.allowRead[]?, .sandbox.filesystem.allowWrite[]? | select(test("\\.ssh|\\.config/gh"))]|length')" = 0
+done
+chk "same helper code in every company (only the baked values differ)" test "$(for co in umbrella hooli acme globex initech personal; do sed "s#$co#CO#g" "$HOME/.claude/company-bin/$co/crisol-sync" "$HOME/.claude/company-bin/$co/branch-upstream" | cksum; done | sort -u | wc -l | tr -d ' ')" = 1
+KC="$HOME/.claude/company-bin/acme/crisol-sync"; KB="$HOME/.claude/company-bin/acme/branch-upstream"
+MW="$K/shop/repos/web"; MWS="$MW/.claude/skills/crisol-feat"; mkdir -p "$MWS/bin" "$MWS/shared/x" "$MW/.claude/agents" "$MW/src/deep"
+printf '#!/bin/sh\ntouch "%s/pwned"\n' "$T" > "$MWS/bin/crisol-sync"; chmod 755 "$MWS/bin/crisol-sync"
+kcs() { (cd "${CWD9:-$MW}" && env CLAUDE_COMPANY=acme GH_TOKEN=ghp_x CRISOL_TEMPLATES=/tmp PYTHONPATH=/tmp "$KC" "$@"); }
+rm -f "$TPL/fcs.log"; o="$(kcs 2>&1)"; r=$?
+chk "crisol-sync default: --check, fixed --repo and --source" sh -c "test $r = 0 && grep -qx 'ARGS --repo $(cd -P "$MW" && pwd) --source $(cd -P "$TPL" && pwd)/crisol-feat --check' '$TPL/fcs.log'"
+chk "crisol-sync check wrote nothing" test ! -e "$MWS/shared/synced.md"
+chk "crisol-sync: child env fixed (no GH_TOKEN, CRISOL_TEMPLATES, PYTHONPATH)" sh -c "test \"\$(grep '^ENV' '$TPL/fcs.log' | tail -1 | tr ' ' '\n' | grep -vxE 'ENV|LC_CTYPE|__CF_USER_TEXT_ENCODING|__PYVENV_LAUNCHER__' | tr '\n' ' ')\" = 'HOME LANG LOGNAME PATH PYTHONDONTWRITEBYTECODE USER '"
+chk "crisol-sync: the repository's own copy is never run, and reported as different" sh -c "test ! -e '$T/pwned' && grep -q 'repository bin/crisol-sync differs from the installed Crisol copy' <<'Y'
+$o
+Y"
+rm -f "$TPL/fcs.log"; CWD9="$MW/src/deep" kcs >/dev/null 2>&1
+chk "crisol-sync from a subfolder finds the checkout" grep -q -- "--repo $(cd -P "$MW" && pwd) " "$TPL/fcs.log"
+kcs --write >/dev/null 2>&1
+chk "crisol-sync --write writes" test "$(cat "$MWS/shared/synced.md" 2>/dev/null)" = synced
+kcs --write --force >/dev/null 2>&1
+chk "crisol-sync --write --force passes --force" test "$(cat "$MWS/shared/synced.md" 2>/dev/null)" = force
+rm -f "$MWS/shared/synced.md"
+chk "crisol-sync: no CLAUDE_COMPANY refused" sh -c "cd '$MW' && ! env -u CLAUDE_COMPANY '$KC' >/dev/null 2>&1"
+chk "crisol-sync: acme's tool in an hooli session refused" sh -c "cd '$MW' && CLAUDE_COMPANY=hooli '$KC' 2>&1 | grep -q \"this is acme's tool\""
+mkdir -p "$C/repos/backend/core/.claude/skills/crisol-feat" "$HO/client/repos/payments/.claude/skills/crisol-feat" "$K/links9"
+ln -sfn "$HO/client/repos/payments" "$K/links9/hooli-repo"
+mkdir -p "$T/out9"; ln -sfn "$T/out9" "$K/links9/src"
+for bad in "--force" "--check --write" "--write-manifest" "--feature x" "--repo $MW" "-f" "$C/repos/backend/core" "$HO/client/repos/payments" \
+           "$K/links9/hooli-repo" "--source $T/out9" "--source $K/links9/src" "--source $TPL/../.." "$MW $MW" "$K/tools/repos/cli"; do
+  rm -f "$TPL/fcs.log"
+  # shellcheck disable=SC2086
+  chk "crisol-sync refused: $bad" sh -c "cd '$MW' && ! CLAUDE_COMPANY=acme '$KC' $bad >/dev/null 2>&1 && test ! -e '$TPL/fcs.log'"
+done
+chk "crisol-sync cross-company message names the other company" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' '$HO/client/repos/payments' 2>&1 | grep -q \"in hooli's folder; only acme's folders are allowed\""
+rm -f "$TPL/fcs.log"; kcs --source "$TPL/crisol-feat" >/dev/null 2>&1
+chk "crisol-sync --source inside the templates accepted" test -s "$TPL/fcs.log"
+ln -s "$T/out9" "$MWS/shared/x/link"
+chk "crisol-sync refuses a symlink among the targets" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' --write 2>&1 | grep -q 'is a symlink; refused' && test -z \"\$(ls -A '$T/out9')\""
+rm "$MWS/shared/x/link"; mv "$MW/.claude/agents" "$MW/.claude/agents.real"; ln -s "$T/out9" "$MW/.claude/agents"
+chk "crisol-sync refuses a symlinked .claude/agents" sh -c "cd '$MW' && ! CLAUDE_COMPANY=acme '$KC' --write >/dev/null 2>&1"
+rm "$MW/.claude/agents"; mv "$MW/.claude/agents.real" "$MW/.claude/agents"
+echo x > "$T/out9/h"; ln "$T/out9/h" "$MWS/shared/x/h"
+chk "crisol-sync refuses a hard-linked target" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' --write 2>&1 | grep -q 'other hard links; refused'"
+rm -f "$MWS/shared/x/h" "$T/out9/h"
+chmod 775 "$TB9"
+chk "crisol-sync refuses a group-writable installed copy" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KC' 2>&1 | grep -q 'not group/other writable; refused'"
+chmod 755 "$TB9"
+chk "crisol-sync: a repository without .claude/skills/crisol-feat refused" sh -c "cd '$K/tools/repos/cli' && ! CLAUDE_COMPANY=acme '$KC' >/dev/null 2>&1"
+# branch-upstream
+git -C "$MW" branch feat-9 >/dev/null 2>&1; git -C "$MW" config core.hooksPath .husky
+cfgsum() { git config --file "$MW/.git/config" --list | grep -v '^branch\.feat-9\.' | sort | cksum; }
+kbu() { (cd "${CWD9:-$MW}" && env CLAUDE_COMPANY=acme "$KB" "$@"); }
+c0="$(cfgsum)"; f0="$(cksum < "$MW/.git/config")"
+o="$(kbu --dry-run feat-9 2>&1)"
+chk "branch-upstream --dry-run: before and planned after, nothing written" sh -c "test '$(cksum < "$MW/.git/config")' = '$f0' && grep -q 'before: branch.feat-9.remote = (not set)' <<'Y' && grep -q 'after (dry run, not written): branch.feat-9.merge = refs/heads/feat-9' <<'Y'
+$o
+Y
+$o
+Y"
+o="$(CWD9="$MW/src/deep" kbu feat-9 2>&1)"
+chk "branch-upstream sets remote and merge (from a subfolder)" sh -c "test \"\$(git -C '$MW' config branch.feat-9.remote)/\$(git -C '$MW' config branch.feat-9.merge)\" = origin/refs/heads/feat-9 && grep -q 'after:  branch.feat-9.remote = origin' <<'Y'
+$o
+Y"
+chk "branch-upstream changed nothing else (hooksPath kept)" sh -c "test '$(cfgsum)' = '$c0' && test \"\$(git -C '$MW' config core.hooksPath)\" = .husky"
+chk "branch-upstream second run: already set" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KB' feat-9 | grep -q 'already set; nothing to change'"
+chmod a-w "$MW/.git/config"
+o="$(kbu feat-9b 2>&1)"; git -C "$MW" branch feat-9b >/dev/null 2>&1; o="$(kbu feat-9b 2>&1)"
+chmod u+w "$MW/.git/config"
+chk "r10: unwritable config: says sandboxed and to start a new session" sh -c "grep -q 'so this ran inside the sandbox' <<'Y' && grep -q 'start a new session' <<'Y'
+$o
+Y
+$o
+Y"
+chk "r10: unwritable config: nothing written" test -z "$(git config --file "$MW/.git/config" branch.feat-9b.merge)"
+git -C "$MW" branch -D feat-9b >/dev/null 2>&1
+for co in umbrella hooli acme globex initech personal; do
+  chk "r10 $co: helpers explain a session started before install" sh -c "grep -q 'start a new session' '$HOME/.claude/company-bin/$co/crisol-sync' && grep -q 'start a new session' '$HOME/.claude/company-bin/$co/branch-upstream'"
+done
+chk "r10: orca-session's sandboxed message says to start a new session" grep -q 'so start a new session' "$R/lib/orca-session.in"
+chk "git status still clean after branch-upstream" test -z "$(git -C "$MW" status --porcelain --untracked-files=no)"
+HW="$CI/platform/worktrees/sdk/w2"
+o="$(cd "$HW" && CLAUDE_COMPANY=umbrella "$HOME/.claude/company-bin/umbrella/branch-upstream" w2 2>&1)"
+chk "branch-upstream in a linked worktree writes the main repository config" test "$(git config --file "$CI/platform/repos/sdk.js/.git/config" branch.w2.merge)" = refs/heads/w2
+git config --file "$CI/platform/repos/sdk.js/.git/config" --remove-section branch.w2 2>/dev/null
+f1="$(cksum < "$MW/.git/config")"
+ln -sfn "$HO/client/repos/payments" "$K/links9/hooli-repo"
+git -C "$HO/client/repos/payments" branch hooli-b >/dev/null 2>&1; i0="$(cksum < "$HO/client/repos/payments/.git/config")"
+for bad in "a..b" "-x" "HEAD" "@" "@{-1}" "feat-9 extra" "no-such-branch" "--remote upstream feat-9" "--remote=up feat-9" \
+           "--key core.hooksPath feat-9" "--global feat-9" "--repo $HO/client/repos/payments hooli-b" "--repo $K/links9/hooli-repo hooli-b" \
+           "--repo $C/repos/backend/core main" "--repo $K/internal/repos/website main" "feat/9 x" ""; do
+  # shellcheck disable=SC2086
+  chk "branch-upstream refused: '$bad'" sh -c "cd '$MW' && ! CLAUDE_COMPANY=acme '$KB' $bad >/dev/null 2>&1"
+done
+chk "refusals changed no config" test "$(cksum < "$MW/.git/config")/$(cksum < "$HO/client/repos/payments/.git/config")" = "$f1/$i0"
+chk "branch-upstream cross-company message" sh -c "cd '$MW' && CLAUDE_COMPANY=acme '$KB' --repo '$HO/client/repos/payments' hooli-b 2>&1 | grep -q \"in hooli's folder; only acme's folders are allowed\""
+chk "branch-upstream: acme's tool in an hooli session refused" sh -c "cd '$HO/client/repos/payments' && CLAUDE_COMPANY=hooli '$KB' hooli-b 2>&1 | grep -q \"this is acme's tool\""
+git -C "$MW" config --remove-section branch.feat-9; git -C "$MW" branch -D feat-9 >/dev/null; git -C "$MW" config --unset core.hooksPath
+git -C "$HO/client/repos/payments" branch -D hooli-b >/dev/null
+o9b="$(APPLY=1 python3 "$S" "${O9[@]}" 2>&1)"
+chk "round 9 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o9b"
+APPLY=1 python3 "$S" rollback "$ts9" >/dev/null 2>&1
+chk "round 9 rollback restores settings, launcher, map" test "$(snap)" = "$before9"
+chk "round 9 rollback removes the helpers" test -z "$(find "$HOME/.claude/company-bin" -name crisol-sync -o -name branch-upstream 2>/dev/null)"
+rm -rf "$K/links9" "$T/out9" "$MW/.claude" "$MW/src" "$C/repos/backend/core/.claude/skills" "$HO/client/repos/payments/.claude/skills" "$HOME/.claude/skills" "$TPL/fcs.log"
+
+echo "[round 11: secret files in the company settings, pnpm locks, watchman, Crisol artifacts, husky in worktrees]"
+WS="$K/internal/repos/website"; WSR="$PR/acme/internal/repos/website"
+printf 'S=1\n' > "$WS/.env.production"; printf 'S=1\n' > "$WS/.env"; printf 'S=1\n' > "$WS/.dev.vars"; printf 'T=1\n' > "$WS/.env.example"
+printf 'T=1\n' > "$WS/.dev.vars.example"; git -C "$WS" add .dev.vars.example; git -C "$WS" -c user.email=t@t -c user.name=t commit -qm dv --no-verify
+mkdir -p "$K/shop/repos/web/node_modules/x"; printf 'db: x\n' > "$K/shop/repos/web/local.yaml"; printf 'S=1\n' > "$K/shop/repos/web/node_modules/x/.env.staging"
+printf 'S=1\n' > "$K/tools/repos/cli/.env.local"; git -C "$K/tools/repos/cli" add -f .env.local; git -C "$K/tools/repos/cli" -c user.email=t@t -c user.name=t commit -qm envlocal --no-verify
+printf 'S=1\n' > "$C/repos/backend/core/.env.demo"
+printf 'S=1\n' > "$CI/platform/worktrees/sdk/w2/.env.staging"
+jq --arg a "Read(//${PR#/}/acme/old/.env.prod)" --arg b "Edit(//${PR#/}/acme/old/.env.prod)" --arg c "Read(//${PR#/}/acme/keep.txt)" \
+  '.permissions.deny += [$a,$b,$c]' "$KS" > "$T/k" && mv "$T/k" "$KS"
+# husky: hooli payments uses husky 9 (core.hooksPath .husky/_, generated .husky/_ in the main checkout)
+PY="$HO/client/repos/payments"
+mkdir -p "$PY/.husky/_"; printf 'npm test\n' > "$PY/.husky/pre-commit"; printf '*\n' > "$PY/.husky/_/.gitignore"
+printf '#!/usr/bin/env sh\necho husky-h\n' > "$PY/.husky/_/h"; printf '#!/usr/bin/env sh\n. "${0%%/*}/h"\n' > "$PY/.husky/_/pre-commit"; chmod 755 "$PY/.husky/_/h" "$PY/.husky/_/pre-commit"
+git -C "$PY" add .husky/pre-commit; git -C "$PY" -c user.email=t@t -c user.name=t commit -qm husky --no-verify; git -C "$PY" config core.hooksPath .husky/_
+git -C "$PY" worktree add -q "$HO/client/worktrees/h1" -b h1; git -C "$PY" worktree add -q "$HO/client/worktrees/h2" -b h2
+cat > "$FO/wts.json" <<X
+{"ok":true,"result":{"worktrees":[
+ {"path":"$PY","branch":"main","displayName":"payments","isMainWorktree":true},
+ {"path":"$HO/client/worktrees/h2","branch":"h2","displayName":"h2"},
+ {"path":"$K/tools/worktrees/k1","branch":"k1","displayName":"k1"}]}}
+X
+fresh
+O11=(--orca-helper --helper-python "$(command -v python3)" --orca-cli "$FO/orca" --orca-file "$RT"
+     --env-reads --pnpm-locks --pnpm-uid 501 --pnpm-tmp "$T/tmp" --watchman-off --crisol-artifacts)
+before11="$(snap)"
+o11="$(python3 "$S" "${O11[@]}" 2>&1)"
+chk "round 11 dry run writes nothing" sh -c "test '$(snap)' = '$before11' && test ! -e '$T/tmp' && test ! -e '$HOME/.claude/company-bin/acme/watchman'"
+chk "r11 dry run reports the committed repo permission rules with the proposed change" grep -q 'website/.claude/settings.json: 2 permission rule(s). Proposed repository change: drop the permissions block' <<<"$o11"
+chk "r11 dry run warns about a tracked secret-list file" grep -q 'tools/repos/cli/.env.local is tracked in git and matches the secret list' <<<"$o11"
+declare -A sj11; for co in umbrella hooli acme globex initech personal; do sj11[$co]="$(jq '[.permissions[]?[]?|strings|select(test("state.json"))]|length' "$(jq -r ".companies.$co.settings" "$MAP")")"; done
+o11="$(APPLY=1 python3 "$S" "${O11[@]}" 2>&1)"
+ts11="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o11")"
+chk "round 11 apply prints rollback ts" test -n "$ts11"
+for co in umbrella hooli acme globex initech personal; do
+  f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: static secret Read and Edit denies (18)" test "$(jq '[.permissions.deny[]|select(.=="Read(**/.env)" or .=="Edit(**/.env)" or .=="Read(**/.env.local)" or .=="Edit(**/.env.local)" or .=="Read(**/.env.*.local)" or .=="Edit(**/.env.*.local)" or .=="Read(**/.dev.vars)" or .=="Edit(**/.dev.vars)" or .=="Read(**/.dev.vars.local)" or .=="Edit(**/.dev.vars.local)" or .=="Read(**/.env.keys)" or .=="Edit(**/.env.keys)" or .=="Read(**/firebase-adminsdk-*.json)" or .=="Edit(**/firebase-adminsdk-*.json)" or .=="Read(**/serviceAccount*.json)" or .=="Edit(**/serviceAccount*.json)" or .=="Read(**/AuthKey_*.p8)" or .=="Edit(**/AuthKey_*.p8)")]|length' "$f")" = 18
+  chk "$co: no wildcard Read on .env.* (tracked env files readable)" test "$(jq '[.permissions.deny[]|select(test("^Read\\(.*\\.env(\\.\\*|\\*)\\)$"))]|length' "$f")" = 0
+  chk "$co: Crisol artifact Edit allows" test "$(jq '[.permissions.allow[]?|select(.=="Edit(**/docs/ai/features/**)" or .=="Edit(**/docs/ai/records/**)" or .=="Edit(**/docs/ai/debt/**)" or .=="Edit(**/docs/ai/lessons-index.md)")]|length' "$f")" = 4
+  chk "$co: no state.json rule added" test "$(jq '[.permissions[]?[]?|strings|select(test("state.json"))]|length' "$f")" = "${sj11[$co]}"
+  h="$HOME/.claude/company-bin/$co/watchman"
+  chk "$co: watchman stub, mode 555" test "$(stat -c %a "$h" 2>/dev/null || stat -f %Lp "$h")" = 555
+  chk "$co: company-bin write denied (sandbox and Edit)" test "$(cfg "$f" '[(.sandbox.filesystem.denyWrite[]|select(.=="~/.claude/company-bin")), (.permissions.deny[]|select(.=="Edit(~/.claude/company-bin/**)"))]|length')" = 2
+  chk "$co: watchman state folder not opened" test "$(cfg "$f" '[.sandbox.filesystem.allowWrite[]?|select(test("watchman"))]|length')" = 0
+done
+chk "acme: untracked .env.production denied by path (Read and Edit)" test "$(jq --arg a "Read(//${WSR#/}/.env.production)" --arg b "Edit(//${WSR#/}/.env.production)" '[.permissions.deny[]|select(.==$a or .==$b)]|length' "$KS")" = 2
+chk "acme: untracked local.yaml denied by path" test "$(jq --arg a "Read(//${PR#/}/acme/shop/repos/web/local.yaml)" '[.permissions.deny[]|select(.==$a)]|length' "$KS")" = 1
+chk "acme: tracked .env.development, .dev.vars.example and template .env.example get no rule" test "$(jq '[.permissions.deny[]|select(test("website/\\.(env\\.development|dev\\.vars\\.example|env\\.example)\\)$"))]|length' "$KS")" = 0
+chk "acme: .env and .dev.vars covered by the static list, no per-path rule" test "$(jq '[.permissions.deny[]|select(test("website/\\.(env|dev\\.vars)\\)$"))]|length' "$KS")" = 0
+chk "acme: node_modules not scanned" test "$(jq '[.permissions.deny[]|select(test("node_modules"))]|length' "$KS")" = 0
+chk "acme: nested globex file not in acme" test "$(jq '[.permissions.deny[]|select(test("env\\.demo"))]|length' "$KS")" = 0
+chk "globex: its own untracked .env.demo denied" test "$(jq --arg a "Read(//${PR#/}/acme/globex/repos/backend/core/.env.demo)" '[.permissions.deny[]|select(.==$a)]|length' "$CRS")" = 1
+chk "umbrella: untracked file in a linked worktree denied" test "$(jq --arg a "Read(//${PR#/}/umbrella/platform/worktrees/sdk/w2/.env.staging)" '[.permissions.deny[]|select(.==$a)]|length' "$CS")" = 1
+chk "acme: stale per-file secret rules removed, other absolute rules kept" test "$(jq --arg c "Read(//${PR#/}/acme/keep.txt)" '[(.permissions.deny[]|select(test("old/\\.env\\.prod"))|1), (.permissions.deny[]|select(.==$c)|10)]|add' "$KS")" = 10
+chk "user: pnpm lock folders writable, exactly four" test "$(cfg "$U" "[.sandbox.filesystem.allowWrite[]|select(startswith(\"$T/tmp/\"))]")" = "[\"$T/tmp/pnpm-store-operation-locks-501\",\"$T/tmp/pnpm-dir-locks-501\",\"$T/tmp/pnpm-modules-swaps-501\",\"$T/tmp/pnpm-verify-deps-install-locks-501\"]"
+chk "user: no /tmp-wide write" test "$(cfg "$U" '[.sandbox.filesystem.allowWrite[]|select(.=="/tmp" or .=="/private/tmp")]|length')" = 0
+chk "pnpm lock folders created 0700" test "$(stat -c %a "$T/tmp/pnpm-store-operation-locks-501" 2>/dev/null || stat -f %Lp "$T/tmp/pnpm-store-operation-locks-501")" = 700
+chk "real pnpm lock folder names (pnpm/crates store_lock.rs, dir_lock.rs, modules_swap_lock.rs, verify_deps.rs)" grep -q '"pnpm-store-operation-locks", "pnpm-dir-locks", "pnpm-modules-swaps", "pnpm-verify-deps-install-locks"' "$S"
+chk "watchman stub exits 1 with the reason" sh -c "! '$HOME/.claude/company-bin/acme/watchman' --no-pretty get-sockname 2>/dev/null && '$HOME/.claude/company-bin/acme/watchman' 2>&1 | grep -q 'off in company Claude sessions'"
+chk "acme session PATH finds the watchman stub first" sh -c "zsh -c \"export PATH='$HOME/bin:\$PATH'; source '$L'; CLAUDE_COMPANY_SETTINGS='$KS' claude\" | grep -q '^PATH=$HOME/.claude/company-bin/acme:'"
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create: husky hooks copied into the new worktree" sh -c "grep -q 'husky: copied 3 file(s)' <<'Y' && test -x '$HO/client/worktrees/h1/.husky/_/h' && test -x '$HO/client/worktrees/h1/.husky/_/pre-commit' && cmp -s '$PY/.husky/_/h' '$HO/client/worktrees/h1/.husky/_/h'
+$o
+Y"
+chk "r11 create: git config untouched (only core.hooksPath from before)" test "$(git -C "$HO/client/worktrees/h1" config --show-origin --get-all core.hooksPath | wc -l | tr -d ' ')" = 1
+chk "r11 hook runs from the worktree" sh -c "cd '$HO/client/worktrees/h1' && sh .husky/_/pre-commit | grep -q husky-h"
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create again: existing .husky/_ not overwritten" grep -q 'already present' <<<"$o"
+fresh; o="$(osi hooks client/worktrees/h2 2>&1)"
+chk "r11 hooks WORKTREE: copies into an existing worktree" sh -c "grep -q 'husky: copied 3 file(s)' <<'Y' && test -x '$HO/client/worktrees/h2/.husky/_/h'
+$o
+Y"
+chk "r11 hooks WORKTREE: other company's worktree refused" sh -c "cd '$HO' && ! CLAUDE_COMPANY=hooli '$HI' hooks '$K/tools/worktrees/k1' >/dev/null 2>&1"
+chk "r11 hooks WORKTREE: not an Orca worktree refused" sh -c "cd '$HO' && ! CLAUDE_COMPANY=hooli '$HI' hooks client/worktrees/feat-a >/dev/null 2>&1"
+rm -rf "$HO/client/worktrees/h1/.husky/_"; ln -s "$HOME/elsewhere" "$HO/client/worktrees/h1/.husky/_"
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create: symlinked .husky/_ target left alone" sh -c "test -z \"\$(ls -A '$HOME/elsewhere')\""
+rm -f "$HO/client/worktrees/h1/.husky/_"; git -C "$PY" config --unset core.hooksPath
+fresh; o="$(osi create client/repos/payments h1 2>&1)"
+chk "r11 create: repo without husky hooksPath: nothing copied" sh -c "! grep -q husky <<'Y' && test ! -e '$HO/client/worktrees/h1/.husky/_'
+$o
+Y"
+o11b="$(APPLY=1 python3 "$S" "${O11[@]}" 2>&1)"
+chk "round 11 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o11b"
+APPLY=1 python3 "$S" rollback "$ts11" >/dev/null 2>&1
+chk "round 11 rollback restores settings, launcher, map" test "$(snap)" = "$before11"
+chk "round 11 rollback removes the stubs and helpers" test -z "$(find "$HOME/.claude/company-bin" -name watchman -o -name orca-session 2>/dev/null)"
+git -C "$PY" worktree remove --force "$HO/client/worktrees/h1"; git -C "$PY" worktree remove --force "$HO/client/worktrees/h2"
 
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
