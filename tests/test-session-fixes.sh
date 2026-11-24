@@ -1408,6 +1408,59 @@ cp "$T/changed" "$T/changed-narrowed"
 APPLY=1 python3 "$S" rollback "$tsn" >/dev/null 2>&1
 fsnap > "$T/fs-rb"
 chk "narrowed rollback: file tree back to before" diff <(awk '{print $1,$3}' "$T/fs-before") <(awk '{print $1,$3}' "$T/fs-rb")
+echo "[round 16 cryptospace-core-just]"
+NARROW=(--no-merge-deny --no-ci-hook --no-git-write --no-git-include --no-gh-dir --no-edit-deny --no-preamble-gate)
+O16=(--company cryptospace --cryptospace-core-just --helper-python "$(command -v python3)" --docker-bin "$T/bin14/docker" --git-bin "$(command -v git)" "${NARROW[@]}")
+before16="$(snap)"
+us16="$(cat "$HOME/.claude/settings.json")"; ks16="$(cat "$KS")"; cs16="$(cfg "$CSS" .)"
+o16d="$(python3 "$S" "${O16[@]}" 2>&1)"
+chk "round 16 dry run writes nothing" test "$(snap)" = "$before16"
+chk "round 16 dry run names core-just" grep -q 'core-just' <<<"$o16d"
+o16="$(APPLY=1 python3 "$S" "${O16[@]}" 2>&1)"
+ts16="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o16")"
+chk "round 16 apply prints rollback ts" test -n "$ts16"
+H16="$HOME/.claude/company-bin/cryptospace/core-just"
+chk "core-just installed mode 555" sh -c "test -f '$H16' && test \"\$(stat -c %a '$H16' 2>/dev/null || stat -f %Lp '$H16')\" = 555"
+chk "core-just placeholders filled" sh -c "! grep -q '@[A-Z_]*@' '$H16'"
+chk "core-just compiles" python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$H16"
+chk "core-just default network baked" grep -q '^NETWORK = "core_cardholder_network"$' "$H16"
+chk "core-just default postgres baked" grep -q '^POSTGRES = "cardholder_local_postgres"$' "$H16"
+chk "core-just docker bin baked" grep -q "^DOCKER = \"$T/bin14/docker\"\$" "$H16"
+chk "cryptospace: excludedCommands exact core-just path and path *" jq -e --arg h "$H16" --arg hs "$H16 *" '.sandbox.excludedCommands|index($h) and index($hs)' "$CSS"
+chk "cryptospace: no broad docker/just exclusion" sh -c "! jq -e '.sandbox.excludedCommands[]|select(test(\"^(docker|just)( |\$)\"))' '$CSS'"
+chk "cryptospace: no unix socket allow" sh -c "! jq -e '.sandbox.network|has(\"allowUnixSockets\") or has(\"allowAllUnixSockets\")' '$CSS'"
+chk "cryptospace: ask for core-just path and bare name" jq -e --arg h "Bash($H16*)" '.permissions.ask|index($h) and index("Bash(core-just*)")' "$CSS"
+for r in 'Read(**/.envs/**)' 'Edit(**/.envs/**)' 'Read(//**/.envs/**)' 'Edit(//**/.envs/**)'; do
+  chk "cryptospace: deny $r" jq -e --arg r "$r" '.permissions.deny|index($r)' "$CSS"
+done
+chk "cryptospace: Edit deny on company-bin" jq -e '.permissions.deny|index("Edit(~/.claude/company-bin/**)")' "$CSS"
+chk "cryptospace: denyWrite on company-bin" jq -e '.sandbox.filesystem.denyWrite|index("~/.claude/company-bin")' "$CSS"
+chk "round 16 narrowed: user settings untouched" test "$(cat "$HOME/.claude/settings.json")" = "$us16"
+chk "round 16 narrowed: acme settings untouched" test "$(cat "$KS")" = "$ks16"
+cj_added() { jq -r --argjson old "$cs16" '[(.permissions.deny // []) - ($old.permissions.deny // []), (.permissions.ask // []) - ($old.permissions.ask // []), (.sandbox.excludedCommands // []) - ($old.sandbox.excludedCommands // []), (.sandbox.filesystem.denyWrite // []) - ($old.sandbox.filesystem.denyWrite // [])] | flatten | .[]' "$CSS" | sort; }
+cj_expect() { printf '%s\n' "Read(**/.envs/**)" "Edit(**/.envs/**)" "Read(//**/.envs/**)" "Edit(//**/.envs/**)" "Edit(~/.claude/company-bin/**)" "Bash($H16*)" "Bash(core-just*)" "$H16" "$H16 *" "~/.claude/company-bin"; }
+chk "round 16 narrowed: cryptospace gains only core-just rules" sh -c 'test -z "$(comm -23 "$1" "$2")"' _ <(cj_added) <(cj_expect | sort)
+for k in .permissions.allow .sandbox.filesystem.allowWrite .sandbox.network .env .hooks; do
+  chk "round 16 narrowed: cryptospace $k unchanged" test "$(cfg "$CSS" "$k")" = "$(jq -c "$k" <<<"$cs16")"
+done
+chk "round 16 narrowed: no round 13 golangci cache" sh -c "! grep -rq golangci '$CSS' '$HOME/.claude/company-launch.zsh'"
+chk "round 16 launcher puts company-bin on PATH" grep -q 'company-bin/$co' "$HOME/.claude/company-launch.zsh"
+chk "round 16 report names the helper" grep -q 'cryptospace core-just' <<<"$o16"
+o16b="$(APPLY=1 python3 "$S" "${O16[@]}" 2>&1)"
+chk "round 16 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o16b"
+o16s="$(python3 "$S" --company acme --cryptospace-core-just --helper-python "$(command -v python3)" --docker-bin "$T/bin14/docker" --git-bin "$(command -v git)" "${NARROW[@]}" 2>&1)"
+chk "round 16 --company acme skips install" grep -q 'cryptospace not selected' <<<"$o16s"
+o16n="$(python3 "$S" "${O16[@]}" --core-network 'bad;name' 2>&1)" && rc16n=0 || rc16n=$?
+if [ "$rc16n" != 0 ] && grep -q 'docker object name' <<<"$o16n"; then ok "round 16 rejects a bad --core-network"; else bad "round 16 rejects a bad --core-network"; fi
+APPLY=1 python3 "$S" rollback "$ts16" >/dev/null 2>&1
+chk "round 16 rollback restores settings" test "$(snap)" = "$before16"
+chk "round 16 rollback removes helper" test ! -e "$H16"
+o16c="$(APPLY=1 python3 "$S" "${O16[@]}" --core-network other_net --core-postgres other_pg 2>&1)"
+ts16c="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o16c")"
+chk "round 16 custom network baked" grep -q '^NETWORK = "other_net"$' "$H16"
+chk "round 16 custom postgres baked" grep -q '^POSTGRES = "other_pg"$' "$H16"
+APPLY=1 python3 "$S" rollback "$ts16c" >/dev/null 2>&1
+chk "round 16 second rollback restores settings" test "$(snap)" = "$before16"
 
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"

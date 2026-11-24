@@ -1,0 +1,661 @@
+#!@PYTHON@ -I
+"""core-just: Cryptospace backend/core's DB-backed `just` recipes, outside the sandbox.
+
+  core-just manage check                    (just manage check)
+  core-just manage makemigrations --check   (just manage "makemigrations --check"; run with --dry-run)
+  core-just schema-v4                       (just schema-v4; rewrites docs/api/v4/openapi.yaml)
+  core-just schema-v4-check                 (just schema-v4-check; schema-v4, then compare with the index)
+  core-just pytest [pytest args ...]        (just pytest; full suite with no args)
+
+  core-just capture KIND ID [--feature SLUG] [--pairs-with TNNN] [--expect-fail|--expect-pass] -- COMMAND
+      KIND is red, green, verify (= gate), gate or suite (ID lint|tests|build); COMMAND is one of
+      the five above. Writes Crisol evidence the way crisol-capture does:
+      docs/ai/features/<slug>/evidence/<kind>/<id>.txt, evidence/raw/<kind>-<id>.txt and one
+      row in evidence/captures.jsonl. SLUG defaults to $CRISOL_FEATURE.
+
+Only this exact command is unsandboxed, and only when you run it by its full path
+(@SELF@) as the whole Bash command in its own Bash call. Compound commands, pipes,
+redirects, $(...), env prefixes and the bare name stay sandboxed (and then cannot
+talk to the Docker socket). Claude asks before every run.
+
+Each recipe becomes exactly one
+
+  docker compose --project-directory <core checkout or worktree> -f <generated compose>
+    run --rm -T --no-deps django <recipe command>
+
+No docker or compose flags are accepted. The generated compose (under
+~/.cache/company-isolation/cryptospace/core-just/, mode 0700) points env_file at the main
+checkout's .envs/.local files by absolute path (never copied into the worktree) and declares
+cardholder_network as the external network @NETWORK@, so the one-off django container
+reaches the postgres and redis of the core stack that is already running. This helper never
+starts, stops or recreates postgres or redis: if @NETWORK@ or the @POSTGRES@ container is not
+up, it stops and asks you to start the core stack outside the session.
+
+Output is passed through a filter that replaces the values found in the .envs files (and
+user:password in URLs) with [redacted], so neither the terminal nor a capture holds them.
+"""
+import datetime, difflib, hashlib, json, os, re, stat, subprocess, sys
+
+COMPANY = "@COMPANY@"
+MAP = "@MAP@"
+SELF = "@SELF@"
+DOCKER = "@DOCKER@"
+GIT = "@GIT@"
+NETWORK = "@NETWORK@"
+POSTGRES = "@POSTGRES@"
+NAME = "core-just"
+CACHE_REL = os.path.join(".cache", "company-isolation", COMPANY, NAME)
+COMPOSE_SRC = "local.yml"
+REQUIRED_ENV = (".envs/.local/.django", ".envs/.local/.postgres")
+OPTIONAL_ENV = (".envs/.local/.web3", ".env")
+CARD_CORE_ENV = os.path.join("..", "card-core", ".env")
+CARD_CORE_CTX = os.path.join("..", "card-core")
+CORE_REMOTE = "cryptospace-network/backend/core"
+SCHEMA_FILE = "docs/api/v4/openapi.yaml"
+NET_RE = re.compile(r"^networks:[ \t]*\n  cardholder_network:[ \t]*\n    driver: bridge[ \t]*$", re.M)
+STALE = (" If you ran it alone and still see this, this session started before the helper was installed (or"
+         " SANDBOX_RUNTIME=1 shows it is sandboxed): Claude Code reads its sandbox exceptions only when a"
+         " session starts, so start a new session, or ask the human to run the command in a terminal.")
+GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat",
+            "-c", "diff.external=", "--no-pager"]
+
+# recipe -> container command (from backend/core's justfile)
+RECIPES = {
+    ("manage", "check"): ["python", "./manage.py", "check"],
+    ("manage", "makemigrations", "--check"): ["python", "./manage.py", "makemigrations", "--check", "--dry-run"],
+    ("schema-v4",): ["python", "./manage.py", "spectacular",
+                     "--urlconf", "config.api_v4_schema_urls",
+                     "--custom-settings", "config.schema_v4.SPECTACULAR_V4",
+                     "--format", "openapi", "--validate", "--file", SCHEMA_FILE],
+}
+
+FLAGS_SOLO = {
+    "-x", "-q", "-v", "-vv", "-vvv", "-s", "-l", "-ra",
+    "--lf", "--ff", "--reuse-db", "--create-db", "--no-migrations", "--no-header",
+    "--no-cov", "--disable-warnings",
+}
+FLAGS_VALUE = {"-k", "-m", "--tb", "--maxfail"}
+TB_VALUES = {"auto", "long", "short", "line", "native", "no"}
+PATH_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+(?:::[A-Za-z0-9_\[\]-]+)*$")
+K_RE = re.compile(r"^[A-Za-z0-9_.*\-\[\]() ]+$")
+M_RE = re.compile(r"^[A-Za-z0-9_.*\-]+$")
+
+KINDS = {"red": "red", "green": "green", "verify": "gate", "gate": "gate", "suite": "suite"}
+SUITE_FILES = {"lint": "lint.txt", "tests": "tests.txt", "build": "build.txt"}
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+HEADER_ORDER = ("captured", "clock_source", "command", "exit", "kind", "id", "pairs-with",
+                "tree", "diff_hash", "sha256", "raw", "runner_summary", "branch", "head", "captured_by")
+BODY_LINES = 200
+RUNNER_SUMMARY_RE = re.compile(
+    r"^(Tests:.*|Test Suites:.*|Test Files.*|=+ .*(passed|failed|error).* =+|ok\s+\S+.*|FAIL\s+\S+.*|--- FAIL:.*|"
+    r"\d+ passing.*|\d+ failing.*|\d+ tests? (passed|failed).*|.*\btests? (passed|failed)\b.*|"
+    r"\d+ problems? .*|.*Found \d+ errors?.*|.*error TS\d+.*)$", re.I)
+SECRETISH = re.compile(r"(SECRET|PASS|TOKEN|KEY|PRIVATE|MNEMONIC|SEED|DSN|URL|CREDENTIAL|AUTH)", re.I)
+COMMON = {"true", "false", "none", "null", "yes", "no", "on", "off", "localhost", "postgres", "redis",
+          "django", "local", "debug", "info", "warning", "error", "production", "development", "test"}
+URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^:/\s@]+:)[^@\s/]+@")
+
+
+def die(msg, code=2):
+    sys.stderr.write(f"{NAME}: {msg}\n")
+    sys.exit(code)
+
+
+def usage(code=0):
+    sys.stderr.write(__doc__.replace("@SELF@", SELF).split("\n", 1)[1])
+    sys.exit(code)
+
+
+def git_env(home):
+    return {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+
+
+def git(*args, cwd):
+    return subprocess.run([GIT, *GIT_SAFE, *args], cwd=cwd, capture_output=True,
+                          env=git_env(os.path.expanduser("~")))
+
+
+def gtext(*args, cwd):
+    r = git(*args, cwd=cwd)
+    return r.returncode, r.stdout.decode("utf-8", "replace").strip()
+
+
+# ---- checkout checks (same rules as core-pytest) --------------------------------------------
+def load_roots():
+    try:
+        m = json.load(open(MAP))
+        roots = (m.get("companies") or {}).get(COMPANY, {}).get("roots") or []
+    except (OSError, ValueError):
+        die(f"cannot read the company map {MAP}")
+    out = [os.path.realpath(os.path.expanduser(r)) for r in roots]
+    if not out:
+        die(f"{COMPANY} has no roots in the company map")
+    return out
+
+
+def inside(path, root):
+    p, r = os.path.realpath(path), os.path.realpath(root)
+    return p == r or p.startswith(r + os.sep)
+
+
+def repo_root(cwd):
+    rc, out = gtext("rev-parse", "--show-toplevel", cwd=cwd)
+    if rc != 0:
+        die("run it from a git checkout or worktree of cryptospace backend/core")
+    return os.path.realpath(out)
+
+
+def is_core_repo(root):
+    rc, out = gtext("remote", "-v", cwd=root)
+    if rc == 0 and CORE_REMOTE in out.replace(":", "/"):
+        return True
+    p = os.path.realpath(root).replace("\\", "/")
+    return p.endswith("/repos/backend/core") or p.endswith("/backend/core") or "/worktrees/core/" in p
+
+
+def main_checkout(root):
+    rc, out = gtext("worktree", "list", "--porcelain", cwd=root)
+    if rc != 0:
+        return root
+    paths = [os.path.realpath(l.split(" ", 1)[1]) for l in out.splitlines() if l.startswith("worktree ")]
+    for p in paths:
+        if os.path.isdir(os.path.join(p, ".git")):
+            return p
+    return paths[0] if paths else root
+
+
+def cache_dir(home):
+    d = os.path.join(home, CACHE_REL)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    if (os.stat(d).st_mode & 0o777) != 0o700:
+        die(f"cache folder {d} must be mode 0700")
+    return d
+
+
+def empty_env(cache, name):
+    p = os.path.join(cache, name.replace(os.sep, "_") + ".empty")
+    if not os.path.isfile(p):
+        os.close(os.open(p, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600))
+    else:
+        os.chmod(p, 0o600)
+    return p
+
+
+def resolve_env(main, cache, rel, required):
+    src = os.path.realpath(os.path.join(main, rel))
+    if os.path.isfile(src) and stat.S_ISREG(os.stat(src).st_mode):
+        return src, True
+    if required:
+        die(f"missing {rel} in the main checkout ({main}). Create it outside the session "
+            "(cookiecutter-django local env); this helper will not copy secrets into the worktree")
+    return empty_env(cache, rel), False
+
+
+def generate_compose(src_text, mapping):
+    text = src_text
+    for old in sorted(mapping, key=len, reverse=True):
+        text = text.replace(old, mapping[old])
+    if len(NET_RE.findall(text)) != 1:
+        die(f"{COMPOSE_SRC} no longer ends with the `networks: cardholder_network: driver: bridge` block "
+            "this helper rewrites to the external network; update lib/core-just.in")
+    return NET_RE.sub("networks:\n  cardholder_network:\n    external: true\n    name: " + NETWORK, text)
+
+
+# ---- secrets filter ----------------------------------------------------------------------------
+def env_values(paths):
+    vals = set()
+    for p in paths:
+        try:
+            lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.replace("export ", "").strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            if not v or v.lower() in COMMON:
+                continue
+            if len(v) >= 6 or (len(v) >= 4 and SECRETISH.search(k)):
+                vals.add(v)
+    return sorted(vals, key=len, reverse=True)
+
+
+class Redactor:
+    def __init__(self, values):
+        self.values = values
+
+    def __call__(self, text):
+        for v in self.values:
+            if v in text:
+                text = text.replace(v, "[redacted]")
+        return URL_CRED_RE.sub(r"\1[redacted]@", text)
+
+
+# ---- argument checks ---------------------------------------------------------------------------
+def consume_value(flag, val):
+    if not val or val.startswith("-"):
+        die(f"{flag} has a bad value")
+    if flag == "-k" and not K_RE.match(val):
+        die(f"{flag} has a bad value")
+    if flag == "-m" and not M_RE.match(val):
+        die(f"{flag} has a bad value")
+    if flag == "--tb" and val not in TB_VALUES:
+        die(f"--tb must be one of {', '.join(sorted(TB_VALUES))}")
+    if flag == "--maxfail" and not re.fullmatch(r"[1-9][0-9]{0,3}", val):
+        die("--maxfail must be a positive integer")
+
+
+def check_pytest_args(args):
+    out, i, paths_only = [], 0, False
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            paths_only = True
+            out.append(a)
+            i += 1
+            continue
+        if not paths_only and a.startswith("-"):
+            flag, eq, val = a.partition("=")
+            if eq:
+                if flag not in FLAGS_VALUE:
+                    die(f"flag not allowed: {flag}")
+                consume_value(flag, val)
+                out.append(a)
+                i += 1
+                continue
+            if a in FLAGS_VALUE:
+                if i + 1 >= len(args):
+                    die(f"{a} needs a value")
+                consume_value(a, args[i + 1])
+                out += [a, args[i + 1]]
+                i += 2
+                continue
+            if a in FLAGS_SOLO:
+                out.append(a)
+                i += 1
+                continue
+            die(f"flag not allowed: {a}")
+        if ".." in a.split("/") or a.startswith("/") or not PATH_RE.match(a):
+            die(f"argument not allowed: {a!r} (relative test paths only, no ..)")
+        out.append(a)
+        i += 1
+    return out
+
+
+def parse_recipe(argv):
+    """Return (label, steps). steps: list of ('docker', container cmd) or ('schema-check',)."""
+    if not argv:
+        die("missing command; see --help")
+    t = tuple(argv)
+    if t in RECIPES:
+        return " ".join(t), [("docker", RECIPES[t])]
+    if t == ("schema-v4-check",):
+        return "schema-v4-check", [("docker", RECIPES[("schema-v4",)]), ("schema-check",)]
+    if argv[0] == "pytest":
+        rest = check_pytest_args(argv[1:])
+        return " ".join(["pytest", *rest]), [("docker", ["pytest", *rest])]
+    if argv[0] == "manage":
+        die("only `manage check` and `manage makemigrations --check` are allowed")
+    die(f"command not allowed: {' '.join(argv)!r}; see --help")
+
+
+def parse_capture(argv):
+    if "--" not in argv:
+        die("capture needs `-- COMMAND`, for example: capture red T003 -- pytest cardholder/kyc/tests/test_x.py")
+    cut = argv.index("--")
+    opts, cmd = argv[:cut], argv[cut + 1:]
+    if len(opts) < 2:
+        die("capture needs KIND and ID")
+    kind_in, cid = opts[0], opts[1]
+    if kind_in not in KINDS:
+        die(f"unknown kind {kind_in!r}: use red, green, verify, gate or suite")
+    kind = KINDS[kind_in]
+    if not ID_RE.match(cid):
+        die(f"invalid id {cid!r}")
+    if kind == "suite" and cid not in SUITE_FILES:
+        die("suite id must be lint, tests or build")
+    c = {"kind": kind, "id": cid, "feature": os.environ.get("CRISOL_FEATURE") or "", "pairs": "",
+         "expect": None}
+    i = 2
+    while i < len(opts):
+        o = opts[i]
+        if o in ("--feature", "--pairs-with") and i + 1 < len(opts):
+            c["feature" if o == "--feature" else "pairs"] = opts[i + 1]
+            i += 2
+        elif o in ("--expect-fail", "--expect-pass"):
+            if c["expect"]:
+                die("--expect-fail and --expect-pass are exclusive")
+            c["expect"] = o[len("--expect-"):]
+            i += 1
+        else:
+            die(f"capture option not allowed: {o}")
+    if not SLUG_RE.match(c["feature"]):
+        die("feature slug missing or invalid: pass --feature <slug> or set CRISOL_FEATURE")
+    if c["pairs"] and not ID_RE.match(c["pairs"]):
+        die(f"invalid --pairs-with {c['pairs']!r}")
+    return c, cmd
+
+
+# ---- safe writes inside the checkout (no symlinks followed, files replaced not rewritten) ----
+def open_dirs(root, parts, create):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            if part in ("", ".", "..") or "/" in part:
+                raise OSError(f"bad path part {part!r}")
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_at(fd, name):
+    try:
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    except FileNotFoundError:
+        return b""
+    try:
+        if not stat.S_ISREG(os.fstat(f).st_mode):
+            raise OSError(f"{name} is not a regular file")
+        chunks = []
+        while True:
+            b = os.read(f, 1 << 16)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(f)
+
+
+def write_at(fd, name, data):
+    tmp = f".{name}.{os.getpid()}.core-just.tmp"
+    f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+    try:
+        view = memoryview(data)
+        while view:
+            n = os.write(f, view)
+            view = view[n:]
+    finally:
+        os.close(f)
+    os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+
+
+def write_rel(root, rel_dir_parts, name, data, create=True):
+    fd = open_dirs(root, rel_dir_parts, create)
+    try:
+        write_at(fd, name, data)
+    finally:
+        os.close(fd)
+
+
+def append_rel(root, rel_dir_parts, name, data):
+    fd = open_dirs(root, rel_dir_parts, True)
+    try:
+        write_at(fd, name, read_at(fd, name) + data)
+    finally:
+        os.close(fd)
+
+
+# ---- running -------------------------------------------------------------------------------
+def docker_env(home):
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home,
+           "LANG": os.environ.get("LANG") or "C.UTF-8", "LC_ALL": os.environ.get("LC_ALL") or "C.UTF-8",
+           "TMPDIR": os.environ.get("TMPDIR") or "/tmp"}
+    for k in ("USER", "LOGNAME"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    return env
+
+
+def check_stack(env):
+    r = subprocess.run([DOCKER, "network", "inspect", "--format", "{{.Name}}", NETWORK],
+                       capture_output=True, env=env)
+    if r.returncode != 0:
+        die(f"docker network {NETWORK} not found. Start the core stack outside the session "
+            "(`just up` in the main backend/core checkout); this helper never starts postgres or redis", 3)
+    r = subprocess.run([DOCKER, "inspect", "--format", "{{.State.Running}}", POSTGRES],
+                       capture_output=True, env=env)
+    if r.returncode != 0 or r.stdout.decode().strip() != "true":
+        die(f"container {POSTGRES} is not running. Start the core stack outside the session "
+            "(`just up` in the main backend/core checkout); this helper never starts postgres or redis", 3)
+
+
+def stream(cmd, env, cwd, redact, sink):
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for raw in iter(p.stdout.readline, b""):
+        line = redact(raw.decode("utf-8", "replace"))
+        sink(line)
+    p.stdout.close()
+    return p.wait()
+
+
+def schema_check(root, sink):
+    rc, _ = gtext("ls-files", "--error-unmatch", "--", SCHEMA_FILE, cwd=root)
+    if rc != 0:
+        sink(f"{SCHEMA_FILE} is not tracked; nothing to compare against\n")
+        return 1
+    r = git("cat-file", "blob", ":" + SCHEMA_FILE, cwd=root)
+    if r.returncode != 0:
+        sink(f"cannot read {SCHEMA_FILE} from the index\n")
+        return 1
+    try:
+        cur = read_rel(root, SCHEMA_FILE)
+    except OSError as e:
+        sink(f"cannot read {SCHEMA_FILE}: {e}\n")
+        return 1
+    if cur == r.stdout:
+        sink(f"{SCHEMA_FILE} is up to date\n")
+        return 0
+    a = r.stdout.decode("utf-8", "replace").splitlines(True)
+    b = cur.decode("utf-8", "replace").splitlines(True)
+    for line in difflib.unified_diff(a, b, "a/" + SCHEMA_FILE, "b/" + SCHEMA_FILE):
+        sink(line if line.endswith("\n") else line + "\n")
+    sink(f"{SCHEMA_FILE} is stale against the annotated code (git diff --exit-code would fail)\n")
+    return 1
+
+
+def read_rel(root, rel):
+    parts = rel.split("/")
+    fd = open_dirs(root, parts[:-1], False)
+    try:
+        return read_at(fd, parts[-1])
+    finally:
+        os.close(fd)
+
+
+def run_steps(steps, base_cmd, env, root, redact, sink):
+    code = 0
+    for step in steps:
+        if step[0] == "docker":
+            code = stream(base_cmd + step[1], env, root, redact, sink)
+        else:
+            code = schema_check(root, sink)
+        if code != 0:
+            break
+    return code
+
+
+# ---- capture -------------------------------------------------------------------------------
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def head_tail(text, n=BODY_LINES):
+    lines = text.splitlines()
+    if len(lines) <= 2 * n:
+        return text
+    return "\n".join(lines[:n] + ["", "[crisol] … %d lines omitted; full output in evidence/raw/ …"
+                                  % (len(lines) - 2 * n), ""] + lines[-n:])
+
+
+def runner_summary(text):
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s and RUNNER_SUMMARY_RE.match(s):
+            return s
+    return ""
+
+
+def diff_hash(root):
+    d = git("diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", cwd=root).stdout.decode("utf-8", "replace").strip()
+    u = git("ls-files", "--others", "--exclude-standard", cwd=root).stdout.decode("utf-8", "replace").strip()
+    h = hashlib.sha256((d + "\n--untracked--\n" + "\n".join(sorted(u.splitlines()))).encode("utf-8"))
+    return "sha256:" + h.hexdigest()
+
+
+def do_capture(c, label, steps, base_cmd, env, root, redact):
+    fparts = ["docs", "ai", "features", c["feature"]]
+    try:
+        os.close(open_dirs(root, fparts, False))
+    except OSError:
+        die(f"no feature folder docs/ai/features/{c['feature']} in {root} (run crisol-seed first)")
+    rc_h, head = gtext("rev-parse", "HEAD", cwd=root)
+    tree = head[:12] if rc_h == 0 and head else "no-commits"
+    _, branch = gtext("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+    buf = []
+
+    def sink(line):
+        buf.append(line)
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+    code = run_steps(steps, base_cmd, env, root, redact, sink)
+    ended = now_iso()
+    output = redact("".join(buf))
+    kind, cid = c["kind"], c["id"]
+    if kind == "suite":
+        ev_parts, ev_name = fparts + ["evidence"], SUITE_FILES[cid]
+    else:
+        ev_parts, ev_name = fparts + ["evidence", kind], f"{cid}.txt"
+    raw_parts, raw_name = fparts + ["evidence", "raw"], f"{kind}-{cid}.txt"
+    raw_rel = "/".join(raw_parts + [raw_name])
+    header = {
+        "captured": ended, "clock_source": "host", "command": f"{NAME} {label}", "exit": str(code),
+        "kind": kind, "id": cid, "pairs-with": c["pairs"] or "none", "tree": tree,
+        "diff_hash": diff_hash(root), "sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
+        "raw": raw_rel, "runner_summary": runner_summary(output), "branch": branch or "HEAD",
+        "head": head or "none", "captured_by": f"{NAME} (unsandboxed helper; env values redacted)",
+    }
+    body = "\n".join(f"# {k}: {header[k]}" for k in HEADER_ORDER) + "\n---\n" + head_tail(output)
+    if not body.endswith("\n"):
+        body += "\n"
+    ev_rel = "/".join(ev_parts + [ev_name])
+    try:
+        write_rel(root, raw_parts, raw_name, output.encode("utf-8"))
+        write_rel(root, ev_parts, ev_name, body.encode("utf-8"))
+        row = {"kind": kind, "id": cid, "sha256": header["sha256"], "tree": tree, "exit": code,
+               "captured": ended, "file": ev_rel, "branch": header["branch"], "captured_by": NAME}
+        append_rel(root, fparts + ["evidence"], "captures.jsonl",
+                   (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+    except OSError as e:
+        die(f"cannot write the evidence under docs/ai/features/{c['feature']}/evidence ({e}); "
+            "symlinks and non-regular files there are refused", 1)
+    problem = None
+    if c["expect"] == "fail" and code == 0:
+        problem = "expected a failing run, got exit 0"
+    if c["expect"] == "pass" and code != 0:
+        problem = f"expected a passing run, got exit {code}"
+    sys.stdout.write(f"OK: {ev_rel} exit={code} sha256={header['sha256'][:12]} tree={tree} branch={header['branch']}\n")
+    if kind in ("gate", "suite") and code == 0:
+        sys.stdout.write("NOTE: verify rows are not ticked by this helper; run crisol-tasks tick in the session\n")
+    if problem:
+        sys.stdout.write(f"FAIL: {problem}\n")
+        return 1
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        usage(2)
+    if argv[0] in ("-h", "--help", "help"):
+        usage()
+    if os.environ.get("CLAUDE_COMPANY") != COMPANY:
+        die(f"this is {COMPANY}'s tool; the session's CLAUDE_COMPANY is "
+            f"{os.environ.get('CLAUDE_COMPANY') or 'not set'}")
+    if os.environ.get("SANDBOX_RUNTIME") == "1":
+        die("this ran inside the sandbox. Run it by its full path, " + SELF
+            + ", as the whole Bash command, in its own Bash call: only that runs outside the sandbox. "
+            "`cd DIR && ...`, `;`, pipes, redirects (2>&1 too), env prefixes and $(...) keep it sandboxed."
+            + STALE)
+    capture = None
+    if argv[0] == "capture":
+        capture, argv = parse_capture(argv[1:])
+    label, steps = parse_recipe(argv)
+    for what, path in (("docker", DOCKER), ("git", GIT)):
+        if not (os.path.isabs(path) and os.access(path, os.X_OK)):
+            die(f"{what} is not an executable absolute path: {path}")
+    roots = load_roots()
+    root = repo_root(os.getcwd())
+    if not any(inside(root, r) for r in roots):
+        die(f"{root} is not inside {COMPANY}'s folders")
+    if not is_core_repo(root):
+        die(f"{root} is not a cryptospace backend/core checkout or worktree")
+    src = os.path.join(root, COMPOSE_SRC)
+    if not os.path.isfile(src):
+        die(f"no {COMPOSE_SRC} in {root}")
+    home = os.path.expanduser("~")
+    cache = cache_dir(home)
+    main_root = main_checkout(root)
+    if not any(inside(main_root, r) for r in roots):
+        die(f"main checkout {main_root} is not inside {COMPANY}'s folders")
+    mapping, real_envs = {}, []
+    for rel, req in [(r, True) for r in REQUIRED_ENV] + [(r, False) for r in OPTIONAL_ENV] + [(CARD_CORE_ENV, False)]:
+        path, real = resolve_env(main_root, cache, rel, req)
+        mapping[rel if rel == CARD_CORE_ENV else "./" + rel] = path
+        if real:
+            real_envs.append(path)
+    card_ctx = os.path.realpath(os.path.join(main_root, CARD_CORE_CTX))
+    if os.path.isdir(card_ctx):
+        mapping[CARD_CORE_CTX] = card_ctx
+    generated = generate_compose(open(src, encoding="utf-8").read(), mapping)
+    out = os.path.join(cache, "local.%s.yml" % hashlib.sha256(root.encode()).hexdigest()[:12])
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(generated)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out)
+    env = docker_env(home)
+    check_stack(env)
+    redact = Redactor(env_values(real_envs))
+    base = [DOCKER, "compose", "--project-directory", root, "-f", out,
+            "run", "--rm", "-T", "--no-deps", "django"]
+    if capture:
+        return do_capture(capture, label, steps, base, env, root, redact)
+
+    def sink(line):
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    return run_steps(steps, base, env, root, redact, sink)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        die("interrupted", 130)
+    except Exception as e:
+        die(f"internal error ({type(e).__name__})", 1)

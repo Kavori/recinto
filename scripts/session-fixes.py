@@ -188,6 +188,18 @@ What it does (each part is idempotent; a second run reports 0 changes):
      ~/.company-env/<co> (never the full `kubeconfig` unless accept_full) with its context and API
      hosts, and an AWS profile whose role is not admin. Nothing creates kubeconfigs, identities or
      tokens. The company settings get Edit and denyWrite rules for the ops settings file.
+  32. --cryptospace-core-just (round 16): Cryptospace only. Installs lib/core-just.in as
+     ~/.claude/company-bin/cryptospace/core-just (mode 555) for backend/core's DB-backed just
+     recipes: `manage check`, `manage makemigrations --check` (run with --dry-run), `schema-v4`,
+     `schema-v4-check` and `pytest` (full suite or allowlisted args), each as one `docker compose
+     run --rm -T --no-deps django ...` against a generated compose whose cardholder_network is the
+     external --core-network (default core_cardholder_network), so it reuses the running core
+     stack's postgres and redis and never starts its own. `core-just capture KIND ID -- CMD` writes
+     Crisol evidence (red, green, verify/gate, suite) like crisol-capture, with env values
+     redacted. Same settings shape as round 14 (excludedCommands for the exact path, ask rules,
+     company-bin denyWrite + Edit deny) plus Read/Edit denies for .envs in relative (**/.envs/**)
+     and absolute (//**/.envs/**) forms. Independent of every other flag, so it can run alone with
+     the --no-* flags. Restart the Cryptospace session after applying.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -490,6 +502,19 @@ def core_pytest_rules(bin_root, co):
     h = helper_path(bin_root, co, CORE_PYTEST)
     return ([h, h + " *"], [f"Bash({h}*)", f"Bash({CORE_PYTEST}*)"],
             [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"], COOKIECUTTER_ENV_DENY)
+
+
+CORE_JUST = "core-just"
+COOKIECUTTER_ENV_DENY_ABS = [f"{t}({p}.envs/**)" for t in ("Read", "Edit") for p in ("**/", "//**/")]
+CORE_NETWORK_DEFAULT = "core_cardholder_network"
+CORE_POSTGRES_DEFAULT = "cardholder_local_postgres"
+
+
+def core_just_rules(bin_root, co):
+    """(excludedCommands, ask, denyWrite, Edit deny, env deny) for Cryptospace core-just (round 16)."""
+    h = helper_path(bin_root, co, CORE_JUST)
+    return ([h, h + " *"], [f"Bash({h}*)", f"Bash({CORE_JUST}*)"],
+            [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"], COOKIECUTTER_ENV_DENY_ABS)
 HOSTS = {"github.com": ("GH_TOKEN", "x-access-token", "gh-token"),
          "gitlab.com": ("GITLAB_TOKEN", "oauth2", "gitlab-token"),
          "bitbucket.org": ("BITBUCKET_TOKEN", "x-bitbucket-api-token-auth", "bitbucket-token")}
@@ -870,6 +895,13 @@ def main():
                     help="install core-pytest for Cryptospace only (compose pytest; no docker socket allow)")
     ap.add_argument("--docker-bin", default=DOCKER_BIN_DEFAULT,
                     help="absolute docker binary baked into core-pytest (default /usr/local/bin/docker)")
+    ap.add_argument("--cryptospace-core-just", action="store_true",
+                    help="install core-just for Cryptospace only (manage check, makemigrations --check, schema-v4, "
+                         "schema-v4-check, pytest, Crisol capture; reuses the running core stack)")
+    ap.add_argument("--core-network", default=CORE_NETWORK_DEFAULT,
+                    help="external docker network of the running core stack (default core_cardholder_network)")
+    ap.add_argument("--core-postgres", default=CORE_POSTGRES_DEFAULT,
+                    help="postgres container that must be running (default cardholder_local_postgres)")
     for part in ("merge-deny", "ci-hook", "git-write", "git-include", "gh-dir", "edit-deny", "preamble-gate"):
         ap.add_argument(f"--no-{part}", action="store_true")
     a = ap.parse_args()
@@ -943,6 +975,21 @@ def main():
             die("--docker-bin must be an absolute path")
         if not os.path.isabs(a.git_bin):
             die("--git-bin must be an absolute path")
+    core_just_src = None
+    if a.cryptospace_core_just:
+        here = os.path.dirname(os.path.abspath(__file__))
+        core_just_src = next((p for p in (os.path.join(here, "core-just.in"),
+                                          os.path.join(here, "..", "lib", "core-just.in"))
+                              if os.path.isfile(p)), None) or die("core-just.in not found next to this script or in ../lib")
+        if not (os.path.isabs(a.helper_python) and os.access(a.helper_python, os.X_OK)):
+            die(f"--helper-python {a.helper_python} is not an executable absolute path")
+        for flag, v in (("--docker-bin", a.docker_bin), ("--git-bin", a.git_bin)):
+            if not os.path.isabs(v):
+                die(f"{flag} must be an absolute path")
+        import re
+        for flag, v in (("--core-network", a.core_network), ("--core-postgres", a.core_postgres)):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", v):
+                die(f"{flag} must be a docker object name")
     cmap = load(a.map)
     comps = cmap.get("companies") or die("company map has no companies")
     sel = a.company or list(comps)
@@ -1342,6 +1389,18 @@ def main():
             if any(x.startswith(f"Bash({CORE_PYTEST}") or x.startswith(f"Bash({helper_path(a.bin_root, co, CORE_PYTEST)}")
                    for x in pm.get("allow", []) or []):
                 warn.append(f"{co}: allow rule for {CORE_PYTEST} found; the ask rule still wins")
+        if a.cryptospace_core_just and co == CRYPTOSPACE:
+            ex, ask_, dw_, ed, ev = core_just_rules(a.bin_root, co)
+            sb = ns.setdefault("sandbox", {})
+            sb["excludedCommands"] = addu(sb.get("excludedCommands"), ex)
+            fs = sb.setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), dw_)
+            pm = ns.setdefault("permissions", {})
+            pm["ask"] = addu(pm.get("ask"), ask_)
+            pm["deny"] = addu(pm.get("deny"), ed + ev)
+            if any(x.startswith(f"Bash({CORE_JUST}") or x.startswith(f"Bash({helper_path(a.bin_root, co, CORE_JUST)}")
+                   for x in pm.get("allow", []) or []):
+                warn.append(f"{co}: allow rule for {CORE_JUST} found; the ask rule still wins")
         if co in ops:
             kube, aws = ops[co]
             obin = os.path.join(a.bin_root, co, "ops")
@@ -1569,6 +1628,31 @@ def main():
             plan.stage(h, src, 0o555)
             core_pytest_helpers.append((CRYPTOSPACE, h))
 
+    # ---- Cryptospace core-just helper (round 16) ----------------------------------------------
+    core_just_helpers = []
+    if a.cryptospace_core_just:
+        if CRYPTOSPACE not in comps:
+            warn.append("--cryptospace-core-just: cryptospace is not in the company map; skipped")
+        elif CRYPTOSPACE not in sel:
+            warn.append("--cryptospace-core-just: cryptospace not selected (--company); skipped")
+        elif not os.path.isfile(exp(comps[CRYPTOSPACE].get("settings", ""))):
+            warn.append(f"{CRYPTOSPACE}: settings file missing; core-just not installed")
+        else:
+            for what, v in (("docker", a.docker_bin), ("git", a.git_bin)):
+                if not os.path.exists(v):
+                    warn.append(f"{what} {v} not found; core-just will report that it cannot run it")
+            h = helper_path(a.bin_root, CRYPTOSPACE, CORE_JUST)
+            src = open(core_just_src).read()
+            for k, v in (("@PYTHON@", a.helper_python), ("@COMPANY@", CRYPTOSPACE),
+                         ("@MAP@", os.path.abspath(a.map)), ("@DOCKER@", a.docker_bin),
+                         ("@GIT@", a.git_bin), ("@NETWORK@", a.core_network),
+                         ("@POSTGRES@", a.core_postgres), ("@SELF@", h)):
+                if any(c in v for c in '"\\\n'):
+                    die(f"unsupported character in {k} value {v}")
+                src = src.replace(k, v)
+            plan.stage(h, src, 0o555)
+            core_just_helpers.append((CRYPTOSPACE, h))
+
     # ---- .envrc exports ------------------------------------------------------------------------
     envrcs = []
     if a.envrc_exports:
@@ -1696,7 +1780,7 @@ def main():
 
     # ---- launcher --------------------------------------------------------------------------
     if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git \
-            or a.watchman_off or a.cryptospace_core_pytest:
+            or a.watchman_off or a.cryptospace_core_pytest or a.cryptospace_core_just:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
         else:
@@ -1721,7 +1805,8 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
-            if (a.company_bin or a.orca_helper or a.crisol_helpers or a.watchman_off or a.cryptospace_core_pytest) and "company-bin/$co" not in t:
+            if (a.company_bin or a.orca_helper or a.crisol_helpers or a.watchman_off or a.cryptospace_core_pytest
+                or a.cryptospace_core_just) and "company-bin/$co" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, BIN_BLOCK + GH_ANCHOR, 1)
@@ -1947,6 +2032,13 @@ def main():
             " env files stay in the main checkout, Read/Edit **/.envs/** denied)")
     if not core_pytest_helpers:
         say("  not installed (no --cryptospace-core-pytest, or cryptospace not in the map/selection)")
+    say("[cryptospace core-just]")
+    for co, h in core_just_helpers:
+        say(f"  {co}: {tilde(h)} (manage check, makemigrations --check, schema-v4, schema-v4-check, pytest,"
+            f" capture; excluded from the sandbox only as this exact path; Claude asks every time; joins"
+            f" {a.core_network}, needs {a.core_postgres} running; Read/Edit **/.envs/** and //**/.envs/** denied)")
+    if not core_just_helpers:
+        say("  not installed (no --cryptospace-core-just, or cryptospace not in the map/selection)")
     say("[SSH remotes]")
     for l in ssh_report or ["  none"]:
         say(l)

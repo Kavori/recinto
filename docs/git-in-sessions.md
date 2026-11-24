@@ -499,6 +499,45 @@ Round 14, still in `session-fixes.py` (Cryptospace only; not in `lib/generate.py
 
 Tests: `tests/test-core-pytest.sh`, `tests/test-session-fixes.sh`.
 
+Round 16, still in `session-fixes.py` (Cryptospace only; not in `lib/generate.py`):
+
+- **`--cryptospace-core-just`: backend/core's DB-backed just recipes.** Same pattern as
+  core-pytest: one helper, `~/.claude/company-bin/cryptospace/core-just` (mode 555), excluded
+  from the sandbox only as that exact path, with an ask rule every time. Run it by its full path
+  as the whole Bash command. It maps these commands, and only these, to one compose run each:
+
+  | core-just                         | justfile recipe                      | container command |
+  |-----------------------------------|--------------------------------------|-------------------|
+  | `manage check`                    | `just manage check`                  | `python ./manage.py check` |
+  | `manage makemigrations --check`   | `just manage "makemigrations --check"` | `python ./manage.py makemigrations --check --dry-run` |
+  | `schema-v4`                       | `just schema-v4`                     | `python ./manage.py spectacular --urlconf config.api_v4_schema_urls --custom-settings config.schema_v4.SPECTACULAR_V4 --format openapi --validate --file docs/api/v4/openapi.yaml` |
+  | `schema-v4-check`                 | `just schema-v4-check`               | schema-v4, then the openapi.yaml vs index compare |
+  | `pytest [args]`                   | `just pytest`                        | `pytest [allowlisted args]` |
+
+  Every run is `docker compose --project-directory <checkout> -f <generated> run --rm -T
+  --no-deps django ...`. The generated compose declares `cardholder_network` as the external
+  network `core_cardholder_network` (`--core-network`), the network of the core stack started
+  with `just up` in the main checkout, so `postgres` and `redis` resolve to that stack. The
+  helper checks the network and `cardholder_local_postgres` (`--core-postgres`) first and never
+  starts its own. pytest-django creates its `test_<db>` database on that shared postgres, so
+  two sessions should not run the DB suite at the same time.
+- **Crisol evidence.** `core-just capture red T003 --feature <slug> -- pytest path/to/test.py`
+  writes `docs/ai/features/<slug>/evidence/red/T003.txt` (crisol-capture's header plus
+  `branch`, `head`, `captured_by`), the raw output under `evidence/raw/`, and a row in
+  `evidence/captures.jsonl`. `verify` is an alias for the `gate` kind; `suite tests` writes
+  `evidence/tests.txt`. Output is redacted before it is printed or written.
+
+  ```
+  python3 scripts/session-fixes.py --company cryptospace --cryptospace-core-just \
+    --no-merge-deny --no-ci-hook --no-git-write --no-git-include --no-gh-dir --no-edit-deny --no-preamble-gate   # dry run
+  APPLY=1 python3 scripts/session-fixes.py ...same flags...
+  APPLY=1 python3 scripts/session-fixes.py rollback <ts>
+  ```
+
+  Restart the Cryptospace Claude session after applying (only while it is idle).
+
+Tests: `tests/test-core-just.sh`, `tests/test-session-fixes.sh`.
+
 ## Repository rules this template cannot change
 
 A repository's committed `.claude/settings.json` loads in every session started in it. Two consequences:

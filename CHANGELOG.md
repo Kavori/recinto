@@ -4,6 +4,48 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 16 (2026-11-24)
+
+Cryptospace backend/core DB-backed `just` recipes and Crisol evidence capture, for the KYC
+Execute blockers (B-1, B-2), through one more narrow unsandboxed wrapper. Independent of round
+15 (ops role); in a run with both flags the company settings get the core-just rules first, so the
+ops overlay copies them.
+
+- **`--cryptospace-core-just`:** installs `lib/core-just.in` as
+  `~/.claude/company-bin/cryptospace/core-just` (mode 555). Exact commands only:
+  `manage check`, `manage makemigrations --check`, `schema-v4`, `schema-v4-check`, `pytest
+  [allowlisted args]` (full suite with no args). Each is one `docker compose
+  --project-directory <checkout> -f <generated compose> run --rm -T --no-deps django <recipe>`,
+  translated from backend/core's justfile. `makemigrations --check` also gets `--dry-run` so
+  it never writes migration files. `schema-v4-check` runs schema-v4, then compares
+  `docs/api/v4/openapi.yaml` with the index in Python (`git cat-file`, no diff drivers or
+  filters) instead of `git diff --exit-code`. No docker or compose flags are accepted.
+- **Reuses the running core stack.** The generated compose turns `cardholder_network` into the
+  external network `--core-network` (default `core_cardholder_network`), so the one-off django
+  container reaches the core stack's `postgres` and `redis` by their service names. Before every
+  run it checks that the network exists and that `--core-postgres` (default
+  `cardholder_local_postgres`) is running, and stops otherwise. It never starts, stops or
+  recreates postgres or redis. core-pytest (round 14) is unchanged: from a worktree its compose
+  project is the worktree name, so it has no database; use `core-just pytest` for DB tests.
+- **`core-just capture KIND ID [--feature SLUG] [--pairs-with T] [--expect-fail|--expect-pass]
+  -- CMD`:** writes Crisol evidence exactly where crisol-capture does
+  (`docs/ai/features/<slug>/evidence/<kind>/<id>.txt`, `evidence/raw/<kind>-<id>.txt`, one row in
+  `evidence/captures.jsonl`) with the crisol header keys plus `branch`, `head` and `captured_by`.
+  KIND is red, green, verify (= gate), gate or suite. The feature folder must already exist. Writes
+  never follow symlinks and replace files instead of writing through links. It does not run the
+  repository's crisol-capture (that would run session-editable code outside the sandbox) and does
+  not tick tasks.md.
+- **Env values never reach the output.** Values from the main checkout's `.envs/.local` files and
+  `user:password@` in URLs are replaced with `[redacted]` on the terminal and in captures. Env files
+  stay in the main checkout (absolute `env_file` paths in a 0700 cache compose per checkout).
+- Settings (Cryptospace only): `sandbox.excludedCommands` for the exact path (and `path *`), ask
+  rules for the path and the bare name, denyWrite + Edit deny for `~/.claude/company-bin`, and
+  Read/Edit denies for `**/.envs/**` and `//**/.envs/**`. Independent of every other flag: run it
+  alone with the `--no-*` flags and nothing from round 13 is applied. Restart the Cryptospace
+  session after applying.
+
+- Tests: `tests/test-core-just.sh` 80, `tests/test-session-fixes.sh` 985 (was 947 after round 15).
+
 ## Round 15 (2026-11-24): ops role (session-fixes --ops-role)
 
 * `--ops-role --ops-config FILE`: per company, `ops-claude` (555), `ops/ops-guard.py`, `ops/ops.md`,
