@@ -4,6 +4,18 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 13 (2026-11-24)
+
+Write() path denies, ci-guard crash, pnpm EPERM from broad plant-file globs, golangci-lint cache, and public env files.
+
+- **Write(path) denies never match.** Official Claude Code docs: use `Edit(path)`; Edit covers Write and the other file-writing tools. The template already emitted Edit. `unwrite()` still converts leftover Write() rules in user and company settings and drops a converted rule when that Edit() is already present. Remaining "Deny rule Write(./.env) never matches" warnings come from committed repository `.claude/settings.json` until the cleanup PRs merge.
+- **ci-guard IndexError.** A missing company-map argument no longer crashes the hook (`hook error (IndexError)`). The map is loaded from argv[1], then `COMPANY_ISOLATION_MAP`, then `~/.claude/company-map.json` and `~/.config/company-isolation/company-map.json`. A missing map asks with "company map path missing". `gh workflow run deploy.yml` asks with the proper ci-guard reason. `sh -c` is no longer a blanket ask just because the script contains `$`: `sh -c 'gh pr list -R $REPO'` does not prompt; `sh -c "$CMD"` and scripts that start CI work still do. A `$VAR` in command position that cannot start CI (`$B/crisol-tasks ...`) and a python3 heredoc that only mentions gh/glab in data do not prompt.
+- **`--scope-guard-globs`:** replace `Edit(//**/.claude/settings*.json)` and `Edit(//**/.envrc)` in the user (and company) settings with per-folder rules at company folders, checkouts and worktrees, skipping `node_modules`, the pnpm store and tmp. Those broad rules became sandbox write denies and made `pnpm install` fail with `ERR_PNPM_EPERM` when a package shipped `.claude/settings.local.json`. Claude Code's built-in protected paths for `.idea/` and `.vscode/` (also under `node_modules`) cannot be overridden; install those packages outside the session.
+- **`--golangci-cache`:** each company session gets `GOLANGCI_LINT_CACHE=$HOME/.cache/company-isolation/<co>/golangci-lint`, the folder is created 0700, it is on the company's sandbox `allowWrite`, and the company `.envrc` exports it. `lib/generate.py` writes the same path (and `install.sh` creates it via `cli_dirs`). This avoids `~/Library/Caches/golangci-lint`, which the sandbox cannot write.
+- **Public env files.** Company denies never glob-match `*.example`, `.env.development` or `.env.production`. `--env-templates` no longer adds `Edit(**/.env.development)` / `Edit(**/.env.production)`. Leftover `Read(**/.env.*)` (and the same with Edit/Write, or `//**/`) is stripped. Untracked `.env.production` can still get a per-path deny from `--env-reads`. `.env.example` EPERM in `git status` is primarily a committed repository `Read(./.env.*)`, which the open cleanup PRs remove.
+
+- Tests: `tests/test-session-fixes.sh` 854 (was 704), `tests/fake-home.sh` 90 (was 81).
+
 ## Round 12 (2026-11-24)
 
 Repository allow lists move into the company settings: `--company-allows FILE`

@@ -45,13 +45,40 @@ chk "one guard hook, fail-closed, other hooks kept" jq -e '[.hooks.PreToolUse[]|
   | ($g|length)==1 and $g[0].hooks[0].onFailure=="block" and ([.hooks.PreToolUse[]|select(tostring|test("other-hook"))]|length)==1' "$U"
 chk "sandbox denyRead covers Claude state" jq -e '.sandbox.filesystem.denyRead as $d | all(["~/.claude.json","~/.claude.json.*","~/.claude/backups","~/.claude/projects","~/.claude/history.jsonl"][]; IN($d[]))' "$U"
 chk "file tools denied on Claude state" jq -e '.permissions.deny as $d | all(["Read(~/.claude.json)","Read(~/.claude.json.*)","Read(~/.claude/history.jsonl)","Read(~/.claude/projects/**/*.jsonl)","Read(~/.claude/backups/**)"][]; IN($d[]))' "$U"
-chk "edit denies on hook-planting files" jq -e '.permissions.deny as $d | all(["Edit(//**/.claude/settings*.json)","Edit(//**/.envrc)","Edit(~/.claude/hooks/**)"][]; IN($d[]))' "$U"
+chk "edit denies on hook-planting files stay on ~/.claude/hooks" jq -e '.permissions.deny|index("Edit(~/.claude/hooks/**)")' "$U"
+chk "r13: broad //**/.claude/settings*.json and //**/.envrc globs are gone" jq -e '[.permissions.deny[] | select(.=="Edit(//**/.claude/settings*.json)" or .=="Edit(//**/.envrc)" or .=="Edit(**/.claude/settings*.json)" or .=="Edit(**/.envrc)")] | length==0' "$U" "$A/acme/settings.json"
+chk "r13: scoped settings/.envrc denies at company folders and checkouts" jq -e '.permissions.deny as $d | all(["Edit(~/work/acme/.claude/settings*.json)","Edit(~/work/acme/.envrc)","Edit(~/work/acme/site/.claude/settings*.json)","Edit(~/work/acme/site/.envrc)"][]; IN($d[]))' "$U"
+chk "r13: no plant-file deny under node_modules, the pnpm store, or tmp" jq -e '[.permissions.deny[] | select(test("node_modules|\\.pnpm|/tmp/|pnpm-store") and test("settings|envrc"))] | length==0' "$U"
 chk "no all-paths .husky deny (it matched node_modules/**/.husky)" jq -e '[.. | strings | select(. == "Edit(//**/.husky/**)")] | length == 0' "$U" "$A/acme/settings.json" "$A/globex/settings.json"
 chk "acme: .husky denied at the repo root and in its worktree folder" jq -e '.permissions.deny as $d | all(["Edit(~/work/acme/site/.husky/**)","Edit(~/work/acme/worktrees/*/.husky/**)"][]; IN($d[]))' "$A/acme/settings.json"
 chk "acme: no .husky rule under node_modules or for globex's repos" jq -e '[.permissions.deny[] | select(test("husky") and test("node_modules|globex"))] | length == 0' "$A/acme/settings.json"
 chk "globex: own repos' .husky denied" jq -e '.permissions.deny | index("Edit(~/work/acme/globex/repo/.husky/**)")' "$A/globex/settings.json"
 chk "r11: secret files denied to Read and Edit in every company" jq -e '.permissions.deny as $d | all(["Read(**/.env)","Edit(**/.env)","Read(**/.env.local)","Read(**/.env.*.local)","Read(**/.dev.vars)","Edit(**/.dev.vars)","Read(**/.env.keys)","Read(**/serviceAccount*.json)"][]; IN($d[]))' "$A/acme/settings.json" "$A/globex/settings.json"
 chk "r11: no wildcard .env.* Read (tracked env files stay readable)" jq -e '[.permissions.deny[] | select(test("^Read\\(.*\\.env(\\.\\*|\\*)\\)$"))] | length == 0' "$A/acme/settings.json" "$A/globex/settings.json"
+chk "r13: no company deny glob for .env.development, .env.production or *.example" python3 - "$A/acme/settings.json" "$A/globex/settings.json" <<'PY'
+import fnmatch, json, sys
+public = (".env.example", ".env.development", ".env.production")
+bad = []
+for f in sys.argv[1:]:
+    for x in json.load(open(f)).get("permissions", {}).get("deny") or []:
+        if not (x.startswith(("Read(", "Edit(", "Write(")) and x.endswith(")")):
+            continue
+        pat = x[x.find("(")+1:-1]
+        if "*" not in pat:
+            continue
+        base = pat.rsplit("/", 1)[-1]
+        if not (base.startswith(".env") or base.startswith(".dev.vars")):
+            continue
+        for n in public:
+            if fnmatch.fnmatchcase(n, base) or fnmatch.fnmatchcase("foo/"+n, pat):
+                bad.append((f, x, n))
+assert not bad, bad
+PY
+chk "r13: acme golangci-lint cache on allowWrite" jq -e '.sandbox.filesystem.allowWrite|index("~/.cache/company-isolation/acme/golangci-lint")' "$A/acme/settings.json"
+chk "r13: globex golangci-lint cache on allowWrite" jq -e '.sandbox.filesystem.allowWrite|index("~/.cache/company-isolation/globex/golangci-lint")' "$A/globex/settings.json"
+chk "r13: acme .envrc exports GOLANGCI_LINT_CACHE" grep -q 'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/acme/golangci-lint"' "$T/work/acme/.envrc"
+chk "r13: globex .envrc exports GOLANGCI_LINT_CACHE" grep -q 'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/globex/golangci-lint"' "$T/work/acme/globex/.envrc"
+chk "r13: golangci-lint cache dir created 0700" test "$(stat -c %a "$T/.cache/company-isolation/acme/golangci-lint" 2>/dev/null || stat -f %Lp "$T/.cache/company-isolation/acme/golangci-lint")" = 700
 chk "exec MCP tools denied for acme" jq -e '.permissions.deny as $d | all(["mcp__mobile__system","mcp__mobile__repl_spawn","mcp__playwright__browser_run_code_unsafe","mcp__playwright__browser_file_upload","mcp__metro-mcp__setup_statusline"][]; IN($d[]))' "$A/acme/settings.json"
 chk "nested globex denies parent files" jq -e '.permissions.deny as $d | all(["Read(~/work/acme/.mcp.json)","Read(~/work/acme/.envrc)","Read(~/work/acme/CLAUDE.md)"][]; IN($d[]))' "$A/globex/settings.json"
 chk "parent acme cannot write nested globex" jq -e '.sandbox.filesystem.denyWrite|index("~/work/acme/globex")' "$A/acme/settings.json"
@@ -85,14 +112,14 @@ chk "every session denies glab mr merge* and gh pr merge*" jq -e '.permissions.d
 chk "existing user merge allow removed, others kept" jq -e '.permissions.allow==["Bash(npm test)"]' "$U"
 chk "ci-guard installed and registered once (Bash, fail-closed)" sh -c "test -s '$A/ci-guard.py' && jq -e '[.hooks.PreToolUse[]|select(tostring|test(\"ci-guard.py\"))] as \$h | (\$h|length)==1 and \$h[0].matcher==\"Bash\" and \$h[0].hooks[0].onFailure==\"block\"' '$U'"
 chk "map carries ci_jobs (globex) and empty policy elsewhere" jq -e '(.companies.globex.ci_jobs.prompt_repos|index("*gitops*")) and (.companies.acme.ci_jobs=={no_prompt_repos:[],prompt_repos:[]})' "$A/company-map.json"
-chk "acme: its repo .git writable (not node_modules, not nested globex)" jq -e --arg g "$SG" '.sandbox.filesystem.allowWrite==[$g]' "$AS"
+chk "acme: its repo .git writable (not node_modules, not nested globex)" jq -e --arg g "$SG" --arg c "~/.cache/company-isolation/acme/golangci-lint" '.sandbox.filesystem.allowWrite==[$g,$c]' "$AS"
 chk "acme: hooks, config, modules, config.worktree still denied" jq -e --arg g "$SG" '.sandbox.filesystem.denyWrite as $d | all([$g+"/hooks",$g+"/config",$g+"/config.worktree",$g+"/modules",$g+"/worktrees/feat-x/config.worktree","~/work/acme/globex"][]; IN($d[]))' "$AS"
 chk "acme: absolute hooksPath target denied as written and in folder case" jq -e '.sandbox.filesystem.denyWrite as $d | all(["~/work/ACME/old-site/.git/hooks","~/work/acme/old-site/.git/hooks"][]; IN($d[]))' "$AS"
 chk "acme: Edit denies for .git internals (relative and //**)" jq -e '.permissions.deny as $d | all(["Edit(**/.git/hooks/**)","Edit(**/.git/config)","Edit(//**/.git/hooks/**)","Edit(//**/.git/worktrees/*/config.worktree)"][]; IN($d[]))' "$AS"
 chk "acme: hooksPath target Edit-denied" jq -e '.permissions.deny|index("Edit(~/work/acme/old-site/.git/hooks/**)")' "$AS"
 chk "no Write(...) deny rules generated" sh -c "! grep -rq '\"Write(' '$A'"
 chk "plan warns about SSH remotes of an unconfigured org" grep -q 'acme: 1 repo(s) use SSH remotes for github.com:other-org' "$T/apply.log"
-chk "globex (no opt-in): no .git write access" jq -e '.sandbox.filesystem.allowWrite == null' "$GS"
+chk "globex (no opt-in): no .git write access" jq -e '.sandbox.filesystem.allowWrite==["~/.cache/company-isolation/globex/golangci-lint"]' "$GS"
 chk "manifest records the opt-ins" jq -e '.companies.acme.repo_git_write and (.companies.globex.ci_jobs.no_prompt_repos==["apps/*"])' "$A/manifest.json"
 jq '(.companies[]|select(.id=="acme")|.allowed_commands)=["bash -c"]' "$CONFIG" > "$T/badcmd.json"
 chk "a shell in allowed_commands is refused" sh -c "! python3 '$R/lib/generate.py' '$T/badcmd.json' '$T/gen-badcmd' 2>/dev/null"

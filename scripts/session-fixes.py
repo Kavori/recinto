@@ -157,6 +157,16 @@ What it does (each part is idempotent; a second run reports 0 changes):
   27. --guard-denies (round 12): company Bash denies that restore the guardrails the repositories'
      permissions blocks carried: recursive force rm (rm -rf, -fr, -Rf, -fR, -r -f, -f -r, the long
      options) and git reset --hard. --guard-skip CO leaves a company out. Only deny rules are added.
+  28. --scope-guard-globs (round 13): replace Edit(//**/.claude/settings*.json) and Edit(//**/.envrc)
+     in the user and company settings with per-folder rules at company checkouts and worktrees,
+     skipping node_modules, the pnpm store and tmp. Those broad rules became sandbox write denies
+     and broke pnpm install when a package shipped .claude/settings.local.json. Claude Code's
+     built-in protected paths for .idea/ and .vscode/ still cannot be overridden (install those
+     packages outside the session).
+  29. --golangci-cache (round 13): each company session gets GOLANGCI_LINT_CACHE at
+     ~/.cache/company-isolation/<co>/golangci-lint, that folder is created 0700, and it is on the
+     company's sandbox allowWrite, so golangci-lint can write its cache instead of ~/Library/Caches/
+     golangci-lint.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -211,9 +221,12 @@ ORCA_FILE = "~/Library/Application Support/orca/orca-runtime.json"
 ORCA_CLI = "/Applications/Orca.app/Contents/Resources/bin/orca"
 GH_LOG_HOSTS = ["results-receiver.actions.githubusercontent.com"]
 HUSKY_ALL = "Edit(//**/.husky/**)"
-ENV_DENY = [f"Edit(**/{n})" for n in (".env", ".env.local", ".env.*.local", ".env.production", ".env.prod",
-                                      ".env.development", ".env.dev", ".env.staging", ".env.stage", ".env.test",
+# Never include .env.example (or other template suffixes), .env.development or .env.production:
+# Expo's public files and examples are often tracked, and a wildcard deny makes git status EPERM.
+ENV_DENY = [f"Edit(**/{n})" for n in (".env", ".env.local", ".env.*.local", ".env.prod",
+                                      ".env.dev", ".env.staging", ".env.stage", ".env.test",
                                       ".env.qa", ".env.preview", ".env.ci", ".env.keys", ".env.vault")]
+PUBLIC_ENV_NAMES = (".env.development", ".env.production")
 SECRET_FILES = (".env", ".env.local", ".env.*.local", ".dev.vars", ".dev.vars.local", ".env.keys",
                 "firebase-adminsdk-*.json", "serviceAccount*.json", "AuthKey_*.p8")
 SECRET_DENY = [f"{t}(**/{n})" for n in SECRET_FILES for t in ("Read", "Edit")]
@@ -360,7 +373,102 @@ def mirror(rule):
 def env_wild(rule):
     """True for an Edit/Write/Read rule on every .env.<x> file (.env.* or .env*)."""
     import re
-    return bool(re.fullmatch(r"(Edit|Write)\((?:\./|\*\*/|/)?\.env(\.\*|\*)\)", rule))
+    return bool(re.fullmatch(r"(Edit|Write|Read)\((?:\./|\*\*/|//\*\*/|/)?\.env(\.\*|\*)\)", rule))
+
+
+def public_env_deny(rule):
+    """True if a wildcard deny would match a template file or Expo's public env files.
+    Exact per-path rules (//.../.env.production from --env-reads) are left alone."""
+    import re
+    m = re.fullmatch(r"(?:Read|Edit|Write)\((.+)\)$", rule)
+    if not m:
+        return False
+    pat = m.group(1)
+    if "*" not in pat:
+        return False
+    base = pat.rsplit("/", 1)[-1]
+    return base in PUBLIC_ENV_NAMES or base.endswith(TEMPLATE_SUFFIXES)
+
+
+BROAD_PLANT = (
+    "Edit(//**/.claude/settings*.json)", "Edit(**/.claude/settings*.json)",
+    "Edit(//**/.envrc)", "Edit(**/.envrc)",
+    "Read(//**/.claude/settings*.json)", "Read(**/.claude/settings*.json)",
+)
+INSTALL_DIR_NAMES = {"node_modules", ".pnpm", ".pnpm-store", "pnpm-store"}
+
+
+def in_pkg_tree(p, home=None):
+    """True for node_modules, the pnpm store, or system tmp (package extracts).
+    A HOME that itself lives under /tmp (tests) is not treated as tmp."""
+    parts = p.replace("\\", "/").split("/")
+    if any(x in INSTALL_DIR_NAMES for x in parts):
+        return True
+    n = p.replace("\\", "/")
+    if "/Library/pnpm/" in n or "/Caches/pnpm/" in n or "/share/pnpm/" in n:
+        return True
+    if home is None:
+        home = os.path.expanduser("~")
+    roots = {home.rstrip("/")}
+    try:
+        roots.add(os.path.realpath(home).rstrip("/"))
+    except OSError:
+        pass
+
+    def under(path, root):
+        path, root = path.rstrip("/"), root.rstrip("/")
+        return path == root or path.startswith(root + "/")
+
+    if any(under(n, tmp) for tmp in ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")):
+        if not any(under(n, h) for h in roots):
+            return True
+    return False
+
+
+def plant_dirs(root, depth=3):
+    out = [root]
+    if not os.path.isdir(root) or in_pkg_tree(root):
+        return out
+
+    def walk(cur, d):
+        if d <= 0:
+            return
+        try:
+            names = sorted(os.listdir(cur))
+        except OSError:
+            return
+        for n in names:
+            if n in INSTALL_DIR_NAMES or n in PRUNE:
+                continue
+            p = os.path.join(cur, n)
+            if not os.path.isdir(p) or os.path.islink(p) or in_pkg_tree(p):
+                continue
+            out.append(p)
+            walk(p, d - 1)
+
+    walk(root, depth)
+    return out
+
+
+def scoped_plant_denies(root_list):
+    """Edit(.claude/settings*.json) and Edit(.envrc) at these folders, never under package trees."""
+    seen, rules = set(), []
+    for r in root_list:
+        for d in plant_dirs(r):
+            if in_pkg_tree(d):
+                continue
+            td = tilde(d)
+            for suf in (".claude/settings*.json", ".envrc"):
+                rule = f"Edit({td}/{suf})"
+                if rule not in seen:
+                    seen.add(rule)
+                    rules.append(rule)
+    return rules
+
+
+def is_broad_plant(rule):
+    import re
+    return bool(re.fullmatch(r"(?:Read|Edit|Write)\((?://\*\*/|\*\*/)(?:\.claude/settings\*\.json|\.envrc)\)", rule))
 
 
 def secret_static(name):
@@ -421,7 +529,9 @@ def checkouts(g):
 
 
 def unwrite(deny):
-    """Write(...) denies replaced by Edit(...) (Write rules never match); returns (new, converted)."""
+    """Write(...) path denies replaced by Edit(...) (Write rules never match; Edit covers Write).
+    Drops a converted rule when that Edit(...) is already present. Returns (new, converted).
+    https://code.claude.com/docs/en/permissions/"""
     out, conv = [], []
     for x in deny or []:
         if x.startswith("Write(") and x.endswith(")"):
@@ -597,6 +707,10 @@ def main():
     ap.add_argument("--pnpm-tmp", help=argparse.SUPPRESS)   # tests: one temp folder instead of /tmp and /private/tmp
     ap.add_argument("--watchman-off", action="store_true", help="watchman stub on the session PATH (jest/metro crawl without it)")
     ap.add_argument("--crisol-artifacts", action="store_true", help="Edit allow for Crisol's docs/ai artifact folders")
+    ap.add_argument("--scope-guard-globs", action="store_true",
+                    help="replace //**/.claude/settings*.json and //**/.envrc with per-folder rules")
+    ap.add_argument("--golangci-cache", action="store_true",
+                    help="company-scoped GOLANGCI_LINT_CACHE on allowWrite")
     ap.add_argument("--guard-denies", action="store_true", help="company Bash denies for rm -rf (all forms) and git reset --hard")
     ap.add_argument("--guard-skip", action="append", default=[], help="company left out of --guard-denies (repeatable)")
     ap.add_argument("--company-allows", help='JSON {"<co>": {"<repo>": ["Bash(...)", ...]}}: repo allow lists moved to the company')
@@ -745,6 +859,20 @@ def main():
         if a.husky_scope and HUSKY_ALL in (perms.get("deny") or []):
             perms["deny"] = [x for x in perms["deny"] if x != HUSKY_ALL]
             husky_report.append(f"  user: removed {HUSKY_ALL} (it also matched node_modules/**/.husky)")
+        if a.scope_guard_globs:
+            old_d = perms.get("deny") or []
+            dropped = [x for x in old_d if is_broad_plant(x)]
+            root_list = []
+            for co, rs in roots.items():
+                skip = [r2 for o, r3 in roots.items() if o != co for r2 in r3 if any(inside(r2, x) and r2 != x for x in rs)]
+                root_list += list(rs)
+                if all(os.path.isdir(r) for r in rs) or any(os.path.isdir(r) for r in rs):
+                    for g in find_git_dirs(rs, skip):
+                        top, wts = checkouts(g)
+                        root_list += [top] + wts
+            added = scoped_plant_denies(root_list)
+            perms["deny"] = addu([x for x in old_d if x not in dropped], added)
+            plant_report.append(f"  user: removed {len(dropped)} broad settings/.envrc glob(s), added {len(added)} per-folder rule(s)")
         if a.pnpm_locks:
             ufs = nu.setdefault("sandbox", {}).setdefault("filesystem", {})
             ufs["allowWrite"] = addu(ufs.get("allowWrite"), pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp))
@@ -804,8 +932,8 @@ def main():
                         mirror_report.append(f"  {co}: {x} (in {tilde(f)}) -> {m}")
             pm["deny"] = addu(pm["deny"], mirrored)
             if a.env_templates:
-                wild = [x for x in pm["deny"] if env_wild(x)]
-                pm["deny"] = addu([x for x in pm["deny"] if not env_wild(x)], ENV_DENY)
+                wild = [x for x in pm["deny"] if env_wild(x) or public_env_deny(x)]
+                pm["deny"] = addu([x for x in pm["deny"] if not env_wild(x) and not public_env_deny(x)], ENV_DENY)
                 for x in wild:
                     env_report.append(f"  {co}: {x} -> explicit secret env files (templates stay editable)")
         if not a.no_merge_deny and "allow" in ns.get("permissions", {}):
@@ -878,6 +1006,18 @@ def main():
             if not a.no_edit_deny:
                 pm = ns.setdefault("permissions", {})
                 pm["deny"] = addu(pm.get("deny"), [f"Edit({x}/**)" for x in extra])
+        if a.scope_guard_globs:
+            pm = ns.setdefault("permissions", {})
+            old_d = pm.get("deny") or []
+            dropped = [x for x in old_d if is_broad_plant(x)]
+            if dropped:
+                pm["deny"] = [x for x in old_d if x not in dropped]
+                plant_report.append(f"  {co}: removed {len(dropped)} broad settings/.envrc glob(s)")
+        if a.golangci_cache:
+            cache = os.path.join(HOME, ".cache/company-isolation", co, "golangci-lint")
+            fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
+            fs["allowWrite"] = addu(fs.get("allowWrite"), [tilde(cache)])
+            golangci_dirs.append((co, cache))
         if not a.no_gh_dir:
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["allowWrite"] = addu(fs.get("allowWrite"), [tilde(os.path.join(a.gh_dir_root, co))])
@@ -911,6 +1051,8 @@ def main():
                 m = re.fullmatch(r"(?:Read|Edit)\(//(.+)\)", x)
                 if m and secret_candidate(os.path.basename(m.group(1))) and any(inside("/" + m.group(1), r2) for r2 in roots[co]) \
                         and x not in want:
+                    stale.append(x)
+                elif env_wild(x) or public_env_deny(x):
                     stale.append(x)
             pm["deny"] = addu([x for x in old if x not in stale], SECRET_DENY + want)
             secret_report.append(f"  {co}: {len(seen)} checkout(s), {len(want) // 2} untracked secret file(s) denied by path"
@@ -1263,6 +1405,29 @@ def main():
                         envrcs.append(ef)
                     envrc_report.append(f"  {co}: {tilde(ef)} shadows the company .envrc; adds {', '.join(l.split('=', 1)[0][7:] for l in miss)}")
 
+    # ---- golangci-lint cache export --------------------------------------------------------
+    if a.golangci_cache:
+        import re
+        for co, cache in golangci_dirs:
+            cdir = os.path.dirname(os.path.dirname(exp(comps[co].get("settings", ""))))
+            ef = os.path.join(cdir, ".envrc")
+            if not os.path.isfile(ef):
+                warn.append(f"{co}: no {tilde(ef)}; GOLANGCI_LINT_CACHE not exported")
+                continue
+            text = open(ef).read()
+            line = f'export GOLANGCI_LINT_CACHE="$HOME/.cache/company-isolation/{co}/golangci-lint"\n'
+            if re.search(r"^export GOLANGCI_LINT_CACHE=", text, re.M):
+                continue
+            if "unset E" in text:
+                text = text.replace("unset E", line + "unset E", 1)
+            else:
+                text = text + ("" if text.endswith("\n") else "\n") + line
+            before = len(plan.changes)
+            plan.stage(ef, text)
+            if len(plan.changes) > before:
+                envrcs.append(ef)
+            plant_report.append(f"  {co}: GOLANGCI_LINT_CACHE -> {tilde(cache)}")
+
     # ---- launcher --------------------------------------------------------------------------
     if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git \
             or a.watchman_off:
@@ -1441,6 +1606,21 @@ def main():
                         " denies, merge denies and git rules)")
     else:
         say("  not changed (no --env-reads)")
+    say("[scoped settings/.envrc globs (round 13)]")
+    if a.scope_guard_globs:
+        for l in plant_report or ["  no change"]:
+            if l.startswith("  user:") or "broad" in l:
+                say(l)
+        if not any(l.startswith("  user:") or "broad" in l for l in plant_report):
+            say("  no change")
+    else:
+        say("  not changed (no --scope-guard-globs)")
+    say("[golangci-lint cache (round 13)]")
+    if a.golangci_cache:
+        for co, cache in golangci_dirs:
+            say(f"  {co}: allowWrite {tilde(cache)}; export GOLANGCI_LINT_CACHE")
+    else:
+        say("  not changed (no --golangci-cache)")
     say("[pnpm lock folders]")
     if a.pnpm_locks:
         say(f"  user allowWrite: {', '.join(pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp))}")
@@ -1499,6 +1679,12 @@ def main():
             os.makedirs(a.manifest_dir, exist_ok=True)
             with open(os.path.join(a.manifest_dir, f"{ts}.json"), "w") as f:
                 f.write(dump(plan.manifest))
+            if a.golangci_cache:
+                for co, d in golangci_dirs:
+                    try:
+                        os.makedirs(d, mode=0o700, exist_ok=True)
+                    except OSError:
+                        pass
             if a.pnpm_locks:
                 for d in pnpm_lock_paths(a.pnpm_uid, a.pnpm_tmp):
                     if d.startswith("/private/") and os.path.exists(d[8:]):
@@ -1547,6 +1733,8 @@ husky_report, env_report, envrc_report = [], [], []
 secret_report = []
 allow_report = []
 guard_report = []
+plant_report = []
+golangci_dirs = []
 
 if __name__ == "__main__":
     main()
