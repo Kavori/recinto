@@ -1010,6 +1010,120 @@ chk "round 11 rollback restores settings, launcher, map" test "$(snap)" = "$befo
 chk "round 11 rollback removes the stubs and helpers" test -z "$(find "$HOME/.claude/company-bin" -name watchman -o -name orca-session 2>/dev/null)"
 git -C "$PY" worktree remove --force "$HO/client/worktrees/h1"; git -C "$PY" worktree remove --force "$HO/client/worktrees/h2"
 
+echo "[round 12: repository allow lists moved into the company settings (--company-allows)]"
+CA="$T/allows.json"
+cat > "$CA" <<'X'
+{"_comment": "repo allow lists, by company and source repository",
+ "acme": {"website": ["Read", "Glob", "Grep", "Bash(npm run dev)", "Bash(git status*)", "Bash(ls*)"],
+          "shop": ["Bash(pnpm exec *)", "Bash(docker compose -f docker/dev.yml ps)", "mcp__khq__khqctl_wiki_get",
+                   "Bash(psql \"postgresql://postgres:postgres@127.0.0.1:54322/postgres\" *)"]},
+ "globex": {"backend/core": ["Bash(just :*)", "Bash(ruff :*)", "Bash(git diff:*)"]}}
+X
+jq '.permissions.ask = ((.permissions.ask // []) + ["Bash(docker*)"])' "$KS" > "$T/k" && mv "$T/k" "$KS"
+declare -A al12 dn12; for co in umbrella hooli acme globex initech personal; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  al12[$co]="$(jq -c '.permissions.allow // []' "$f")"; dn12[$co]="$(jq -c '[(.permissions.deny // [])|unique, (.permissions.ask // [])|unique]' "$f")"; done
+before12="$(snap)"
+o12="$(python3 "$S" --company-allows "$CA" 2>&1)"
+chk "round 12 dry run writes nothing" test "$(snap)" = "$before12"
+chk "r12 dry run: acme summary" grep -q 'acme: .* allow rule(s) from website, shop' <<<"$o12"
+chk "r12 dry run: docker allow reported as shadowed by the ask rule" grep -q 'Bash(docker compose -f docker/dev.yml ps) (from shop) overlaps Bash(docker\*)' <<<"$o12"
+chk "r12 dry run: bare Read narrowed, nested companies left out" sh -c "grep -q 'acme: Read (from website) narrowed to the company' <<'Y' && grep -q 'left out (holds another company): .*acme/globex' <<'Y2'
+$o12
+Y
+$o12
+Y2"
+o12="$(APPLY=1 python3 "$S" --company-allows "$CA" 2>&1)"
+ts12="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$o12")"
+chk "round 12 apply prints rollback ts" test -n "$ts12"
+for r in 'Bash(npm run dev)' 'Bash(git status*)' 'Bash(pnpm exec *)' 'mcp__khq__khqctl_wiki_get' 'Bash(psql "postgresql://postgres:postgres@127.0.0.1:54322/postgres" *)'; do
+  chk "acme allow: $r" jq -e --arg r "$r" '.permissions.allow|index($r)' "$KS"
+done
+chk "acme: no bare Read/Glob/Grep allow" test "$(jq '[.permissions.allow[]|select(.=="Read" or .=="Glob" or .=="Grep")]|length' "$KS")" = 0
+chk "acme: Read narrowed to its own folders (internal, shop, tools)" sh -c "for d in internal shop tools; do jq -e --arg r \"Read(//${PR#/}/acme/\$d/**)\" '.permissions.allow|index(\$r)' '$KS' >/dev/null || exit 1; done"
+chk "acme: no Read allow reaches globex, initech or the whole acme folder" test "$(jq --arg g "//${PR#/}/acme/globex" --arg i "//${PR#/}/acme/initech" --arg a "Read(//${PR#/}/acme/**)" '[.permissions.allow[]|select(startswith("Read(" + $g) or startswith("Read(" + $i) or .==$a)]|length' "$KS")" = 0
+chk "globex allows: just, ruff, git diff" test "$(jq '[.permissions.allow[]|select(.=="Bash(just :*)" or .=="Bash(ruff :*)" or .=="Bash(git diff:*)")]|length' "$CRS")" = 3
+chk "globex: none of acme's rules" test "$(jq '[.permissions.allow[]|select(test("npm run dev|pnpm|mcp__khq|psql"))]|length' "$CRS")" = 0
+for co in umbrella hooli initech personal; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: allow list unchanged" test "$(jq -c '.permissions.allow // []' "$f")" = "${al12[$co]}"; done
+for co in umbrella hooli acme globex initech personal; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  chk "$co: deny and ask rules unchanged (they still win)" test "$(jq -c '[(.permissions.deny // [])|unique, (.permissions.ask // [])|unique]' "$f")" = "${dn12[$co]}"; done
+chk "user: merge denies kept" test "$(cfg "$U" '[.permissions.deny[]|select(.=="Bash(glab mr merge*)" or .=="Bash(gh pr merge*)")]|length')" = 2
+o12b="$(APPLY=1 python3 "$S" --company-allows "$CA" 2>&1)"
+chk "round 12 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o12b"
+o="$(python3 "$S" 2>&1)"
+chk "r12 without the flag: not changed" grep -q 'not changed (no --company-allows)' <<<"$o"
+bad12() { printf '{"acme": {"r": [%s]}}' "$2" > "$T/bad.json"; local before o; before="$(snap)"; o="$(python3 "$S" --company-allows "$T/bad.json" 2>&1)"; local rc=$?
+  chk "r12 refuses $1" sh -c "test $rc != 0 && test '$(snap)' = '$before' && grep -q -- '--company-allows acme/r' <<'Y'
+$o
+Y"; }
+bad12 "rm" '"Bash(rm -rf:*)"'
+bad12 "a bare Bash wildcard" '"Bash(*)"'
+bad12 "a bare Bash" '"Bash"'
+bad12 "Edit allows" '"Edit(**)"'
+bad12 "Write allows" '"Write(**/src/**)"'
+bad12 "WebFetch" '"WebFetch"'
+bad12 "git push" '"Bash(git push origin*)"'
+bad12 "git reset" '"Bash(git reset:*)"'
+bad12 "gh pr merge" '"Bash(gh pr merge 1)"'
+bad12 "glab mr merge" '"Bash(glab mr merge*)"'
+bad12 "a word prefix of a refused command (git *)" '"Bash(git *)"'
+bad12 "aws" '"Bash(aws s3 ls)"'
+bad12 "kubectl" '"Bash(kubectl get pods)"'
+bad12 "curl" '"Bash(curl https://x)"'
+bad12 "sudo" '"Bash(sudo ls)"'
+bad12 "a shell" '"Bash(bash -c x)"'
+bad12 "shell operators" '"Bash(npm run x && curl y)"'
+bad12 "an MCP wildcard" '"mcp__khq__*"'
+bad12 "a leading wildcard" '"Bash(* --version)"'
+printf '{"nope": {"r": ["Bash(ls)"]}}' > "$T/bad.json"
+chk "r12 refuses a company not in the map" sh -c "! python3 '$S' --company-allows '$T/bad.json' >/dev/null 2>&1"
+printf '{"acme": ["Bash(ls)"]}' > "$T/bad.json"
+chk "r12 refuses a list without source repositories" sh -c "! python3 '$S' --company-allows '$T/bad.json' >/dev/null 2>&1"
+APPLY=1 python3 "$S" rollback "$ts12" >/dev/null 2>&1
+chk "round 12 rollback restores the settings" test "$(snap)" = "$before12"
+chk "example allows file is valid and passes the checks" sh -c "cd '$T' && python3 '$S' --company-allows '$R/examples/company-allows.example.json' >/dev/null 2>&1"
+
+echo "[round 12: guard denies for rm -rf and git reset --hard (--guard-denies)]"
+jq '.permissions.ask = ((.permissions.ask // []) + ["Bash(git push --force*)"]) | .permissions.deny = ((.permissions.deny // []) + ["Bash(rm -rf*)"])' "$CS" > "$T/c" && mv "$T/c" "$CS"
+declare -A gd0 gr0 gk0; GCOS="umbrella hooli acme globex initech personal"
+for co in $GCOS; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  gd0[$co]="$(jq -c '.permissions.deny // []' "$f")"; gk0[$co]="$(jq -c '.permissions.ask // []' "$f")"; gr0[$co]="$(jq -cS 'del(.permissions.deny)' "$f")"; done
+uh0="$(jq -cS . "$U")"
+beforeg="$(snap)"
+og="$(python3 "$S" --guard-denies --guard-skip initech 2>&1)"
+chk "guard dry run writes nothing" test "$(snap)" = "$beforeg"
+chk "guard dry run reports initech left out" grep -q 'initech: left out (--guard-skip)' <<<"$og"
+chk "guard dry run: umbrella already had one of the rules" grep -q 'umbrella: 12 new deny rule(s) of 13' <<<"$og"
+og="$(APPLY=1 python3 "$S" --guard-denies --guard-skip initech 2>&1)"
+tsg="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$og")"
+chk "guard apply prints rollback ts" test -n "$tsg"
+GW='["Bash(rm -rf*)","Bash(rm -fr*)","Bash(rm -Rf*)","Bash(rm -fR*)","Bash(rm -r -f*)","Bash(rm -f -r*)","Bash(rm -R -f*)","Bash(rm -f -R*)","Bash(rm --recursive --force*)","Bash(rm --force --recursive*)","Bash(rm -r --force*)","Bash(rm --recursive -f*)","Bash(git reset --hard*)"]'
+for co in $GCOS; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  if [ "$co" = initech ]; then
+    chk "initech (skipped): settings unchanged" test "$(jq -c '.permissions.deny // []' "$f")" = "${gd0[$co]}"
+    continue
+  fi
+  chk "$co: every guard deny present" jq -e --argjson g "$GW" '(.permissions.deny // []) as $d | all($g[]; IN($d[]))' "$f"
+  chk "$co: every earlier deny kept, only guard rules added" jq -e --argjson o "${gd0[$co]}" --argjson g "$GW" '.permissions.deny as $d | all($o[]; IN($d[])) and ((($d - $o) - $g) == [])' "$f"
+  chk "$co: asks unchanged" test "$(jq -c '.permissions.ask // []' "$f")" = "${gk0[$co]}"
+  chk "$co: nothing else in the settings changed" test "$(jq -cS 'del(.permissions.deny)' "$f")" = "${gr0[$co]}"
+done
+chk "user settings unchanged by --guard-denies" test "$(jq -cS . "$U")" = "$uh0"
+gm() { jq -r '.permissions.deny[]|select(startswith("Bash(rm ") or startswith("Bash(git reset"))|.[5:-1]' "$KS" | while IFS= read -r pat; do
+  # shellcheck disable=SC2053  # glob match on purpose, like Claude's prefix wildcards
+  [[ "$1" == $pat ]] && { echo hit; break; }; done; }
+for c in "rm -rf node_modules" "rm -rf" "rm -fr dist" "rm -Rf build" "rm -fR x" "rm -r -f x" "rm -f -r x" "rm --recursive --force x" "rm -r --force x" "git reset --hard" "git reset --hard HEAD~1"; do
+  chk "acme denies: $c" test "$(gm "$c")" = hit; done
+for c in "rm file.txt" "rm -f file.txt" "rm -r emptydir" "git reset --soft HEAD~1" "git reset HEAD file"; do
+  chk "acme still allows (no guard match): $c" test -z "$(gm "$c")"; done
+og2="$(APPLY=1 python3 "$S" --guard-denies --guard-skip initech 2>&1)"
+chk "guard second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$og2"
+chk "guard: unknown --guard-skip company refused" sh -c "! python3 '$S' --guard-denies --guard-skip nope >/dev/null 2>&1"
+o="$(python3 "$S" 2>&1)"
+chk "guard without the flag: not changed" grep -q 'not changed (no --guard-denies)' <<<"$o"
+APPLY=1 python3 "$S" rollback "$tsg" >/dev/null 2>&1
+chk "guard rollback restores the settings" test "$(snap)" = "$beforeg"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'
