@@ -381,6 +381,8 @@ override the company template, and its allow rules applied to that one repositor
   bare `Read`/`Glob`/`Grep` are narrowed to the company's own folders.
 - Refused rules stop the run before anything is written (see CHANGELOG, round 12).
 - Deny and ask rules win over allow. The report lists the allows they shadow.
+- `--guard-denies` (with `--guard-skip CO`) adds company Bash denies for recursive force `rm` (all
+  flag orders) and `git reset --hard`. These are the guardrails the repos' permissions blocks had.
 
 ### Round 11: secret files, pnpm locks, watchman, Crisol artifacts, husky in worktrees
 

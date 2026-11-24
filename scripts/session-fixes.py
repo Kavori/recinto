@@ -154,6 +154,9 @@ What it does (each part is idempotent; a second run reports 0 changes):
      reset, rm, sudo, cloud and cluster tools, shells, curl/ssh and Edit/Write/WebFetch are refused.
      Deny and ask rules still win over allow; the report names every allow an ask or deny overlaps.
      Rules are only added: to take one back, delete it from the company settings by hand.
+  27. --guard-denies (round 12): company Bash denies that restore the guardrails the repositories'
+     permissions blocks carried: recursive force rm (rm -rf, -fr, -Rf, -fR, -r -f, -f -r, the long
+     options) and git reset --hard. --guard-skip CO leaves a company out. Only deny rules are added.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -235,6 +238,9 @@ GIT_DEFAULTS_BLOCK = ("  # session-only git defaults: .git/config is read-only i
                       "    \"GIT_CONFIG_KEY_$((gd + 1))=push.default\" \"GIT_CONFIG_VALUE_$((gd + 1))=current\"\n")
 
 
+GUARD_DENY = ["Bash(rm -rf*)", "Bash(rm -fr*)", "Bash(rm -Rf*)", "Bash(rm -fR*)", "Bash(rm -r -f*)", "Bash(rm -f -r*)",
+              "Bash(rm -R -f*)", "Bash(rm -f -R*)", "Bash(rm --recursive --force*)", "Bash(rm --force --recursive*)",
+              "Bash(rm -r --force*)", "Bash(rm --recursive -f*)", "Bash(git reset --hard*)"]
 ALLOW_TOOLS = ("Read", "Glob", "Grep")
 ALLOW_REFUSED = ("rm", "sudo", "su", "aws", "gcloud", "az", "kubectl", "helm", "tofu", "terraform", "ssh", "scp",
                  "sftp", "rsync", "curl", "wget", "nc", "eval", "exec", "bash", "sh", "zsh", "env", "xargs",
@@ -591,6 +597,8 @@ def main():
     ap.add_argument("--pnpm-tmp", help=argparse.SUPPRESS)   # tests: one temp folder instead of /tmp and /private/tmp
     ap.add_argument("--watchman-off", action="store_true", help="watchman stub on the session PATH (jest/metro crawl without it)")
     ap.add_argument("--crisol-artifacts", action="store_true", help="Edit allow for Crisol's docs/ai artifact folders")
+    ap.add_argument("--guard-denies", action="store_true", help="company Bash denies for rm -rf (all forms) and git reset --hard")
+    ap.add_argument("--guard-skip", action="append", default=[], help="company left out of --guard-denies (repeatable)")
     ap.add_argument("--company-allows", help='JSON {"<co>": {"<repo>": ["Bash(...)", ...]}}: repo allow lists moved to the company')
     ap.add_argument("--crisol-helpers", action="store_true", help="install crisol-sync and branch-upstream for every company")
     ap.add_argument("--crisol-templates", default=os.path.join(HOME, ".claude/skills/crisol-bootstrap/templates"))
@@ -674,6 +682,9 @@ def main():
         if "*" in p.get("no_prompt_repos", []):
             die(f"--ci-policy {co}: '*' in no_prompt_repos would skip the prompt everywhere")
     roots = {co: [os.path.realpath(exp(r)) for r in c.get("roots", [])] for co, c in comps.items()}
+    for co in a.guard_skip:
+        if co not in comps:
+            die(f"--guard-skip names {co}, which is not in the map")
     allows = {}
     if a.company_allows:
         for co, repos in load(a.company_allows).items():
@@ -912,6 +923,13 @@ def main():
             for x in pm.get("deny") or []:
                 if "docs/ai" in x and "state.json" not in x:
                     warn.append(f"{co}: deny rule {x} overrides the Crisol artifact allow rules")
+        if a.guard_denies and co not in a.guard_skip:
+            pm = ns.setdefault("permissions", {})
+            had = set(pm.get("deny") or [])
+            pm["deny"] = addu(pm.get("deny"), GUARD_DENY)
+            guard_report.append(f"  {co}: {len([x for x in GUARD_DENY if x not in had])} new deny rule(s) of {len(GUARD_DENY)}")
+        elif a.guard_denies:
+            guard_report.append(f"  {co}: left out (--guard-skip)")
         if co in allows:
             pm = ns.setdefault("permissions", {})
             up = us.get("permissions") or {}
@@ -1438,6 +1456,13 @@ def main():
         say(f"  every company allows: {', '.join(CRISOL_ALLOW)}")
     else:
         say("  not changed (no --crisol-artifacts)")
+    say("[guard denies (round 12)]")
+    if a.guard_denies:
+        say(f"  rules: {', '.join(GUARD_DENY)}")
+        for l in guard_report:
+            say(l)
+    else:
+        say("  not changed (no --guard-denies)")
     say("[company allows (round 12)]")
     if a.company_allows:
         for l in allow_report or ["  no company in the file"]:
@@ -1521,6 +1546,7 @@ wt_report, wt_dropped = [], []
 husky_report, env_report, envrc_report = [], [], []
 secret_report = []
 allow_report = []
+guard_report = []
 
 if __name__ == "__main__":
     main()

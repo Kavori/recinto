@@ -1083,6 +1083,47 @@ APPLY=1 python3 "$S" rollback "$ts12" >/dev/null 2>&1
 chk "round 12 rollback restores the settings" test "$(snap)" = "$before12"
 chk "example allows file is valid and passes the checks" sh -c "cd '$T' && python3 '$S' --company-allows '$R/examples/company-allows.example.json' >/dev/null 2>&1"
 
+echo "[round 12: guard denies for rm -rf and git reset --hard (--guard-denies)]"
+jq '.permissions.ask = ((.permissions.ask // []) + ["Bash(git push --force*)"]) | .permissions.deny = ((.permissions.deny // []) + ["Bash(rm -rf*)"])' "$CS" > "$T/c" && mv "$T/c" "$CS"
+declare -A gd0 gr0 gk0; GCOS="umbrella hooli acme globex initech personal"
+for co in $GCOS; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  gd0[$co]="$(jq -c '.permissions.deny // []' "$f")"; gk0[$co]="$(jq -c '.permissions.ask // []' "$f")"; gr0[$co]="$(jq -cS 'del(.permissions.deny)' "$f")"; done
+uh0="$(jq -cS . "$U")"
+beforeg="$(snap)"
+og="$(python3 "$S" --guard-denies --guard-skip initech 2>&1)"
+chk "guard dry run writes nothing" test "$(snap)" = "$beforeg"
+chk "guard dry run reports initech left out" grep -q 'initech: left out (--guard-skip)' <<<"$og"
+chk "guard dry run: umbrella already had one of the rules" grep -q 'umbrella: 12 new deny rule(s) of 13' <<<"$og"
+og="$(APPLY=1 python3 "$S" --guard-denies --guard-skip initech 2>&1)"
+tsg="$(sed -n 's/.*rollback \([0-9-]*\)$/\1/p' <<<"$og")"
+chk "guard apply prints rollback ts" test -n "$tsg"
+GW='["Bash(rm -rf*)","Bash(rm -fr*)","Bash(rm -Rf*)","Bash(rm -fR*)","Bash(rm -r -f*)","Bash(rm -f -r*)","Bash(rm -R -f*)","Bash(rm -f -R*)","Bash(rm --recursive --force*)","Bash(rm --force --recursive*)","Bash(rm -r --force*)","Bash(rm --recursive -f*)","Bash(git reset --hard*)"]'
+for co in $GCOS; do f="$(jq -r ".companies.$co.settings" "$MAP")"
+  if [ "$co" = initech ]; then
+    chk "initech (skipped): settings unchanged" test "$(jq -c '.permissions.deny // []' "$f")" = "${gd0[$co]}"
+    continue
+  fi
+  chk "$co: every guard deny present" jq -e --argjson g "$GW" '(.permissions.deny // []) as $d | all($g[]; IN($d[]))' "$f"
+  chk "$co: every earlier deny kept, only guard rules added" jq -e --argjson o "${gd0[$co]}" --argjson g "$GW" '.permissions.deny as $d | all($o[]; IN($d[])) and ((($d - $o) - $g) == [])' "$f"
+  chk "$co: asks unchanged" test "$(jq -c '.permissions.ask // []' "$f")" = "${gk0[$co]}"
+  chk "$co: nothing else in the settings changed" test "$(jq -cS 'del(.permissions.deny)' "$f")" = "${gr0[$co]}"
+done
+chk "user settings unchanged by --guard-denies" test "$(jq -cS . "$U")" = "$uh0"
+gm() { jq -r '.permissions.deny[]|select(startswith("Bash(rm ") or startswith("Bash(git reset"))|.[5:-1]' "$KS" | while IFS= read -r pat; do
+  # shellcheck disable=SC2053  # glob match on purpose, like Claude's prefix wildcards
+  [[ "$1" == $pat ]] && { echo hit; break; }; done; }
+for c in "rm -rf node_modules" "rm -rf" "rm -fr dist" "rm -Rf build" "rm -fR x" "rm -r -f x" "rm -f -r x" "rm --recursive --force x" "rm -r --force x" "git reset --hard" "git reset --hard HEAD~1"; do
+  chk "acme denies: $c" test "$(gm "$c")" = hit; done
+for c in "rm file.txt" "rm -f file.txt" "rm -r emptydir" "git reset --soft HEAD~1" "git reset HEAD file"; do
+  chk "acme still allows (no guard match): $c" test -z "$(gm "$c")"; done
+og2="$(APPLY=1 python3 "$S" --guard-denies --guard-skip initech 2>&1)"
+chk "guard second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$og2"
+chk "guard: unknown --guard-skip company refused" sh -c "! python3 '$S' --guard-denies --guard-skip nope >/dev/null 2>&1"
+o="$(python3 "$S" 2>&1)"
+chk "guard without the flag: not changed" grep -q 'not changed (no --guard-denies)' <<<"$o"
+APPLY=1 python3 "$S" rollback "$tsg" >/dev/null 2>&1
+chk "guard rollback restores the settings" test "$(snap)" = "$beforeg"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

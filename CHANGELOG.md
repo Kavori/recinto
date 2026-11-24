@@ -21,6 +21,11 @@ the repositories.
 - Deny and ask rules are not touched and still win. The report names every allow that an ask or
   deny shadows (for example `docker compose` under an ask on `docker`).
 - Rules are only added. To take one back, delete it from the company settings or run `rollback <ts>`.
+- **Guard denies** (`--guard-denies`, `--guard-skip CO`): company Bash denies that bring back the
+  guardrails from the repos' removed `permissions` blocks: recursive force `rm` (`rm -rf*`, `-fr`, `-Rf`,
+  `-fR`, `-r -f`, `-f -r`, `-R -f`, `-f -R`, `--recursive --force`, `--force --recursive`, `-r --force`,
+  `--recursive -f`) and `git reset --hard*`. Only deny rules are added. Plain `rm file`, `rm -r dir`
+  and `git reset --soft` are not affected.
 
 ## Round 11 (2026-11-24)
 
