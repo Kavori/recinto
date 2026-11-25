@@ -1462,6 +1462,93 @@ chk "round 16 custom postgres baked" grep -q '^POSTGRES = "other_pg"$' "$H16"
 APPLY=1 python3 "$S" rollback "$ts16c" >/dev/null 2>&1
 chk "round 16 second rollback restores settings" test "$(snap)" = "$before16"
 
+echo "[round 18 ops exec (cryptospace only; cincel unchanged)]"
+CN="$P/cincel"; mkdir -p "$CN/.claude" "$CN/repos/api/wt" "$CS/repos/backend/core/wt"
+jq -n '{sandbox:{network:{allowedDomains:["gitlab.com"]}},permissions:{deny:["Bash(kubectl *)","Bash(aws *)"]}}' > "$CN/.claude/settings.json"
+jq '.permissions.deny = ((.permissions.deny // []) + ["Bash(kubectl *)","Bash(aws *)","Read(~/.company-env/cryptospace/kubeconfig)"])' "$CS/.claude/settings.json" > "$T/cs18" && cat "$T/cs18" > "$CS/.claude/settings.json"
+jq --arg P "$P" '.companies.cincel={roots:[$P+"/cincel"],settings:($P+"/cincel/.claude/settings.json")}' "$MAP" > "$T/map18" && mv "$T/map18" "$MAP"
+EC="$HOME/.company-env/cryptospace"; mkdir -p "$EC" "$HOME/.company-env/cincel"
+for n in kubeconfig kubeconfig-readonly; do printf 'x\n' > "$EC/$n"; done
+jq -n '{cryptospace:{kube:{kubeconfig:"kubeconfig-readonly",context:"cryptospace-readonly",api_hosts:["k8s.cs.example"]}},cincel:{}}' > "$T/ops15.json"
+jq '.cryptospace.exec={kubeconfig:"kubeconfig-exec",context:"cryptospace-exec",namespace:"cryptospace"}' "$T/ops15.json" > "$T/ops18.json"
+O18B=(--company cryptospace --company cincel --kubectl-bin /usr/bin/true --direnv-bin "" --helper-python "$(command -v python3)" "${NARROW[@]}")
+OB="$HOME/.claude/company-bin"; W="$OB/cryptospace/ops/kubectl-exec"
+CSO="$CS/.claude/ops-settings.json"; CNO="$CN/.claude/ops-settings.json"; CNS="$CN/.claude/settings.json"
+r18files() { for f in "$CNO" "$CNS" "$OB/cincel/ops-claude" "$OB/cincel/ops/ops.md" "$OB/cryptospace/ops-claude" "$OB/cryptospace/ops/kubectl-ro"; do printf '%s ' "$f"; cksum < "$f"; done; ls "$OB/cincel/ops"; }
+# A: the round 15 config (no exec) with this code
+before18="$(snap)"
+oA="$(APPLY=1 python3 "$S" "${O18B[@]}" --ops-role --ops-config "$T/ops15.json" 2>&1)"; tsA="$(sed -n 's/.*rollback \([0-9T-]*\).*/\1/p' <<<"$oA" | head -1)"
+chk "round 18 A (no exec block): applied" test -n "$tsA"
+r18files > "$T/r18-A"; cp "$CSO" "$T/cso-A.json"; cp "$CSS" "$T/css-A.json"
+chk "round 18 A: no kubectl-exec, no exec.json, no --exec-config" sh -c "test ! -e '$W' && test ! -e '$OB/cryptospace/ops/exec.json' && ! grep -q exec-config '$CSO'"
+chk "round 18 A: cryptospace ops.md is the round 15 text (exec in Never, no exec section)" sh -c "grep -q '^  rollout, exec, port-forward, run; no AWS' '$OB/cryptospace/ops/ops.md' && ! grep -q 'kubectl-exec\|@EXEC' '$OB/cryptospace/ops/ops.md'"
+APPLY=1 python3 "$S" rollback "$tsA" >/dev/null 2>&1
+chk "round 18 A rollback restores settings" test "$(snap)" = "$before18"
+# B: with the exec block
+o18d="$(python3 "$S" "${O18B[@]}" --ops-role --ops-config "$T/ops18.json" 2>&1)"
+chk "round 18 dry run writes nothing" test "$(snap)" = "$before18"
+chk "round 18 dry run: exec ask reported, fails closed without the exec kubeconfig" grep -q 'cryptospace: .*exec ask via ~/.claude/company-bin/cryptospace/ops/kubectl-exec into cryptospace (~/.company-env/cryptospace/kubeconfig-exec missing: fails closed)' <<<"$o18d"
+chk "round 18 dry run: warns the exec ServiceAccount needs Enrique's yes" grep -q "kubectl-exec fails closed until the exec ServiceAccount exists.*needs Enrique's yes" <<<"$o18d"
+chk "round 18 dry run: cincel reported without exec" bash -c 'l="$(grep "^  cincel: " <<<"$1")"; test -n "$l" && ! grep -q exec <<<"$l"' _ "$o18d"
+o18="$(APPLY=1 python3 "$S" "${O18B[@]}" --ops-role --ops-config "$T/ops18.json" 2>&1)"; ts18="$(sed -n 's/.*rollback \([0-9T-]*\).*/\1/p' <<<"$o18" | head -1)"
+chk "round 18 apply: rollback ts" test -n "$ts18"
+chk "kubectl-exec 555, exec.json 444" sh -c "test \"\$(stat -c %a '$W')\" = 555 && test \"\$(stat -c %a '$OB/cryptospace/ops/exec.json')\" = 444"
+chk "kubectl-exec pinned: exec kubeconfig, context, namespace, kubectl bin; no placeholder" sh -c "grep -qx 'KCFG=\"$EC/kubeconfig-exec\"' '$W' && grep -qx 'KCTX=\"cryptospace-exec\"' '$W' && grep -qx 'NS=\"cryptospace\"' '$W' && grep -qx 'REAL=\"/usr/bin/true\"' '$W' && ! grep -q '__[A-Z]*__' '$W' && bash -n '$W'"
+chk "exec.json names company, namespace, wrapper" jq -e --arg w "$W" '.=={company:"cryptospace",namespace:"cryptospace",wrapper:$w}' "$OB/cryptospace/ops/exec.json"
+chk "cryptospace ops: ask rule for the wrapper's exact path" jq -e --arg r "Bash($W*)" '.permissions.ask|index($r)' "$CSO"
+chk "cryptospace ops: excludedCommands exact path and path *" jq -e --arg w "$W" --arg ws "$W *" '.sandbox.excludedCommands|index($w) and index($ws)' "$CSO"
+chk "cryptospace ops: no allow mentions exec" jq -e '[.permissions.allow[]|select(test("exec"))]|length==0' "$CSO"
+chk "cryptospace ops: allow list unchanged from round 15" test "$(cfg "$CSO" .permissions.allow)" = "$(cfg "$T/cso-A.json" .permissions.allow)"
+for r in 'Bash(kubectl exec*)' 'Bash(kubectl * exec *)' 'Bash(kubectl delete*)' 'Bash(kubectl apply*)' 'Bash(kubectl patch*)' 'Bash(kubectl edit*)' 'Bash(kubectl scale*)' 'Bash(kubectl rollout*)' 'Bash(kubectl cp*)' 'Bash(kubectl port-forward*)' 'Bash(kubectl debug*)' 'Bash(kubectl attach*)' 'Bash(kubectl run*)' 'Bash(kubectl create*)' 'Bash(kubectl label*)' 'Bash(kubectl annotate*)' 'Bash(kubectl * --kubeconfig*)' 'Bash(kubectl * --context*)' 'Bash(gh pr merge*)' 'Bash(glab mr merge*)' 'Bash(aws *)' 'Read(~/.company-env/cryptospace/kubeconfig-exec)' 'Edit(~/.company-env/cryptospace/kubeconfig-exec)' 'Edit(~/.claude/ops-audit/**)'; do
+  chk "cryptospace ops still denies $r" jq -e --arg r "$r" '.permissions.deny|index($r)' "$CSO"
+done
+chk "cryptospace ops: the wall's wrapper denies are lifted (deny would beat the ask)" jq -e --arg r "Bash($W*)" '(.permissions.deny|index($r)|not) and (.permissions.deny|index("Bash(kubectl-exec*)")|not)' "$CSO"
+chk "cryptospace ops: deny list = round 15 deny + exec kubeconfig and audit denies only" sh -c 'test "$(jq -c --slurpfile a "$1" "[.permissions.deny[]] - \$a[0].permissions.deny" "$2")" = "[\"Read(~/.company-env/cryptospace/kubeconfig-exec)\",\"Edit(~/.company-env/cryptospace/kubeconfig-exec)\",\"Edit(~/.company-env/cryptospace/kubeconfig-exec.expires)\",\"Edit(~/.claude/ops-audit/**)\"]"' _ "$T/cso-A.json" "$CSO"
+chk "cryptospace ops: exec kubeconfig stays closed in the sandbox (not re-opened)" jq -e '(.sandbox.filesystem.denyRead|index("~/.company-env/cryptospace")) and ([.sandbox.filesystem.allowRead[]|select(test("kubeconfig-exec"))]|length==0)' "$CSO"
+chk "cryptospace ops: hook gets --exec-config" jq -e --arg e "--exec-config \"$OB/cryptospace/ops/exec.json\"" '[.hooks.PreToolUse[].hooks[].command|select(endswith($e))]|length==1' "$CSO"
+chk "cryptospace wall: Bash denies for the wrapper (path and bare name)" jq -e --arg r "Bash($W*)" '.permissions.deny|index($r) and index("Bash(kubectl-exec*)")' "$CSS"
+chk "cryptospace wall: exec kubeconfig Read/Edit denied and denyRead" jq -e '(.permissions.deny|index("Read(~/.company-env/cryptospace/kubeconfig-exec)") and index("Edit(~/.company-env/cryptospace/kubeconfig-exec)")) and (.sandbox.filesystem.denyRead|index("~/.company-env/cryptospace/kubeconfig-exec"))' "$CSS"
+chk "cryptospace wall: no ask or excludedCommands for the wrapper" bash -c "! grep -q 'kubectl-exec' <<<\"\$(jq -c '[.permissions.ask, .sandbox.excludedCommands]' '$CSS')\""
+chk "cryptospace wall: gains only the round 18 rules" sh -c 'test "$(jq -c --slurpfile a "$1" "[([.permissions.deny[]] - \$a[0].permissions.deny), ([.sandbox.filesystem.denyRead[]?] - [\$a[0].sandbox.filesystem.denyRead[]?])]" "$2")" = "[[\"Bash($3*)\",\"Bash(kubectl-exec*)\",\"Read(~/.company-env/cryptospace/kubeconfig-exec)\",\"Edit(~/.company-env/cryptospace/kubeconfig-exec)\",\"Edit(~/.company-env/cryptospace/kubeconfig-exec.expires)\"],[\"~/.company-env/cryptospace/kubeconfig-exec\"]]"' _ "$T/css-A.json" "$CSS" "$W"
+chk "cryptospace ops.md: exec section with the wrapper path, Never line updated" sh -c "grep -q '^## kubectl exec (cryptospace only, Enrique approves each exact command)' '$OB/cryptospace/ops/ops.md' && grep -qF '$W -n cryptospace [-c CONTAINER] [-i] deploy/NAME -- COMMAND' '$OB/cryptospace/ops/ops.md' && grep -q 'no exec except the approved kubectl-exec below' '$OB/cryptospace/ops/ops.md' && ! grep -q '@EXEC' '$OB/cryptospace/ops/ops.md'"
+r18files > "$T/r18-B"
+chk "cincel unchanged: ops settings, company settings, ops-claude, ops.md and file list identical to the no-exec run" bash -c "diff <(grep -v cryptospace '$T/r18-A') <(grep -v cryptospace '$T/r18-B')"
+chk "cryptospace ops-claude and kubectl-ro identical to the no-exec run" bash -c "diff <(grep 'cryptospace/ops-claude \|kubectl-ro ' '$T/r18-A') <(grep 'cryptospace/ops-claude \|kubectl-ro ' '$T/r18-B')"
+chk "cincel: no kubectl-exec, no exec.json, no --exec-config" sh -c "test ! -e '$OB/cincel/ops/kubectl-exec' && test ! -e '$OB/cincel/ops/exec.json' && ! grep -q 'exec-config\|kubectl-exec' '$CNO' '$CNS'"
+chk "cincel ops.md: round 15 Never line, no exec section" sh -c "grep -q '^  rollout, exec, port-forward, run; no AWS' '$OB/cincel/ops/ops.md' && ! grep -q 'kubectl-exec\|@EXEC' '$OB/cincel/ops/ops.md'"
+hookrun() {  # hookrun <ops-settings> <command>: run the installed ops-guard exactly as the hook command says
+  local hc; hc="$(jq -r '.hooks.PreToolUse[].hooks[].command|select(test("ops-guard.py"))' "$1")"
+  jq -n --arg c "$2" '{tool_name:"Bash",tool_input:{command:$c}}' | eval "$hc"
+}
+okc="$W -n cryptospace -c base-chart -i deploy/core-api -- python manage.py shell <<'PY'"$'\nprint(1)\nPY'
+chk "installed cryptospace guard: valid exec is an ask" sh -c "$(declare -f hookrun); hookrun '$CSO' \"\$1\" | jq -e '.hookSpecificOutput.permissionDecision==\"ask\"'" _ "$okc"
+chk "installed cryptospace guard: raw kubectl exec refused" sh -c "$(declare -f hookrun); hookrun '$CSO' 'kubectl -n cryptospace exec deploy/core-api -- id' | jq -e '.hookSpecificOutput.permissionDecision==\"deny\"'"
+chk "installed cryptospace guard: exec into another namespace refused" sh -c "$(declare -f hookrun); hookrun '$CSO' '$W -n cryptospace-staging deploy/core-api -- id' | jq -e '.hookSpecificOutput.permissionDecision==\"deny\"'"
+chk "installed cincel guard: the same exec refused" sh -c "$(declare -f hookrun); hookrun '$CNO' \"\$1\" | jq -e '.hookSpecificOutput.permissionDecision==\"deny\"'" _ "$okc"
+chk "installed wrapper fails closed without the exec kubeconfig" sh -c "! '$W' -n cryptospace deploy/core-api -- id 2>'$T/w18' && grep -q 'exec is off: no exec kubeconfig' '$T/w18'"
+o18b="$(APPLY=1 python3 "$S" "${O18B[@]}" --ops-role --ops-config "$T/ops18.json" 2>&1)"
+chk "round 18 second apply: 0 changes" grep -q 'applied (0 change(s))' <<<"$o18b"
+printf 'x\n' > "$EC/kubeconfig-exec"
+o18p="$(python3 "$S" "${O18B[@]}" --ops-role --ops-config "$T/ops18.json" 2>&1)"
+chk "round 18 with the exec kubeconfig present: reported present, no warning" bash -c "grep -q 'kubeconfig-exec present)' <<<\"\$1\" && ! grep -q 'kubectl-exec fails closed' <<<\"\$1\"" _ "$o18p"
+rm -f "$EC/kubeconfig-exec"
+APPLY=1 python3 "$S" rollback "$ts18" >/dev/null 2>&1
+chk "round 18 rollback restores settings" test "$(snap)" = "$before18"
+chk "round 18 rollback removes kubectl-exec, exec.json and ops-claude" sh -c "test ! -e '$W' && test ! -e '$OB/cryptospace/ops/exec.json' && test ! -e '$OB/cryptospace/ops-claude'"
+r18bad() { jq "$1" "$T/ops18.json" > "$T/ops18bad.json"; ! python3 "$S" "${O18B[@]}" --ops-role --ops-config "$T/ops18bad.json" >/dev/null 2>&1; }
+chk "round 18 refuses exec for cincel" r18bad '.cincel.exec={kubeconfig:"kubeconfig-exec",context:"cincel-exec",namespace:"cincel"}'
+chk "round 18 refuses the read-only kubeconfig as exec kubeconfig" r18bad '.cryptospace.exec.kubeconfig="kubeconfig-readonly"'
+chk "round 18 refuses the full company kubeconfig as exec kubeconfig" r18bad '.cryptospace.exec.kubeconfig="kubeconfig"'
+chk "round 18 refuses an exec kubeconfig path" r18bad '.cryptospace.exec.kubeconfig="../kubeconfig-exec"'
+chk "round 18 refuses another namespace" r18bad '.cryptospace.exec.namespace="cryptospace-staging"'
+chk "round 18 refuses the default namespace" r18bad '.cryptospace.exec.namespace="default"'
+chk "round 18 refuses the read-only context" r18bad '.cryptospace.exec.context="cryptospace-readonly"'
+chk "round 18 refuses a missing context" r18bad 'del(.cryptospace.exec.context)'
+chk "round 18 refuses extra exec keys" r18bad '.cryptospace.exec.token="t"'
+chk "repo ops-config: cincel stays {} and only cryptospace has exec" jq -e '.cincel=={} and ([to_entries[]|select(.value|type=="object" and has("exec"))|.key]==["cryptospace"]) and .cryptospace.exec.namespace=="cryptospace"' "$R/ops/ops-config.json"
+chk "repo ops-config validates (dry run)" python3 "$S" "${O18B[@]}" --ops-role --ops-config "$R/ops/ops-config.json"
+chk "round 18 leaves the snapshot as before" test "$(snap)" = "$before18"
+
 echo "[bb-pipelines (fake curl)]"
 BBS="$T/company-bin/hooli/bb-pipelines"; chmod 755 "$BBS"; FC="$T/fakecurl"; mkdir -p "$FC"
 cat > "$FC/curl" <<'X'

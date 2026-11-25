@@ -13,13 +13,20 @@ would let it through:
     aws configure/sso/login
   * git push, git merge, gh pr merge, glab mr merge
   * paths to credential files (~/.company-env, ~/.aws, ~/.kube)
+  * kubectl exec. Round 18: with --exec-config (Cryptospace only), exec into the one configured
+    namespace goes through the pinned kubectl-exec wrapper and is an ASK, never an allow: the hook
+    answers "ask" so Enrique approves each exact command. The call must be the whole Bash command
+    (written as the wrapper's absolute path; no chaining, pipes, redirections, wrappers, variables
+    or globs; at most one quoted heredoc as stdin), with -n <namespace>. Anything else that names
+    kubectl-exec is refused, and raw `kubectl exec` stays refused (the read-only identity cannot
+    exec anyway). Without --exec-config every exec is refused, as before.
 It checks every simple command (after ; && || | &, through env/command/exec/time/nohup/timeout/
 xargs/watch and sh -c / bash -c / eval) and, as a backstop, every kubectl/aws mention in the raw
 text (heredocs, quoted $(...)), so an innocent echo that names a forbidden call is refused too.
 It is a guard rail; the boundary is the read-only cluster identity and AWS role.
-Usage (hook command): python3 ops-guard.py <company>
+Usage (hook command): python3 ops-guard.py <company> [--exec-config <ops>/exec.json]
 """
-import json, os, re, shlex, sys
+import fnmatch, json, os, re, shlex, sys
 
 KUBE_RO = {"get", "describe", "logs", "top", "version", "api-resources", "api-versions", "explain", "cluster-info"}
 KUBE_BAD = ("--kubeconfig", "--context", "--token", "--as", "--as-group", "--as-uid", "--server", "--user", "--cluster",
@@ -43,6 +50,10 @@ WRAP = {"env", "command", "exec", "time", "nohup", "nice", "sudo", "doas", "buil
 WRAP_VALUE = {"timeout": 1, "watch": 0, "xargs": 0}
 CRED = re.compile(r"(^|[\s'\"=:/~])(\.company-env|\.aws|\.kube)(/|\s|$|['\"])|\$HOME/\.(aws|kube|company-env)")
 OPS = (";", "&&", "||", "|", "&", "(", ")", "|&", ";;", "\n")
+EXEC_NAME = "kubectl-exec"
+EXEC = None   # {"company", "namespace", "wrapper"} when exec is configured for this company
+EXEC_SAFE = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:=,@%+-")
+NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 
 
 def deny(reason):
@@ -51,17 +62,25 @@ def deny(reason):
     sys.exit(0)
 
 
+def ask(reason):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                             "permissionDecisionReason": f"ops-guard: {reason}"}}))
+    sys.exit(0)
+
+
 def check_kubectl(args):
     for x in args:
         if x == "-s" or x.startswith("-s=") or any(x == f or x.startswith(f + "=") for f in KUBE_BAD):
             return f"kubectl {x.split('=')[0]} is not allowed (the ops identity is pinned)"
-    verb, pos, skip = None, [], False
+    verb, pos, skip, pre = None, [], False, None
     for x in args:
         if skip:
             skip = False
             continue
         if x.startswith("-"):
             skip = x in KUBE_VALUE
+            if verb is None and not skip and "=" not in x and pre is None:
+                pre = x
             continue
         if verb is None:
             verb = x
@@ -69,6 +88,14 @@ def check_kubectl(args):
             pos.append(x)
     if verb is None:
         return None
+    if pre is not None:
+        # a flag kubectl may read as taking a value (-v 9, --log-file get ...) would hide the real verb
+        return f"kubectl flag {pre} before the verb is not allowed (put it after the verb, or use {pre}=value)"
+    if verb == "exec":
+        if EXEC:
+            return (f"raw kubectl exec is refused; exec into {EXEC['namespace']} goes through {EXEC['wrapper']} "
+                    f"-n {EXEC['namespace']} [-c CONTAINER] [-i] deploy/NAME -- CMD (Enrique approves each exact command)")
+        return "kubectl exec is not a read-only verb (no exec in this ops session)"
     if verb == "config":
         return None if pos[:1] in (["current-context"], ["get-contexts"]) \
             else "kubectl config may only show the current context"
@@ -134,6 +161,10 @@ def check_simple(toks, depth):
     if i >= len(toks):
         return None
     w, args = os.path.basename(toks[i]), toks[i + 1:]
+    for t in toks[i:]:
+        b = os.path.basename(t)
+        if EXEC_NAME in b or (any(c in b for c in "*?[") and fnmatch.fnmatchcase(EXEC_NAME, b)):
+            return f"{EXEC_NAME} must be the whole command, written exactly as its absolute path"
     if w in ("sh", "bash", "zsh", "dash", "ksh") and "-c" in args:
         j = args.index("-c")
         if j + 1 < len(args):
@@ -205,7 +236,150 @@ def check_text(text, depth=0):
     return backstop(text)
 
 
+def exec_args(args):
+    """Validate kubectl-exec arguments like the wrapper does; returns (error, summary)."""
+    if args == ["--status"]:
+        return None, "kubectl-exec --status (shows whether the exec token is present and valid)"
+    ns = ctr = target = None
+    stdin, i = False, 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            break
+        if a in ("-n", "--namespace", "-c", "--container"):
+            if i >= len(args):
+                return f"{a} needs a value", None
+            v = args[i]
+            i += 1
+            if a in ("-n", "--namespace"):
+                if ns is not None:
+                    return "namespace given twice", None
+                ns = v
+            else:
+                if ctr is not None:
+                    return "container given twice", None
+                ctr = v
+        elif a.startswith("--namespace="):
+            if ns is not None:
+                return "namespace given twice", None
+            ns = a.split("=", 1)[1]
+        elif a.startswith("--container="):
+            if ctr is not None:
+                return "container given twice", None
+            ctr = a.split("=", 1)[1]
+        elif a in ("-i", "--stdin"):
+            stdin = True
+        elif a.startswith("-"):
+            return f"flag {a} is not allowed (only -n {EXEC['namespace']}, -c CONTAINER, -i)", None
+        else:
+            if target is not None:
+                return f"one target only (got {target} and {a})", None
+            target = a
+    else:
+        return "missing '--' before the command", None
+    cmd = args[i:]
+    if ns is None:
+        return f"the namespace is required: -n {EXEC['namespace']} (the default namespace is never used)", None
+    if ns != EXEC["namespace"]:
+        return f"namespace {ns} is not allowed (only {EXEC['namespace']})", None
+    if target is None:
+        return "no target (deploy/NAME or pod/NAME)", None
+    kind, _, name = target.rpartition("/")
+    if kind not in ("", "deploy", "deployment", "deployments", "pod", "pods", "po") or not NAME_RE.match(name):
+        return f"target {target} is not allowed (deploy/NAME or pod/NAME)", None
+    if ctr is not None and not NAME_RE.match(ctr):
+        return f"container name {ctr} is not a valid name", None
+    if not cmd:
+        return "missing the command after '--'", None
+    return None, (f"kubectl exec into {ns} with the exec identity: target {target}, container {ctr or '(default)'}, "
+                  f"stdin {'on' if stdin else 'off'}, command: {' '.join(cmd)}")
+
+
+def check_exec(text):
+    """The only accepted shape: <wrapper> ARGS [<<'TAG' newline body newline TAG]. Returns (decision, reason)."""
+    if not EXEC:
+        return "deny", f"{EXEC_NAME} is not enabled for this ops session (exec stays refused)"
+    if "\r" in text or "\0" in text:
+        return "deny", f"{EXEC_NAME}: carriage returns and NUL bytes are not allowed"
+    lines = text.split("\n")
+    first, rest = lines[0], lines[1:]
+    while rest and rest[-1].strip() == "":
+        rest.pop()
+    m = re.search(r"[ \t]<<(['\"])([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*$", first)
+    body = 0
+    if rest:
+        if not m:
+            return "deny", (f"{EXEC_NAME}: a multi-line command must be one call with a quoted heredoc "
+                            "(<<'PY' ... PY); nothing else may follow")
+        tag = m.group(2)
+        ends = [n for n, l in enumerate(rest) if l == tag]
+        if not ends or ends[0] != len(rest) - 1:
+            return "deny", f"{EXEC_NAME}: the heredoc must end with its own {tag} line, and nothing may follow it"
+        first, body = first[:m.start()], len(rest) - 1
+    elif m or "<<" in first:
+        return "deny", f"{EXEC_NAME}: a heredoc needs its body and terminator line"
+    q, j = None, 0
+    while j < len(first):
+        ch = first[j]
+        if q == "'":
+            if ch == "'":
+                q = None
+        elif q == '"':
+            if ch == "\\":
+                j += 1
+            elif ch in "$`":
+                return "deny", f"{EXEC_NAME}: $ and backticks are expanded by the local shell; use single quotes"
+            elif ch == '"':
+                q = None
+        elif ch in "'\"":
+            q = ch
+        elif ch not in " \t" and ch not in EXEC_SAFE:
+            return "deny", (f"{EXEC_NAME}: {ch!r} outside quotes is not allowed (no chaining, pipes, redirections, "
+                            "variables, globs or ~; quote the command's arguments)")
+        j += 1
+    if q:
+        return "deny", f"{EXEC_NAME}: unterminated quote"
+    try:
+        toks = shlex.split(first)
+    except ValueError:
+        return "deny", f"{EXEC_NAME}: cannot parse the command"
+    if not toks or toks[0] != EXEC["wrapper"]:
+        return "deny", (f"{EXEC_NAME} must be the whole command, written as {EXEC['wrapper']} "
+                        f"-n {EXEC['namespace']} [-c CONTAINER] [-i] deploy/NAME -- CMD")
+    err, summary = exec_args(toks[1:])
+    if err:
+        return "deny", f"{EXEC_NAME}: {err}"
+    flags = toks[1:toks.index("--")] if "--" in toks else toks[1:]
+    if body and "-i" not in flags and "--stdin" not in flags:
+        return "deny", f"{EXEC_NAME}: a heredoc needs -i, or the command gets no stdin"
+    if body:
+        summary += f"; stdin is the heredoc below ({body} line(s))"
+    return "ask", f"{summary}. Enrique approves this exact command; approve only if it is the agreed one."
+
+
+def load_exec(co, argv):
+    """--exec-config FILE (written by session-fixes for Cryptospace only). Fails closed: unreadable or for
+    another company means no exec."""
+    global EXEC
+    if "--exec-config" not in argv:
+        return
+    k = argv.index("--exec-config")
+    try:
+        cfg = json.load(open(argv[k + 1]))
+    except Exception:
+        return
+    if not isinstance(cfg, dict) or cfg.get("company") != co:
+        return
+    ns, w = cfg.get("namespace", ""), cfg.get("wrapper", "")
+    if NAME_RE.match(ns or "") and ns not in ("default", "kube-system", "kube-public", "kube-node-lease") \
+            and isinstance(w, str) and os.path.isabs(w) and os.path.basename(w) == EXEC_NAME:
+        EXEC = {"company": co, "namespace": ns, "wrapper": w}
+
+
 def main():
+    co = sys.argv[1] if len(sys.argv) > 1 else ""
+    load_exec(co, sys.argv[2:])
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -213,10 +387,20 @@ def main():
     if data.get("tool_name") != "Bash":
         return
     cmd = (data.get("tool_input") or {}).get("command") or ""
+    if EXEC_NAME in cmd or (EXEC and EXEC["wrapper"] in cmd):
+        decision, why = check_exec(cmd)
+        if decision == "ask":
+            ask(why)
+        deny(why)
     why = check_text(cmd)
     if why:
         deny(why)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:   # fail closed on any bug
+        deny(f"internal error ({type(e).__name__}); refused")

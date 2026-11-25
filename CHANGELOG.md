@@ -4,6 +4,40 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 18 (2026-11-25): kubectl exec in the Cryptospace ops role, as an ask
+
+Enrique, 2026-11-25 17:00 Madrid (Cryptospace chat, via Jarvis): "Well, it should be allowed to use
+exec under explicit permission but it should be able to do that". First use: one prod flag change
+for one member (`wallet_recovery_enabled` off, Rocio's request). Details: docs/ops-exec.md.
+
+- **`exec` block in `--ops-config` (Cryptospace only):** `{"kubeconfig": "kubeconfig-exec",
+  "context": "cryptospace-exec", "namespace": "cryptospace"}`. Refused for any other company or
+  namespace, for the full or read-only kubeconfig, for the read-only context and with extra keys.
+- **`lib/kubectl-exec.in` -> `~/.claude/company-bin/cryptospace/ops/kubectl-exec` (555):** pinned
+  exec kubeconfig, context, namespace and kubectl binary; `-n cryptospace` required; only `-c`, `-i`,
+  one `deploy/NAME` or pod target, `--` and a command; runs kubectl under `env -i`; fails closed
+  without the exec kubeconfig or after the recorded expiry; audit line per call (no stdin).
+  `ops/exec.json` (444) tells the guard the namespace and wrapper path.
+- **ops-guard:** `--exec-config` turns the one accepted shape (the wrapper's absolute path as the
+  whole command, at most one quoted heredoc as stdin) into a hook `ask`; every other form that names
+  kubectl-exec is refused, raw `kubectl exec` stays refused with a hint, and a flag before the kubectl
+  verb that could hide it (`kubectl -v get exec ...`) is refused for every company. Internal errors
+  now deny. Without `--exec-config` (CINCEL, or before the round) every exec is refused as before.
+- **Settings:** Cryptospace ops settings get the ask rule and `sandbox.excludedCommands` for the
+  wrapper's exact path, Read/Edit denies for the exec kubeconfig, and Edit deny + denyWrite for
+  `~/.claude/ops-audit`. The normal Cryptospace settings get Bash denies for the wrapper and Read/Edit
+  denies + denyRead for the exec kubeconfig. Allow lists and all other denies are unchanged.
+- **ops.md:** an exec section for Cryptospace only; CINCEL's role file is byte-identical to round 15.
+  ops-claude and kubectl-ro are unchanged.
+- **NOT applied:** `ops/cryptospace/exec-serviceaccount.yaml` (ServiceAccount
+  `kube-system/claude-ops-exec`, Role + RoleBinding in `cryptospace`) and
+  `ops/cryptospace/renew-exec-token.sh` (1h bound tokens from the admin SSO session, can-i checked,
+  never printed). Creating the ServiceAccount is a cluster change that needs Enrique's own yes.
+
+- Tests: `tests/test-ops-guard.sh` 479 (was 112: round 15 corpus in three passes incl. CINCEL, exec
+  ask and bypass cases), `tests/test-kubectl-exec.sh` 51 (new), `tests/test-renew-exec-token.sh` 20
+  (new), `tests/test-session-fixes.sh` 1059 (was 985).
+
 ## Round 16 (2026-11-24)
 
 Cryptospace backend/core DB-backed `just` recipes and Crisol evidence capture, for the KYC

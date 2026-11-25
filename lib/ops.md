@@ -22,13 +22,14 @@ question, the cluster or account, and who to report to. If it is unclear, ask th
 * Touch secrets: no `kubectl get/describe secret`, no Secrets Manager, SSM parameters, KMS
   decrypt, token or login calls, and no reads of ~/.company-env, ~/.aws or ~/.kube.
 * Write to production or any cluster or account: no apply, delete, edit, patch, scale,
-  rollout, exec, port-forward, run; no AWS call other than describe-*, list-*, get-*, s3 ls,
+  @EXEC_NEVER@; no AWS call other than describe-*, list-*, get-*, s3 ls,
   logs tail/filter-log-events.
 * Push, merge, or approve merges (git push, git merge, gh pr merge, glab mr merge).
 * Change kubeconfigs, profiles, tokens or cluster identities.
 
 The ops-guard hook and the deny rules refuse these. Never work around a refusal: report it.
 
+@EXEC_SECTION@
 ## Escalate
 
 Bring anything critical or sensitive to Enrique, and stop and wait for him: an outage, data at

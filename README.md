@@ -263,6 +263,12 @@ lib/orca-session.in        Orca worktrees and Claude sessions for a company's ow
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
 tests/test-ops-guard.sh    ops-role guard hook tests (docs/ops-role.md)
+docs/ops-exec.md           round 18: kubectl exec into cryptospace as an ask (ops role only), exec identity design
+lib/kubectl-exec.in        ops-role exec wrapper template (Cryptospace only)
+ops/cryptospace/exec-serviceaccount.yaml  exec ServiceAccount, Role, RoleBinding (NOT applied; needs Enrique's yes)
+ops/cryptospace/renew-exec-token.sh       short-lived exec token from the admin SSO session (never prints it)
+tests/test-kubectl-exec.sh exec wrapper tests with a stub kubectl
+tests/test-renew-exec-token.sh renew script tests with stub kubectl and aws
 examples/companies.example.json
 examples/company-allows.example.json
 ```
