@@ -4,6 +4,16 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 18.1 (2026-11-25): renew-exec-token.sh permission checks
+
+- **`auth can-i` subresource fix:** the renew script checked `create pods/exec`, which kubectl reads
+  as a pod named `exec`, so it answered `no` and the script refused to write any token (and the
+  attach, port-forward and other-namespace checks proved nothing). It now uses
+  `create pods --subresource=exec` (and `--subresource=attach`, `portforward`, `ephemeralcontainers`),
+  and also checks `create pods`. Test added. Same fix in docs/ops-exec.md.
+- **AWS files like renew-ro-token.sh:** `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` default to
+  `aws-config` and `aws-credentials` in `~/.company-env/cryptospace` when unset.
+
 ## Round 18 (2026-11-25): kubectl exec in the Cryptospace ops role, as an ask
 
 Enrique, 2026-11-25 17:00 Madrid (Cryptospace chat, via Jarvis): "Well, it should be allowed to use

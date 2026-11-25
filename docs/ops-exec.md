@@ -109,10 +109,13 @@ from the Mac with the admin context (profile `cs-prod`):
 ```sh
 kubectl --context <admin> apply --dry-run=server -f ops/cryptospace/exec-serviceaccount.yaml
 kubectl --context <admin> apply -f ops/cryptospace/exec-serviceaccount.yaml
-kubectl --context <admin> auth can-i create pods/exec -n cryptospace --as system:serviceaccount:kube-system:claude-ops-exec           # yes
+kubectl --context <admin> auth can-i create pods --subresource=exec -n cryptospace --as system:serviceaccount:kube-system:claude-ops-exec           # yes
 kubectl --context <admin> auth can-i get secrets -n cryptospace --as system:serviceaccount:kube-system:claude-ops-exec                # no
-kubectl --context <admin> auth can-i create pods/exec -n cryptospace-staging --as system:serviceaccount:kube-system:claude-ops-exec   # no
+kubectl --context <admin> auth can-i create pods --subresource=exec -n cryptospace-staging --as system:serviceaccount:kube-system:claude-ops-exec   # no
 ```
+
+Subresources need `--subresource`: `auth can-i create pods/exec` asks about a pod named `exec`
+and answers `no` even when exec is allowed.
 
 Rollback: `kubectl --context <admin> delete -f ops/cryptospace/exec-serviceaccount.yaml` (deleting the
 RoleBinding stops exec at once; deleting the ServiceAccount invalidates every token minted for it).
