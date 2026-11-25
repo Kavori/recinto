@@ -30,7 +30,8 @@ case "\$*" in
   *"config view --minify --raw"*) echo Q0EtREFUQQ== ;;
   *"config view --minify"*) echo https://k8s.example:443 ;;
   *"create token claude-ops-exec -n kube-system --duration="*) echo "$SECRET" ;;
-  *"auth can-i create pods/exec -n cryptospace") echo yes ;;
+  *"auth can-i create pods --subresource=exec -n cryptospace") echo yes ;;
+  *"auth can-i create pods/exec"*) echo no; exit 1 ;;
   *"auth can-i get secrets -n cryptospace") if [ -f "\$D/leaky" ]; then echo yes; else echo no; exit 1; fi ;;
   *"auth can-i"*) echo no; exit 1 ;;
   *) echo "unexpected: \$*" >&2; exit 3 ;;
@@ -56,6 +57,7 @@ chk "apply: exit 0" test "$rc" = 0
 chk "apply: kubeconfig 600 with token, context, namespace" sh -c "test \"\$(stat -c %a '$OUT')\" = 600 && grep -q 'token: $SECRET' '$OUT' && grep -qx 'current-context: cryptospace-exec' '$OUT' && grep -qx '    namespace: cryptospace' '$OUT'"
 chk "apply: token never printed" sh -c "! grep -q SECRET '$T/o'"
 chk "apply: token not on any command line" sh -c "! grep -q SECRET '$T/kubectl.log'"
+chk "apply: exec checked with --subresource, never as pods/exec" sh -c "grep -q 'auth can-i create pods --subresource=exec -n cryptospace\$' '$T/kubectl.log' && ! grep -q 'can-i [a-z]* pods/' '$T/kubectl.log'"
 chk "apply: 30m token requested" grep -q 'create token claude-ops-exec -n kube-system --duration=30m' "$T/kubectl.log"
 now=$(date +%s); e=$(cat "$OUT.expires")
 chk "apply: expiry recorded about 30 minutes ahead" sh -c "test $e -gt $(( now + 1500 )) && test $e -le $(( now + 1800 ))"

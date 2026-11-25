@@ -12,9 +12,10 @@
 #   renew-exec-token.sh --revoke-local   delete the local exec kubeconfig now (kubectl-exec fails closed)
 #
 # It does not create the ServiceAccount, Role or RoleBinding (ops/cryptospace/exec-serviceaccount.yaml,
-# NOT applied; that needs Enrique's own yes). Without them it stops.
+# applied 2026-11-25 after Enrique's yes). Without them it stops.
 # Overrides: ADMIN_KCFG (default ~/.company-env/cryptospace/kubeconfig), ADMIN_CTX (default: its
-# current context), AWS_PROFILE_ADMIN (default cs-prod), DURATION.
+# current context; on the Mac use cryptospace), AWS_PROFILE_ADMIN (default cs-prod), DURATION.
+# AWS_CONFIG_FILE / AWS_SHARED_CREDENTIALS_FILE default to aws-config / aws-credentials in the env dir.
 set -euo pipefail
 CO=cryptospace
 ENV_DIR="$HOME/.company-env/$CO"
@@ -43,6 +44,9 @@ if [ "$secs" -lt 600 ] || [ "$secs" -gt 86400 ]; then die "DURATION must be betw
 command -v kubectl >/dev/null || die "kubectl not found"
 command -v aws >/dev/null || die "aws not found"
 [ -r "$ADMIN_KCFG" ] || die "admin kubeconfig $ADMIN_KCFG not readable"
+# Same AWS files as renew-ro-token.sh / run-sa.sh (the cs-prod profile lives in the company env dir).
+if [ -z "${AWS_CONFIG_FILE:-}" ] && [ -r "$ENV_DIR/aws-config" ]; then export AWS_CONFIG_FILE="$ENV_DIR/aws-config"; fi
+if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -r "$ENV_DIR/aws-credentials" ]; then export AWS_SHARED_CREDENTIALS_FILE="$ENV_DIR/aws-credentials"; fi
 export AWS_PROFILE="$AWS_PROFILE_ADMIN"
 aws sts get-caller-identity --output text --query Account >/dev/null 2>&1 \
   || die "the admin SSO session for profile $AWS_PROFILE_ADMIN is expired or missing: aws sso login --profile $AWS_PROFILE_ADMIN"
@@ -75,10 +79,13 @@ unset token
 # check what the new identity can do (yes/no only) before it goes live
 kx() { kubectl --kubeconfig "$tmp" --context "$CTX" --request-timeout=20s auth can-i "$@" 2>/dev/null || true; }
 bad=""
-[ "$(kx create pods/exec -n "$NS")" = yes ] || bad="$bad create-pods/exec-in-$NS=no"
-for q in "get secrets -n $NS" "list secrets -n $NS" "create pods/exec -n cryptospace-staging" "create pods/exec -n cryptospace-develop" \
-         "create pods/exec -n kube-system" "delete pods -n $NS" "patch deployments -n $NS" "create pods/attach -n $NS" \
-         "create pods/portforward -n $NS" "update pods/ephemeralcontainers -n $NS" "get configmaps -n $NS"; do
+# Subresources need --subresource: "auth can-i create pods/exec" asks about a pod NAMED exec.
+[ "$(kx create pods --subresource=exec -n "$NS")" = yes ] || bad="$bad create-pods-exec-in-$NS=no"
+for q in "get secrets -n $NS" "list secrets -n $NS" "create pods --subresource=exec -n cryptospace-staging" \
+         "create pods --subresource=exec -n cryptospace-develop" "create pods --subresource=exec -n kube-system" \
+         "delete pods -n $NS" "create pods -n $NS" "patch deployments.apps -n $NS" "create pods --subresource=attach -n $NS" \
+         "create pods --subresource=portforward -n $NS" "update pods --subresource=ephemeralcontainers -n $NS" \
+         "get configmaps -n $NS"; do
   # shellcheck disable=SC2086  # q is a list of words on purpose
   [ "$(kx $q)" = no ] || bad="$bad $(echo "$q" | tr ' ' '-')=yes"
 done
