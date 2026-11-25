@@ -4,6 +4,25 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Round 19 (2026-11-25): read-only orca-status helper (session reuse)
+
+Approved by Enrique 2026-11-25 17:11 Madrid ("Lets do that"), after wall helpers read repos and ran
+kubectl-ro from their own shell when an Orca tab was orphaned. Independent of rounds 17 and 18.
+
+- **`--orca-status`:** installs `lib/orca-status.in` as `~/.claude/company-bin/<co>/orca-status`
+  (mode 555) per company. It lists the company's Orca terminals per worktree as live, busy,
+  no-claude, orphaned, disconnected, mismatch or unknown, and says which tab to reuse, or prints
+  the `orca terminal create ... --command 'claude --continue'` line for a new tab in the same
+  worktree. `--worktree`, `--under` (sub-walls such as kavori/easy-meat), `--all`, `--json`.
+- **Read only.** Only `orca terminal list`, `orca agent list` and `orca worktree list` (other verbs
+  refused in code), `~/.claude/sessions/*.json` and `ps -o pid=,comm= -p`. No kill, close, send or
+  write. No previews, titles, session ids, tokens or env values in the output; Orca errors are
+  suppressed. Uncertain process state gives `verify` (stop and report), never a new session.
+- Settings: same shape as orca-session (excludedCommands for the exact path, ask rules for the
+  path and the bare name, company-bin denyWrite + Edit deny). See docs/orca-status.md.
+
+- Tests: `tests/test-orca-status.sh` 98 (new); `tests/test-session-fixes.sh` 1059 unchanged (after round 18).
+
 ## Round 18 (2026-11-25): kubectl exec in the Cryptospace ops role, as an ask
 
 Enrique, 2026-11-25 17:00 Madrid (Cryptospace chat, via Jarvis): "Well, it should be allowed to use

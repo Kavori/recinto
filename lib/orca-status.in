@@ -1,0 +1,402 @@
+#!@PYTHON@ -I
+"""orca-status: READ-ONLY view of THIS company's Orca tabs, so a wall reuses the right one.
+
+  orca-status [--worktree PATH] [--under PATH] [--all] [--json]
+
+Lists the Orca terminals whose worktree belongs to this company (worktree folder, or its main
+checkout, inside this company's folders; nested companies are left out) and marks each one:
+
+  live          connected, not orphaned, Claude running in it (Orca agent on that pane),
+                worktree and branch still match Orca's worktree list
+  busy          live, but Claude is working right now (mail it, do not type into it)
+  no-claude     the tab is alive but no Claude runs in it (a plain shell)
+  orphaned      Orca marks the terminal orphaned (its pane is gone)
+  disconnected  Orca reports the terminal as not connected
+  mismatch      the tab's worktree is gone from Orca or disk, its branch differs from the worktree's
+                branch, or its Claude agent belongs to another worktree
+
+Then, per worktree, which tab to reuse. The rule (docs/orca-status.md): reuse the live tab for
+the task. If it is gone or orphaned, start a new tab with `claude --continue` in the same
+worktree; never open a fresh session that leaves the old one stale. Unused tabs are closed by
+the nightly cleanup once their work is pushed.
+
+  --worktree PATH  only this worktree (answers "which tab do I use for this task")
+  --under PATH     only worktrees whose main checkout is under PATH (a sub-wall such as
+                   kavori/easy-meat or personal/termoapp); PATH must be in this company's folders
+  --all            also list this company's Orca worktrees that have no terminal
+  --json           machine-readable output
+
+It only runs `orca terminal list`, `orca agent list` and `orca worktree list` (with a clean
+environment), reads ~/.claude/sessions/*.json and runs `ps` to see whether Claude processes are
+alive. It never kills, closes, sends, writes or changes anything, and never prints terminal
+previews, session ids, tokens or environment values.
+
+Inside a Claude session run it by its full path (@SELF@) as the whole Bash command: only that
+exact command runs outside the sandbox (to reach the Orca runtime), and Claude asks before every
+run. Walls run the same path from their own shell on the Mac (outside any Claude session).
+"""
+import json, os, pwd, re, shlex, subprocess, sys
+
+COMPANY = "@COMPANY@"
+MAP = "@MAP@"
+ORCA_CLI = "@ORCA_CLI@"
+ORCA_FILE = "@ORCA_FILE@"
+SELF = "@SELF@"
+PS = "@PS@"
+# the only Orca calls this helper makes; anything else is a bug and stops the run
+READ_ONLY = {("terminal", "list"), ("agent", "list"), ("worktree", "list")}
+BUSY = {"working", "running", "thinking"}
+GONE = {"exited", "stopped", "dead", "closed", "terminated", "killed"}
+
+
+
+def red(s):
+    # Only allowlisted metadata is output. Strip terminal control characters, never raw CLI errors.
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", str(s))
+
+
+def die(msg, code=2):
+    sys.stderr.write(red(f"orca-status: {msg}\n"))
+    sys.exit(code)
+
+
+def usage():
+    sys.stderr.write(__doc__.replace("@SELF@", SELF).split("\n", 1)[1])
+    sys.exit(2)
+
+
+def inside(p, root):
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def real_loose(p):
+    p, rest = os.path.abspath(p), []
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p, tail = os.path.dirname(p), os.path.basename(p)
+        rest.insert(0, tail)
+    return os.path.join(os.path.realpath(p), *rest)
+
+
+def load_roots():
+    try:
+        with open(MAP) as f:
+            comps = json.load(f)["companies"]
+    except (OSError, ValueError, KeyError, TypeError):
+        die(f"cannot read the company map {MAP}")
+    if COMPANY not in comps:
+        die(f"{COMPANY} is not in the company map")
+    return [(co, os.path.realpath(os.path.expanduser(r))) for co, c in comps.items() for r in c.get("roots", [])]
+
+
+def owner(p, roots):
+    best = None
+    for co, r in roots:
+        if inside(p, r) and (best is None or len(r) > len(best[1])):
+            best = (co, r)
+    return best[0] if best else None
+
+
+def main_of(wt):
+    """main checkout of a linked worktree (its .git file points into <main>/.git/worktrees/<n>), or None."""
+    g = os.path.join(wt, ".git")
+    if os.path.isdir(g) and not os.path.islink(g):
+        return wt
+    if os.path.islink(g) or not os.path.isfile(g):
+        return None
+    try:
+        with open(g) as f:
+            t = f.read(4096).strip()
+    except OSError:
+        return None
+    if not t.startswith("gitdir:"):
+        return None
+    gd = t[7:].strip()
+    gd = os.path.realpath(gd if os.path.isabs(gd) else os.path.join(wt, gd))
+    parent = os.path.dirname(gd)
+    if os.path.basename(parent) != "worktrees" or os.path.basename(os.path.dirname(parent)) != ".git":
+        return None
+    return os.path.dirname(os.path.dirname(parent))
+
+
+def home_dir():
+    h = os.environ.get("HOME")
+    return os.path.realpath(h) if h and os.path.isabs(h) else pwd.getpwuid(os.getuid()).pw_dir
+
+
+def orca(group, verb, extra=()):
+    """run one read-only Orca list command with a fixed, clean environment; returns the result dict."""
+    if (group, verb) not in READ_ONLY:
+        die(f"internal: refused non-read Orca call {group} {verb}", 1)
+    pw = pwd.getpwuid(os.getuid())
+    env = {"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name,
+           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}
+    try:
+        r = subprocess.run([ORCA_CLI, group, verb, *extra, "--json"], cwd="/", env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        die("Orca did not answer in time")
+    except OSError as e:
+        die(f"cannot run the Orca CLI ({e.strerror})")
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        msg = (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}").splitlines()
+        die("Orca returned invalid JSON (details suppressed)", 1)
+    if not isinstance(out, dict) or not out.get("ok", r.returncode == 0):
+        die("Orca list failed (details suppressed)", 1)
+    res = out.get("result")
+    return res if isinstance(res, dict) else {}
+
+
+def claude_procs():
+    """{realpath cwd: count} of live Claude processes from ~/.claude/sessions/<pid>.json, or None if unknown."""
+    d = os.path.join(home_dir(), ".claude", "sessions")
+    recs = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return None
+    for n in names:
+        if not n.endswith(".json") or not n[:-5].isdigit():
+            continue
+        try:
+            with open(os.path.join(d, n)) as f:
+                j = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(j, dict) and isinstance(j.get("cwd"), str):
+            recs.append((int(n[:-5]), j["cwd"]))
+    if not recs:
+        return {}
+    try:
+        r = subprocess.run([PS, "-o", "pid=,comm=", "-p", ",".join(str(p) for p, _ in recs)],
+                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                           env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # `ps -p` exits 1 with no output when none of the pids exist; anything else is a failed check
+    if r.returncode not in (0, 1) or r.stderr.strip() or (r.returncode == 1 and r.stdout.strip()):
+        return None
+    alive = set()
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 1)
+        # the pid file is written by Claude Code itself; the name check only guards against pid reuse
+        # (native installs run as "claude", npm installs as "node")
+        name = os.path.basename(parts[1].strip()).lower() if len(parts) == 2 else ""
+        if parts and parts[0].isdigit() and ("claude" in name or name == "node"):
+            alive.add(int(parts[0]))
+    out = {}
+    for p, c in recs:
+        if p in alive:
+            k = real_loose(c)
+            out[k] = out.get(k, 0) + 1
+    return out
+
+
+def parse(argv):
+    opts, i = {"all": False, "json": False}, 0
+    while i < len(argv):
+        a = argv[i]
+        k, eq, v = a.partition("=")
+        if a in ("--all", "--json"):
+            opts[a[2:]] = True
+        elif k in ("--worktree", "--under"):
+            if k[2:] in opts:
+                die(f"{k} given twice")
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    die(f"{k} needs a value")
+                v = argv[i]
+            opts[k[2:]] = v
+        else:
+            die(f"'{a}' is not supported (see: {SELF} --help)")
+        i += 1
+    return opts
+
+
+def short_branch(b):
+    return b[len("refs/heads/"):] if isinstance(b, str) and b.startswith("refs/heads/") else (b or "")
+
+
+def pane_key(t):
+    if isinstance(t.get("recordedPaneKey"), str) and t["recordedPaneKey"]:
+        return t["recordedPaneKey"]
+    if t.get("tabId") and t.get("leafId"):
+        return f"{t['tabId']}:{t['leafId']}"
+    return ""
+
+
+def wt_path_of_id(wid):
+    return wid.split("::", 1)[1] if isinstance(wid, str) and "::" in wid else ""
+
+
+def classify(t, wts, agent, procs):
+    """(status, reasons) for one terminal."""
+    reasons = []
+    wp = real_loose(t["worktreePath"])
+    w = wts.get(wp)
+    if t.get("orphaned") is True:
+        return "orphaned", ["Orca marks the terminal orphaned"]
+    if t.get("connected") is False:
+        return "disconnected", ["Orca reports the terminal as not connected"]
+    if w is None:
+        reasons.append("worktree is not in Orca's worktree list")
+    if not os.path.isdir(wp):
+        reasons.append("worktree folder is missing on disk")
+    if w is not None and t.get("branch") and w.get("branch") and short_branch(t["branch"]) != short_branch(w["branch"]):
+        reasons.append(f"tab branch {short_branch(t['branch'])} differs from worktree branch {short_branch(w['branch'])}")
+    if agent is not None:
+        ap = wt_path_of_id(agent.get("worktreeId"))
+        if ap and real_loose(ap) != wp:
+            reasons.append("its Claude agent belongs to another worktree")
+    if reasons:
+        return "mismatch", reasons
+    n = sum(c for k, c in (procs or {}).items() if inside(k, wp))
+    if procs is None:
+        return "unknown", ["Claude process inventory unavailable; verify before opening any replacement"]
+    if not n:
+        return "no-claude", ["no running Claude process in this worktree"]
+    if agent is not None and agent.get("agent") not in (None, "claude"):
+        return "unknown", ["another agent kind owns this pane; stop and report"]
+    st = (agent or {}).get("state") or ""
+    if agent is None or st.lower() in GONE:
+        n = sum(c for k, c in (procs or {}).items() if inside(k, wp))
+        why = ["no Claude agent on this pane"]
+        if procs is None:
+            why.append("Claude processes could not be checked")
+        elif n:
+            why.append(f"{n} Claude process(es) run in this worktree, not linked to this tab")
+        return "no-claude", why
+    if st.lower() in BUSY:
+        return "busy", [f"Claude is {st}"]
+    return "live", [f"Claude is {st or 'idle'}"]
+
+
+def advice(path, rows):
+    live = [r for r in rows if r["status"] == "live"]
+    busy = [r for r in rows if r["status"] == "busy"]
+    pick = lambda xs: sorted(xs, key=lambda r: (r.get("_last") or 0), reverse=True)[0]
+    new = (f"orca terminal create --worktree {shlex.quote('path:' + path)} --title <role> --command 'claude --continue' --json")
+    uncertain = [r for r in rows if r["status"] == "unknown" or
+                 (r["status"] == "no-claude" and any("not linked" in x for x in r["reasons"]))]
+    if uncertain and not live and not busy:
+        return "verify", None, "process or pane ownership uncertain: stop and report; do not open a duplicate session"
+    if live:
+        p = pick(live)
+        msg = f"reuse {p['handle']} ({p['title']}, Claude {p['state'] or 'idle'})"
+        if p["state"] in ("waiting", "blocked"):
+            msg += "; it waits for an answer: unblock it (docs/orca-agent-environment.md), do not open another tab"
+        extra = len(live) + len(busy) - 1
+        if extra:
+            msg += f"; {extra} other Claude tab(s) here: leave them, the nightly cleanup closes unused tabs once work is pushed"
+        return "reuse", p["handle"], msg
+    if busy:
+        p = pick(busy)
+        return "busy", p["handle"], (f"{p['handle']} ({p['title']}) is working: send orchestration mail to it or wait; "
+                                     "do not open a second session here")
+    return "new", None, ("no live Claude tab: open one that continues the last session here: " + new)
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("-h", "--help", "help"):
+        usage()
+    env_co = os.environ.get("CLAUDE_COMPANY")
+    if env_co and env_co != COMPANY:
+        die(f"this is {COMPANY}'s tool; the session's CLAUDE_COMPANY is {env_co}")
+    if os.environ.get("CLAUDECODE") and env_co != COMPANY:
+        die(f"this is {COMPANY}'s tool; inside a Claude session CLAUDE_COMPANY must be {COMPANY}")
+    opts = parse(argv)
+    # Do not open the runtime file. Orca handles its own authentication.
+    if not os.access(ORCA_FILE, os.R_OK):
+        die(f"Orca runtime unavailable. Run {SELF} by full path as the whole Bash command, "
+            "without cd, pipes or env prefixes. Otherwise stop and report; do not open runtime credentials.")
+    roots = load_roots()
+    cwd = os.getcwd()
+    absp = lambda p: real_loose(p if os.path.isabs(p) else os.path.join(cwd, p))
+    under = None
+    if "under" in opts:
+        under = absp(opts["under"])
+        if owner(under, roots) != COMPANY:
+            die(f"--under {under} is not in {COMPANY}'s folders")
+    only = absp(opts["worktree"]) if "worktree" in opts else None
+
+    def mine(p):
+        if not isinstance(p, str) or not p:
+            return None
+        rp = real_loose(p)
+        m = main_of(rp) if os.path.isdir(rp) else None
+        if owner(rp, roots) != COMPANY and not (m and owner(real_loose(m), roots) == COMPANY):
+            return None
+        base = real_loose(m) if m else rp
+        if under and not inside(base, under) and not inside(rp, under):
+            return None
+        if only and rp != only:
+            return None
+        return rp
+
+    wts = {}
+    for w in orca("worktree", "list", ["--limit=500"]).get("worktrees") or []:
+        if isinstance(w, dict) and mine(w.get("path")):
+            wts[real_loose(w["path"])] = w
+    agents = {}
+    for g in orca("agent", "list").get("agents") or []:
+        if isinstance(g, dict) and isinstance(g.get("paneKey"), str) and g["paneKey"]:
+            agents[g["paneKey"]] = g
+    procs = claude_procs()
+    rows = []
+    for t in orca("terminal", "list").get("terminals") or []:
+        if not isinstance(t, dict) or not isinstance(t.get("handle"), str):
+            continue
+        if not mine(t.get("worktreePath")):
+            continue
+        ag = agents.get(pane_key(t))
+        st, why = classify(t, wts, ag, procs)
+        rows.append({"handle": t["handle"], "title": "Claude tab",
+                     "worktree": real_loose(t["worktreePath"]), "branch": short_branch(t.get("branch")),
+                     "status": st, "state": str((ag or {}).get("state") or ""), "agent": str((ag or {}).get("agent") or ""),
+                     "reasons": why, "_last": t.get("lastOutputAt") if isinstance(t.get("lastOutputAt"), (int, float)) else 0})
+    by_wt = {}
+    for r in rows:
+        by_wt.setdefault(r["worktree"], []).append(r)
+    if opts["all"] or only:
+        for p in wts:
+            by_wt.setdefault(p, [])
+    if only and only not in by_wt:
+        if not mine(only):
+            die("--worktree is outside this company's registered folders")
+        by_wt[only] = []
+    report = []
+    for p in sorted(by_wt):
+        rs = sorted(by_wt[p], key=lambda r: r["handle"])
+        action, handle, msg = advice(p, rs)
+        w = wts.get(p) or {}
+        report.append({"worktree": p, "branch": short_branch(w.get("branch")) or (rs[0]["branch"] if rs else ""),
+                       "in_orca": p in wts, "action": action, "reuse": handle, "advice": msg,
+                       "terminals": [{k: v for k, v in r.items() if not k.startswith("_") and k != "worktree"} for r in rs]})
+    if opts["json"]:
+        print(json.dumps({"company": COMPANY, "read_only": True, "worktrees": report}, indent=2))
+        return
+    if not report:
+        print(f"no Orca terminals in {COMPANY}'s worktrees" + (" under " + under if under else ""))
+        return
+    home = home_dir()
+    tl = lambda p: "~" + p[len(home):] if inside(p, home) else p
+    for e in report:
+        print(red(f"{tl(e['worktree'])}  [{e['branch'] or '-'}]" + ("" if e["in_orca"] else "  (not in Orca)")))
+        for t in e["terminals"]:
+            print(red(f"  {t['status']:<12} {t['handle']}  {t['title']}  ({'; '.join(t['reasons'])})"))
+        if not e["terminals"]:
+            print("  (no terminals)")
+        print(red(f"  -> {e['advice']}"))
+    print("read only: nothing was closed, sent or changed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"internal error ({type(e).__name__})", 1)

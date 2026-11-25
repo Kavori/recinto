@@ -213,6 +213,15 @@ What it does (each part is idempotent; a second run reports 0 changes):
      Nothing creates the exec ServiceAccount, Role or token (ops/cryptospace/exec-serviceaccount.yaml
      is NOT applied; it is a cluster change that needs Enrique's own yes). Without the exec
      kubeconfig the wrapper fails closed. Other companies (CINCEL) are unchanged.
+  34. --orca-status (round 19): installs lib/orca-status.in as ~/.claude/company-bin/<co>/orca-status
+     (mode 555) for every company. READ-ONLY: it runs only `orca terminal list`, `orca agent list`
+     and `orca worktree list`, reads ~/.claude/sessions/*.json and runs `ps`, then lists this
+     company's Orca terminals per worktree as live, busy, no-claude, orphaned, disconnected,
+     mismatch or unknown, and says which tab to reuse (or the `claude --continue` command for a new
+     tab in the same worktree). It never kills, closes, sends or writes anything and never prints
+     terminal previews, session ids, tokens or env values. Same settings shape as orca-session:
+     sandbox.excludedCommands for the exact path (and `path *`), ask rules for the path and the bare
+     name, denyWrite + Edit deny for ~/.claude/company-bin. Independent of every other flag.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -565,6 +574,12 @@ def orca_rules(bin_root, co):
     """(excludedCommands, ask, denyWrite, Edit deny) for a company's orca-session."""
     h = helper_path(bin_root, co)
     return [h, h + " *"], [f"Bash({h}*)", "Bash(orca-session*)"], [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"]
+
+
+def status_rules(bin_root, co):
+    """(excludedCommands, ask, denyWrite, Edit deny) for a company's orca-status (round 19)."""
+    h = helper_path(bin_root, co, "orca-status")
+    return [h, h + " *"], [f"Bash({h}*)", "Bash(orca-status*)"], [tilde(bin_root)], [f"Edit({tilde(bin_root)}/**)"]
 
 
 CRYPTOSPACE = "cryptospace"
@@ -940,6 +955,9 @@ def main():
     ap.add_argument("--orca-runtime-read", action="store_true", help="let company sessions read the Orca runtime file")
     ap.add_argument("--orca-file", default=ORCA_FILE)
     ap.add_argument("--orca-helper", action="store_true", help="install orca-session for every company")
+    ap.add_argument("--orca-status", action="store_true",
+                    help="install the read-only orca-status helper for every company (round 19)")
+    ap.add_argument("--ps-bin", default="/bin/ps", help="absolute ps binary baked into orca-status")
     ap.add_argument("--gh-actions-logs", action="store_true", help="allow the GitHub Actions log host where github.com is allowed")
     ap.add_argument("--worktree-git", action="store_true",
                     help="session git defaults for branches without upstream; config.worktree deny only with extensions.worktreeConfig")
@@ -1029,6 +1047,16 @@ def main():
             die(f"--helper-python {a.helper_python} is not an executable absolute path")
         if not os.path.isabs(a.orca_cli):
             die("--orca-cli must be an absolute path")
+    status_src = None
+    if a.orca_status:
+        here = os.path.dirname(os.path.abspath(__file__))
+        status_src = next((p for p in (os.path.join(here, "orca-status.in"), os.path.join(here, "..", "lib", "orca-status.in"))
+                           if os.path.isfile(p)), None) or die("orca-status.in not found next to this script or in ../lib")
+        if not (os.path.isabs(a.helper_python) and os.access(a.helper_python, os.X_OK)):
+            die(f"--helper-python {a.helper_python} is not an executable absolute path")
+        for k, v in (("--orca-cli", a.orca_cli), ("--ps-bin", a.ps_bin)):
+            if not os.path.isabs(v):
+                die(f"{k} must be an absolute path")
     crisol_src = {}
     if a.crisol_helpers:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -1441,6 +1469,18 @@ def main():
             if any(x.startswith("Bash(orca-session") or x.startswith(f"Bash({helper_path(a.bin_root, co)}")
                    for x in pm.get("allow", []) or []):
                 warn.append(f"{co}: allow rule for orca-session found; the ask rule still wins")
+        if a.orca_status:
+            ex, ask_, dw_, ed = status_rules(a.bin_root, co)
+            sb = ns.setdefault("sandbox", {})
+            sb["excludedCommands"] = addu(sb.get("excludedCommands"), ex)
+            fs = sb.setdefault("filesystem", {})
+            fs["denyWrite"] = addu(fs.get("denyWrite"), dw_)
+            pm = ns.setdefault("permissions", {})
+            pm["ask"] = addu(pm.get("ask"), ask_)
+            pm["deny"] = addu(pm.get("deny"), ed)
+            if any(x.startswith("Bash(orca-status") or x.startswith(f"Bash({helper_path(a.bin_root, co, 'orca-status')}")
+                   for x in pm.get("allow", []) or []):
+                warn.append(f"{co}: allow rule for orca-status found; the ask rule still wins")
         if a.crisol_helpers:
             ex, ask_, dw_, ed = crisol_rules(a.bin_root, co, a.crisol_templates)
             sb = ns.setdefault("sandbox", {})
@@ -1622,6 +1662,26 @@ def main():
                 t = t.replace(k, v)
             plan.stage(h, t, 0o555)
             helpers.append((co, h))
+
+    # ---- orca-status (round 19, read only) ----------------------------------------------------
+    status_helpers = []
+    if a.orca_status:
+        src = open(status_src).read()
+        if not os.path.exists(a.orca_cli):
+            warn.append(f"Orca CLI {a.orca_cli} not found; orca-status will report that it cannot run it")
+        for co in sel:
+            if not os.path.isfile(exp(comps[co].get("settings", ""))):
+                continue
+            h = helper_path(a.bin_root, co, "orca-status")
+            t = src
+            for k, v in (("@PYTHON@", a.helper_python), ("@COMPANY@", co), ("@MAP@", os.path.abspath(a.map)),
+                         ("@ORCA_CLI@", a.orca_cli), ("@ORCA_FILE@", exp(a.orca_file)), ("@SELF@", h),
+                         ("@PS@", a.ps_bin)):
+                if any(c in v for c in '"\\\n'):
+                    die(f"unsupported character in {k} value {v}")
+                t = t.replace(k, v)
+            plan.stage(h, t, 0o555)
+            status_helpers.append((co, h))
 
     # ---- ops role (round 15) -------------------------------------------------------------------
     ops_report = []
@@ -1885,7 +1945,7 @@ def main():
             plant_report.append(f"  {co}: GOLANGCI_LINT_CACHE -> {tilde(cache)}")
 
     # ---- launcher --------------------------------------------------------------------------
-    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.crisol_helpers or a.worktree_git \
+    if not (a.no_git_include and a.no_gh_dir and a.no_preamble_gate) or a.company_bin or a.orca_helper or a.orca_status or a.crisol_helpers or a.worktree_git \
             or a.watchman_off or a.cryptospace_core_pytest or a.cryptospace_core_just:
         if not os.path.isfile(a.launcher):
             warn.append(f"launcher {tilde(a.launcher)} missing; per-session git config and GH_CONFIG_DIR not added")
@@ -1911,7 +1971,7 @@ def main():
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
                 t = t.replace(GH_ANCHOR, GH_BLOCK + GH_ANCHOR, 1)
-            if (a.company_bin or a.orca_helper or a.crisol_helpers or a.watchman_off or a.cryptospace_core_pytest
+            if (a.company_bin or a.orca_helper or a.orca_status or a.crisol_helpers or a.watchman_off or a.cryptospace_core_pytest
                 or a.cryptospace_core_just) and "company-bin/$co" not in t:
                 if t.count(GH_ANCHOR) != 1:
                     die("launcher layout unexpected (command claude line not found once)")
@@ -2125,6 +2185,12 @@ def main():
         say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")
     if not helpers:
         say("  not installed (no --orca-helper)")
+    say("[orca-status helper, read only]")
+    for co, h in status_helpers:
+        say(f"  {co}: {tilde(h)} (read only: terminal/agent/worktree list, ~/.claude/sessions, ps; "
+            "excluded from the sandbox only as this exact path; Claude asks every time)")
+    if not status_helpers:
+        say("  not installed (no --orca-status)")
     say("[crisol-sync and branch-upstream helpers]")
     for co, h in crisol_helpers:
         say(f"  {co}: {tilde(h)} (excluded from the sandbox only as this exact path; Claude asks every time)")

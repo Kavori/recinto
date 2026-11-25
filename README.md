@@ -236,6 +236,7 @@ has no code-write access and no git token, and keeps an audit log via a PostTool
 Project sessions ask it for actions in writing; you approve each one.
 
 Current rules for coder, ops and investigation tabs, and for mail between agents, are in [docs/orca-agent-environment.md](docs/orca-agent-environment.md).
+Which Orca tab a wall should reuse (read-only `orca-status`, session-fixes round 19) is in [docs/orca-status.md](docs/orca-status.md).
 
 ## Files
 
@@ -258,6 +259,7 @@ docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, a
 docs/orca-agent-environment.md  role tabs, orchestration mail, and outside unblocking (pointer to the full decision)
 lib/kubectl-ro.in          kubectl-ro wrapper template
 lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
+lib/orca-status.in         read-only Orca tab status per company and worktree, which tab to reuse (session-fixes --orca-status)
 lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)
                            (create/hooks also copy the main checkout's husky .husky/_ into worktrees)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
@@ -269,6 +271,7 @@ ops/cryptospace/exec-serviceaccount.yaml  exec ServiceAccount, Role, RoleBinding
 ops/cryptospace/renew-exec-token.sh       short-lived exec token from the admin SSO session (never prints it)
 tests/test-kubectl-exec.sh exec wrapper tests with a stub kubectl
 tests/test-renew-exec-token.sh renew script tests with stub kubectl and aws
+tests/test-orca-status.sh  orca-status helper and its install (fake Orca CLI, ps and ~/.claude/sessions)
 examples/companies.example.json
 examples/company-allows.example.json
 ```
