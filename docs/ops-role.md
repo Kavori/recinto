@@ -92,3 +92,11 @@ pointers, ready or not) and exits non-zero when not ready. `ops-claude --version
 `claude --version` through the launcher. The wrapper refuses to start outside the company's
 folders, drops every token and cloud variable from the environment, and pins `KUBECONFIG`,
 `AWS_PROFILE` and `AWS_CONFIG_FILE` to the pointers (or `/dev/null`).
+
+## kubectl exec (round 18, Cryptospace only)
+
+With an `exec` block in the Cryptospace config entry, kubectl exec into `cryptospace` becomes an
+ask that Enrique approves per exact command, through the pinned
+`~/.claude/company-bin/cryptospace/ops/kubectl-exec` and a separate exec-only identity. Raw
+`kubectl exec` and every other write verb stay denied; CINCEL is unchanged. The exec
+ServiceAccount is not applied (it needs Enrique's yes). See [ops-exec.md](ops-exec.md).

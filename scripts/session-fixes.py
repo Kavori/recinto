@@ -200,6 +200,19 @@ What it does (each part is idempotent; a second run reports 0 changes):
      company-bin denyWrite + Edit deny) plus Read/Edit denies for .envs in relative (**/.envs/**)
      and absolute (//**/.envs/**) forms. Independent of every other flag, so it can run alone with
      the --no-* flags. Restart the Cryptospace session after applying.
+  33. --ops-role exec (round 18): Cryptospace only. An "exec" block in the --ops-config entry
+     ({"kubeconfig": "kubeconfig-exec", "context": "cryptospace-exec", "namespace": "cryptospace"})
+     turns kubectl exec into that one namespace from a hard deny into an ask: it installs
+     ~/.claude/company-bin/cryptospace/ops/kubectl-exec (555, lib/kubectl-exec.in, pinned to the
+     separate exec kubeconfig, context and namespace) and ops/exec.json (444), and the ops settings
+     get an ask rule and sandbox.excludedCommands for the wrapper's exact path, the ops-guard hook
+     gets --exec-config (it answers "ask" for the one accepted shape and refuses every other form),
+     and the exec kubeconfig gets Read/Edit denies. The normal Cryptospace settings get Bash denies
+     for the wrapper plus Read/Edit denies and denyRead for the exec kubeconfig, so wall sessions
+     never use it. Raw `kubectl exec` stays denied everywhere; every other write verb stays denied.
+     Nothing creates the exec ServiceAccount, Role or token (ops/cryptospace/exec-serviceaccount.yaml
+     is NOT applied; it is a cluster change that needs Enrique's own yes). Without the exec
+     kubeconfig the wrapper fails closed. Other companies (CINCEL) are unchanged.
 
 Nothing else is changed: deny rules, tokens, cloud identities and repository files stay as they are.
 Paths can be changed with --map, --user-settings, --launcher, --hooks-dir, --gitconfig-dir.
@@ -304,14 +317,17 @@ OPS_ALLOW_KUBE = ["Bash(kubectl get *)", "Bash(kubectl describe *)", "Bash(kubec
 OPS_ALLOW_AWS = ["Bash(aws * describe-*)", "Bash(aws * list-*)", "Bash(aws * get-*)", "Bash(aws s3 ls*)",
                  "Bash(aws logs tail *)", "Bash(aws logs filter-log-events *)"]
 OPS_SAFE = r"[A-Za-z0-9._@+/-]+"
+OPS_EXEC = {"cryptospace": "cryptospace"}   # round 18: company -> the one namespace kubectl exec may target
+EXEC_WRAPPER = "kubectl-exec"
+OPS_AUDIT_DIR = os.path.join(HOME, ".claude", "ops-audit")
 
 
 def ops_check(co, cfg, env_dir):
     """Validate one company's ops pointers; returns (kube, aws) dicts or None each."""
     import re
-    if not isinstance(cfg, dict) or set(cfg) - {"kube", "aws"}:
-        die(f"--ops-config {co}: only kube and aws keys")
-    kube, aws = cfg.get("kube"), cfg.get("aws")
+    if not isinstance(cfg, dict) or set(cfg) - {"kube", "aws", "exec"}:
+        die(f"--ops-config {co}: only kube, aws and exec keys")
+    kube, aws, ex = cfg.get("kube"), cfg.get("aws"), cfg.get("exec")
     if kube is not None:
         if not isinstance(kube, dict) or set(kube) - {"kubeconfig", "context", "api_hosts", "accept_full"}:
             die(f"--ops-config {co}.kube: kubeconfig, context, api_hosts (accept_full)")
@@ -340,7 +356,24 @@ def ops_check(co, cfg, env_dir):
         role = aws_profile_role(os.path.join(env_dir, co, cf), aws["profile"])
         if role and re.search(r"admin|poweruser|fullaccess|owner", role, re.I):
             die(f"--ops-config {co}.aws: profile {aws['profile']} uses role {role}, which is not read-only")
-    return kube, aws
+    if ex is not None:
+        if co not in OPS_EXEC:
+            die(f"--ops-config {co}.exec: kubectl exec is only for {', '.join(sorted(OPS_EXEC))} (round 18); "
+                "another company needs its own round and Enrique's yes")
+        if not isinstance(ex, dict) or set(ex) != {"kubeconfig", "context", "namespace"}:
+            die(f"--ops-config {co}.exec: exactly kubeconfig, context, namespace")
+        kc = ex.get("kubeconfig", "")
+        if not isinstance(kc, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", kc) or kc.startswith("."):
+            die(f"--ops-config {co}.exec.kubeconfig: a file name in {tilde(os.path.join(env_dir, co))}")
+        if kc == "kubeconfig" or kc == (kube or {}).get("kubeconfig") or kc == (aws or {}).get("config"):
+            die(f"--ops-config {co}.exec.kubeconfig: a separate exec-only kubeconfig (not the full company "
+                "kubeconfig, not the read-only one)")
+        if not isinstance(ex.get("context"), str) or not re.fullmatch(OPS_SAFE, ex["context"]) \
+                or ex["context"] == (kube or {}).get("context"):
+            die(f"--ops-config {co}.exec.context missing, unsafe or the read-only context")
+        if ex.get("namespace") != OPS_EXEC[co]:
+            die(f"--ops-config {co}.exec.namespace: only {OPS_EXEC[co]}")
+    return kube, aws, ex
 
 
 def aws_profile_role(path, profile):
@@ -360,12 +393,50 @@ def aws_profile_role(path, profile):
     return None
 
 
-def ops_overlay(ns, co, kube, aws, env_dir, guard_cmd, ops_paths):
+def exec_rules(env_dir, co, ex, wrapper):
+    """Round 18. (wall denies, wall denyRead, ops ask, ops excludedCommands, exec kubeconfig Read/Edit denies)."""
+    kp = tilde(os.path.join(env_dir, co, ex["kubeconfig"]))
+    return ([f"Bash({wrapper}*)", f"Bash({EXEC_WRAPPER}*)"], [kp], [f"Bash({wrapper}*)"], [wrapper, wrapper + " *"],
+            [f"Read({kp})", f"Edit({kp})", f"Edit({kp}.expires)"])
+
+
+OPS_NEVER_NO_EXEC = "rollout, exec, port-forward, run"
+OPS_NEVER_EXEC = "rollout, port-forward, run, and no exec except the approved kubectl-exec below"
+
+
+def ops_role_text(src, co, ex, wrapper):
+    """ops.md for one company. Without exec the text is exactly the round 15 role file."""
+    if not ex:
+        return src.replace("@CO@", co).replace("@EXEC_NEVER@", OPS_NEVER_NO_EXEC).replace("@EXEC_SECTION@\n", "")
+    ns = ex["namespace"]
+    section = (
+        f"## kubectl exec ({ns} only, Enrique approves each exact command)\n\n"
+        f"Exec into `{ns}` is possible with a separate exec identity, never with `kubectl exec`:\n\n"
+        "```sh\n"
+        f"{wrapper} --status\n"
+        f"{wrapper} -n {ns} [-c CONTAINER] [-i] deploy/NAME -- COMMAND [ARGS...]\n"
+        "```\n\n"
+        "* Write the wrapper's absolute path as above, with `-n " + ns + "`. The call must be the whole Bash\n"
+        "  command: no `;`, `&&`, `|`, redirections, `$VAR`, `$(...)`, globs, `~`, `env`, `sh -c` or `timeout`.\n"
+        "  Quote the command's arguments; put Python for `manage.py shell` in one quoted heredoc\n"
+        "  (`-i ... -- python manage.py shell <<'PY'` ... `PY`) and nothing after the closing line.\n"
+        "* Every call is an ask. Show Enrique the exact command (with the heredoc) in the plan first, and run\n"
+        "  only the command he approved, character for character. Read first; write only after his yes.\n"
+        "* If it says exec is off (no exec kubeconfig, or the token expired), stop and report it. Never look\n"
+        "  for another identity or kubeconfig.\n"
+        "* Each call leaves an audit line (target, container, command words, no stdin) in\n"
+        f"  ~/.claude/ops-audit/{co}-exec.log; also add the KHQ audit line.\n\n")
+    return src.replace("@CO@", co).replace("@EXEC_NEVER@", OPS_NEVER_EXEC).replace("@EXEC_SECTION@\n", section)
+
+
+def ops_overlay(ns, co, kube, aws, env_dir, guard_cmd, ops_paths, ex=None, wrapper=None):
     """The ops settings: the company settings with the ops overlay."""
     o = json.loads(json.dumps(ns))
     pm = o.setdefault("permissions", {})
+    wall_exec_deny = exec_rules(env_dir, co, ex, wrapper)[0] if ex else []
     deny = [x for x in pm.get("deny") or []
-            if not (kube and x.startswith("Bash(kubectl")) and not (aws and x.startswith("Bash(aws"))]
+            if not (kube and x.startswith("Bash(kubectl")) and not (aws and x.startswith("Bash(aws"))
+            and x not in wall_exec_deny]
     ed = tilde(os.path.join(env_dir, co))
     keep = {kube["kubeconfig"]} if kube else set()
     if aws:
@@ -378,6 +449,12 @@ def ops_overlay(ns, co, kube, aws, env_dir, guard_cmd, ops_paths):
     pm["defaultMode"] = "acceptEdits"
     sb = o.setdefault("sandbox", {})
     fs = sb.setdefault("filesystem", {})
+    if ex:
+        _, _, ask_, excl, kdeny = exec_rules(env_dir, co, ex, wrapper)
+        pm["deny"] = addu(pm["deny"], kdeny + [f"Edit({tilde(OPS_AUDIT_DIR)}/**)"])
+        pm["ask"] = addu(pm.get("ask"), ask_)
+        sb["excludedCommands"] = addu(sb.get("excludedCommands"), excl)
+        fs["denyWrite"] = addu(fs.get("denyWrite"), [tilde(OPS_AUDIT_DIR)])
     fs["allowRead"] = [x for x in fs.get("allowRead") or [] if not (x == ed or x.startswith(ed + "/"))] \
         + [f"{ed}/{n}" for n in sorted(keep)]
     fs["denyRead"] = addu(fs.get("denyRead"), [ed, "~/.aws", "~/.kube"])
@@ -1402,7 +1479,7 @@ def main():
                    for x in pm.get("allow", []) or []):
                 warn.append(f"{co}: allow rule for {CORE_JUST} found; the ask rule still wins")
         if co in ops:
-            kube, aws = ops[co]
+            kube, aws, ex = ops[co]
             obin = os.path.join(a.bin_root, co, "ops")
             osp = os.path.join(os.path.dirname(os.path.dirname(sp)), ".claude", "ops-settings.json")
             paths = [osp, obin, os.path.join(a.bin_root, co, "ops-claude")]
@@ -1411,7 +1488,14 @@ def main():
             fs = ns.setdefault("sandbox", {}).setdefault("filesystem", {})
             fs["denyWrite"] = addu(fs.get("denyWrite"), [tilde(osp)])
             gcmd = f'"{a.helper_python}" "{os.path.join(obin, "ops-guard.py")}" {co}'
-            ops_out[co] = (osp, obin, ops_overlay(ns, co, kube, aws, a.env_dir, gcmd, paths))
+            wrapper = os.path.join(obin, EXEC_WRAPPER) if ex else None
+            if ex:
+                # round 18: wall sessions never use the exec identity or the wrapper
+                wd, wr, _, _, kdeny = exec_rules(a.env_dir, co, ex, wrapper)
+                pm["deny"] = addu(pm["deny"], wd + kdeny)
+                fs["denyRead"] = addu(fs.get("denyRead"), wr)
+                gcmd += f' --exec-config "{os.path.join(obin, "exec.json")}"'
+            ops_out[co] = (osp, obin, ops_overlay(ns, co, kube, aws, a.env_dir, gcmd, paths, ex, wrapper))
         plan.stage(sp, dump(ns), old_obj=s, new_obj=ns)
 
     # ---- gh config folders -------------------------------------------------------------------
@@ -1548,7 +1632,7 @@ def main():
         wsrc, gsrc, rsrc = open(src_of("ops-claude.in")).read(), open(src_of("ops-guard.py")).read(), open(src_of("ops.md")).read()
         ksrc = None
         for co, (osp, obin, ov) in ops_out.items():
-            kube, aws = ops[co]
+            kube, aws, ex = ops[co]
             h = helper_path(a.bin_root, co, "ops-claude")
             ed = os.path.join(a.env_dir, co)
             vals = {"@CO@": co, "@OPS_SETTINGS@": osp, "@ROLE@": os.path.join(obin, "ops.md"), "@OPS_BIN@": obin,
@@ -1563,7 +1647,29 @@ def main():
                 t = t.replace(k, v)
             plan.stage(h, t, 0o555)
             plan.stage(os.path.join(obin, "ops-guard.py"), gsrc, 0o555)
-            plan.stage(os.path.join(obin, "ops.md"), rsrc.replace("@CO@", co), 0o444)
+            plan.stage(os.path.join(obin, "ops.md"), ops_role_text(rsrc, co, ex, os.path.join(obin, EXEC_WRAPPER)), 0o444)
+            exec_note = ""
+            if ex:
+                xsrc = open(src_of("kubectl-exec.in")).read()
+                xk = os.path.join(ed, ex["kubeconfig"])
+                xvals = (("__CO__", co), ("__NAMESPACE__", ex["namespace"]), ("__KUBECONFIG__", xk),
+                         ("__CONTEXT__", ex["context"]), ("__KUBECTL__", a.kubectl_bin),
+                         ("__AUDIT__", os.path.join(OPS_AUDIT_DIR, f"{co}-exec.log")),
+                         ("__RENEW__", "~/agent-isolation-kubectl-ro/renew-exec-token.sh (ops/cryptospace/renew-exec-token.sh)"))
+                for k, v in xvals:
+                    if any(c in v for c in '"\\\n$`'):
+                        die(f"unsupported character in {k} value {v}")
+                    xsrc = xsrc.replace(k, v)
+                plan.stage(os.path.join(obin, EXEC_WRAPPER), xsrc, 0o555)
+                plan.stage(os.path.join(obin, "exec.json"),
+                           dump({"company": co, "namespace": ex["namespace"], "wrapper": os.path.join(obin, EXEC_WRAPPER)}), 0o444)
+                have = os.path.isfile(xk)
+                if not have:
+                    warn.append(f"{co}: exec kubeconfig {tilde(xk)} does not exist; kubectl-exec fails closed until the exec "
+                                "ServiceAccount exists (ops/cryptospace/exec-serviceaccount.yaml, needs Enrique's yes) and "
+                                "renew-exec-token.sh writes it")
+                exec_note = (f"; exec ask via {tilde(os.path.join(obin, EXEC_WRAPPER))} into {ex['namespace']} "
+                             f"({tilde(xk)} {'present' if have else 'missing: fails closed'})")
             plan.stage(osp, dump(ov), 0o444)
             if kube:
                 ksrc = ksrc or open(src_of("kubectl-ro.in")).read()
@@ -1579,7 +1685,7 @@ def main():
                 warn.append(f"{co}: ops AWS config {tilde(vals['@AWS_CONFIG@'])} does not exist yet; AWS stays off")
             ops_report.append(f"  {co}: {tilde(h)}; settings {tilde(osp)}; kubernetes "
                               f"{'pointer ' + tilde(vals['@KUBECONFIG@']) + ' (' + kube['context'] + ')' if kube else 'off'}; "
-                              f"aws {'profile ' + aws['profile'] if aws else 'off'}")
+                              f"aws {'profile ' + aws['profile'] if aws else 'off'}{exec_note}")
 
     # ---- crisol-sync and branch-upstream helpers ----------------------------------------------
     crisol_helpers = []
