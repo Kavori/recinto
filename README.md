@@ -236,6 +236,7 @@ has no code-write access and no git token, and keeps an audit log via a PostTool
 Project sessions ask it for actions in writing; you approve each one.
 
 Current rules for coder, ops and investigation tabs, and for mail between agents, are in [docs/orca-agent-environment.md](docs/orca-agent-environment.md).
+Every wall brief (helpers and Orca sessions) starts with the line in [docs/wall-brief-template.md](docs/wall-brief-template.md): "Orca only, no direct repo or cluster reads from your own shell; if no live tab, open one; if blocked, stop and report".
 
 ## Files
 
@@ -256,6 +257,7 @@ docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
 docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
 docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
 docs/orca-agent-environment.md  role tabs, orchestration mail, and outside unblocking (pointer to the full decision)
+docs/wall-brief-template.md  required first line for every wall brief, plus a paste-ready snippet per wall
 lib/kubectl-ro.in          kubectl-ro wrapper template
 lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
 lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)

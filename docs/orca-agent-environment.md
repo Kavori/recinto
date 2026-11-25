@@ -2,6 +2,14 @@
 
 Short rules for wall sessions. Flags are from Orca 1.4.272 on the Mac (1.4.273 does not change send or `--from`). The full current-state decision is in personal-memory at `projects/jarvis/decisions/orca-agent-environment.md`. The env-unblock work and the ops role implementation are not approved yet; do not apply them from this page.
 
+## Briefs
+
+Every brief a wall writes, for its own helpers or for an Orca session, starts with this exact line (approved 2026-11-25 17:11 Madrid; template and per-wall snippets in [wall-brief-template.md](wall-brief-template.md)):
+
+```text
+Orca only, no direct repo or cluster reads from your own shell; if no live tab, open one; if blocked, stop and report
+```
+
 ## Roles and worktrees
 
 Coder, ops, and investigation each get their own role tab, with their own wrapper and credentials where needed. One Orca worktree per line of work. Open a role tab in that worktree with:

@@ -4,6 +4,13 @@ Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Eac
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
 applying.
 
+## Docs (2026-11-25): wall brief template
+
+- `docs/wall-brief-template.md`: the required first line for every wall brief ("Orca only, no
+  direct repo or cluster reads from your own shell; if no live tab, open one; if blocked, stop and
+  report"), approved by Enrique 2026-11-25 17:11 Madrid, a brief skeleton, and a paste-ready snippet
+  per wall. Referenced from the README and docs/orca-agent-environment.md. No code change.
+
 ## Round 16 (2026-11-24)
 
 Cryptospace backend/core DB-backed `just` recipes and Crisol evidence capture, for the KYC
