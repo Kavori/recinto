@@ -1,0 +1,236 @@
+#!/bin/bash
+# recinto-bootstrap builds and maintains the isolated environment of one company. It runs on the
+# Mac and reads the definition in ~/.config/recinto/companies/<company>.yaml. It holds no secrets
+# and prints none. Each step is safe to run again.
+set -euo pipefail
+
+RECINTO_HOME="${RECINTO_HOME:-$HOME/.config/recinto}"
+GUEST_DIR='$HOME/.local/share/recinto/guest'
+
+usage() {
+  cat <<'EOF'
+Usage: recinto-bootstrap <company> [step]
+
+Steps, in the order of a first build:
+  check      Show the state of the environment. Changes nothing. This is the default.
+  vm         Create the data disk and the VM, and start the VM.
+             On an existing VM, apply the CPU count and the memory size of the definition.
+  provision  Copy the definition and the guest scripts into the VM, then install the toolchains
+             and the services.
+  orca       Install the Orca server of the desktop version, start it and pair it.
+             FORCE=1 restarts the server while agent terminals are open.
+  admin      Print the steps that the admin does by hand: credentials, env files, sign-in.
+  repos      Clone the repositories, mark them as trusted and add them to the Orca server.
+  start      Start the VM, bring the Orca server to the desktop version and wait for it.
+EOF
+}
+
+die() { echo "recinto-bootstrap: $*" >&2; exit 1; }
+
+CO="${1:-}"
+STEP="${2:-check}"
+[ -n "$CO" ] || { usage; exit 2; }
+DEF="$RECINTO_HOME/companies/$CO.yaml"
+[ -f "$DEF" ] || die "no definition at $DEF"
+for t in yq jq limactl orca; do command -v "$t" >/dev/null || die "missing tool on the Mac: $t"; done
+
+y() { yq -r "$1 // \"\"" "$DEF"; }
+ylist() { yq -r "($1 // []) | join(\" \")" "$DEF"; }
+
+[ "$(y .id)" = "$CO" ] || die "the id in $DEF is not $CO"
+[ "$(y .environment.form)" = vm ] && [ "$(y .environment.tool)" = lima ] || die "this version builds the form vm with the tool lima only"
+
+vm_status() { limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk -v n="$CO" '$1 == n { print $2 }'; }
+guest() { limactl shell --workdir / "$CO" bash -lc "$1"; }
+need_running() { [ "$(vm_status)" = Running ] || die "the VM $CO is not running. Run: recinto-bootstrap $CO start"; }
+# The version of the running desktop app. The app file on disk can be newer until the app restarts.
+desktop_version() {
+  local v; v=$(orca status --json 2>/dev/null | jq -r '.result.runtime.appVersion // empty' 2>/dev/null)
+  [ -n "$v" ] && echo "$v" || orca --version | head -1
+}
+environment_id() { orca environment list --json | jq -r --arg n "$CO" '.result | (.environments // .)[] | select(.name == $n) | .id'; }
+open_terminals() { orca terminal list --environment "$CO" --json 2>/dev/null | jq -r '.result.totalCount // 0' 2>/dev/null || echo 0; }
+wait_for_server() {
+  for _ in $(seq 30); do orca worktree list --environment "$CO" >/dev/null 2>&1 && return 0; sleep 2; done
+  return 1
+}
+
+# Print the environment file that the guest scripts read. Bash inside the VM sources the file, so
+# a value with a character outside the safe set stops the run.
+environment_file() {
+  local out
+  out=$(cat <<EOF
+RECINTO_COMPANY="$(y .id)"
+RECINTO_FORGE_KIND="$(y .forge.kind)"
+RECINTO_FORGE_HOST="$(y .forge.host)"
+RECINTO_FORGE_GROUP="$(y .forge.group)"
+RECINTO_ORCA_PORT="$(y .environment.orca_server_port)"
+RECINTO_NODE="$(y .environment.toolchains.node)"
+RECINTO_GO="$(y .environment.toolchains.go)"
+RECINTO_PNPM="$(y .environment.toolchains.pnpm)"
+RECINTO_BUN="$(y .environment.toolchains.bun)"
+RECINTO_APT="$(ylist .environment.toolchains.apt)"
+RECINTO_PIPX="$(ylist .environment.toolchains.pipx)"
+RECINTO_PYTHON_EXTRA="$(ylist .environment.toolchains.python_extra)"
+RECINTO_KUBECTL="$(y .environment.toolchains.kubectl)"
+RECINTO_SWAP_GIB="$(y .environment.swap | sed 's/GiB$//')"
+RECINTO_REPOS="$(yq -r '(.repositories // {}) | keys | join(" ")' "$DEF")"
+EOF
+)
+  if grep -vqE '^[A-Z_]+="[A-Za-z0-9 ._/@=:+-]*"$' <<<"$out"; then
+    grep -vE '^[A-Z_]+="[A-Za-z0-9 ._/@=:+-]*"$' <<<"$out" | cut -d= -f1 >&2
+    die "the definition has a value with a character that is not allowed (keys above)"
+  fi
+  printf '%s\n' "$out"
+}
+
+step_check() {
+  local status; status=$(vm_status)
+  echo "definition   $DEF"
+  echo "vm           ${status:-absent}"
+  echo "data disk    $(limactl disk list 2>/dev/null | awk -v n="$CO-data" '$1 == n { f = 1 } END { print (f ? "present" : "absent") }')"
+  echo "paired       $([ -n "$(environment_id)" ] && echo yes || echo no)"
+  [ "$status" = Running ] || return 0
+  echo "orca server  inside $(guest "$GUEST_DIR/orca-server.sh version 2>/dev/null || echo none"), desktop $(desktop_version), reachable $(orca worktree list --environment "$CO" >/dev/null 2>&1 && echo yes || echo no)"
+  guest '
+    . ~/.config/recinto/environment.env 2>/dev/null || { echo "provisioned  no"; exit 0; }
+    D=$(ls -d /mnt/lima-*-data | head -1)
+    echo "service      orca $(systemctl --user is-active recinto-orca.service)"
+    echo "memory       $(free -m | awk "/^Mem:/ { print \$3 \" of \" \$2 \" MiB used, \" \$6 \" MiB cache\" }")"
+    echo "swap         $(free -m | awk "/^Swap:/ { print \$3 \" of \" \$2 \" MiB used\" }")"
+    echo "memory kills $(sudo journalctl -k -b --no-pager 2>/dev/null | grep -c "Out of memory") since the last start of the VM"
+    echo "credentials  git-token $([ -s ~/.config/recinto/credentials/git-token ] && echo placed || echo missing), kubeconfig-ro $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo placed || echo missing)"
+    n=0; c=0; for r in $RECINTO_REPOS; do n=$((n+1)); [ -d "$D/code/$r/.git" ] && c=$((c+1)); done
+    echo "repositories $c of $n cloned"
+    t=0; for r in $RECINTO_REPOS; do [ "$(jq -r --arg p "$D/code/$r" ".projects[\$p].hasTrustDialogAccepted // false" ~/.claude.json 2>/dev/null)" = true ] && t=$((t+1)); done
+    echo "trusted      $t of $n"
+    echo "go           $(go version 2>/dev/null | cut -d" " -f3) (definition: ${RECINTO_GO:-none})"
+    echo "containers   $(docker ps --format "{{.Names}}" 2>/dev/null | tr "\n" " ")"
+  '
+  echo "orca projects $(orca project list --environment "$CO" 2>/dev/null | grep -c . || true)"
+}
+
+step_vm() {
+  local mem disk cpus have
+  mem=$(y .environment.memory); disk=$(y .environment.system_disk); cpus=$(y .environment.cpus)
+  if ! limactl disk list 2>/dev/null | awk -v n="$CO-data" '$1 == n { f = 1 } END { exit !f }'; then
+    limactl disk create "$CO-data" --size "$(y .environment.data_disk)"
+  fi
+  if [ -z "$(vm_status)" ]; then
+    limactl create --name="$CO" --tty=false --vm-type=vz --mount-none \
+      --cpus="$cpus" --memory="${mem%GiB}" --disk="${disk%GiB}" --containerd=none \
+      --ssh-port="$(y .environment.ssh_port)" \
+      --set ".ssh.forwardAgent=false | .additionalDisks=[{\"name\":\"$CO-data\"}]" template:docker-rootful
+  else
+    have=$(limactl list --format '{{.Name}} {{.CPUs}} {{.Memory}}' | awk -v n="$CO" '$1 == n { printf "%d %d", $2, $3 / 1073741824 }')
+    if [ "$have" != "$cpus ${mem%GiB}" ]; then
+      if [ "$(vm_status)" = Running ]; then
+        [ "$(open_terminals)" = 0 ] || [ "${FORCE:-0}" = 1 ] || die "the size changes and $(open_terminals) terminals are open. Close them, or run again with FORCE=1."
+        limactl stop "$CO" >/dev/null 2>&1
+      fi
+      limactl edit "$CO" --tty=false --cpus="$cpus" --memory="${mem%GiB}" >/dev/null 2>&1
+      echo "size changed from ($have) to ($cpus ${mem%GiB}), as CPUs and GiB"
+    fi
+  fi
+  [ "$(vm_status)" = Running ] || limactl start "$CO" --tty=false >/dev/null 2>&1
+  echo "vm $(vm_status)"
+}
+
+step_provision() {
+  need_running
+  environment_file | guest 'mkdir -p ~/.config/recinto && cat > ~/.config/recinto/environment.env'
+  yq -r '(.stacks // [])[] | [.repository, .start] | @tsv' "$DEF" | guest 'cat > ~/.config/recinto/stacks'
+  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$RECINTO_HOME/guest" . \
+    | guest "mkdir -p $GUEST_DIR && tar xf - -C $GUEST_DIR"
+  guest "$GUEST_DIR/provision.sh"
+}
+
+step_orca() {
+  need_running
+  local want have url
+  want=$(desktop_version)
+  have=$(guest "$GUEST_DIR/orca-server.sh version")
+  if [ "$have" != "$want" ]; then
+    if [ "$have" != none ] && [ "$(open_terminals)" != 0 ] && [ "${FORCE:-0}" != 1 ]; then
+      die "the server is $have and the desktop is $want, and $(open_terminals) terminals are open. Close them, or run again with FORCE=1."
+    fi
+    guest "$GUEST_DIR/orca-server.sh install $want"
+    guest 'systemctl --user restart recinto-orca.service'
+  else
+    guest 'systemctl --user start recinto-orca.service'
+  fi
+  if [ -z "$(environment_id)" ]; then
+    sleep 5
+    url=$(guest 'journalctl --user -u recinto-orca.service -o cat --no-pager | grep orca_server_ready | tail -1 | jq -r .pairing.url')
+    [ -n "$url" ] && [ "$url" != null ] || die "the server did not print a pairing code"
+    orca environment add --name "$CO" --pairing-code "$url" >/dev/null
+    echo "paired as environment $CO"
+  fi
+  wait_for_server || die "the Orca server does not answer"
+  echo "orca server $(guest "$GUEST_DIR/orca-server.sh version"), desktop $want, reachable yes"
+}
+
+step_admin() {
+  local kind; kind=$(y .forge.kind)
+  cat <<EOF
+Steps for the admin. Run them on the Mac. They print no secret.
+
+1. Place the forge token ($kind, scope: $(y '.credentials["git-token"].scope')):
+   limactl shell --workdir / $CO bash -lc 'umask 077; cat > ~/.config/recinto/credentials/git-token' < <path of the token file>
+
+2. Place the other credentials that the definition names:
+$(yq -r '(.credentials // {}) | to_entries[] | select(.key != "git-token") | "   " + .key + " (" + (.value.scope // "") + ")" + (if .value.renew then ", renew: " + .value.renew else "" end)' "$DEF")
+
+3. Place the local env files and the skills, when the company has scripts for them:
+$(ls "$RECINTO_HOME/environments/$CO"/place-*.sh 2>/dev/null | sed 's/^/   bash /' || true)
+
+4. Sign in the agents inside the environment: $(ylist .agents)
+   limactl shell $CO
+   claude        (then /login)
+
+5. Then run: recinto-bootstrap $CO repos
+EOF
+}
+
+step_repos() {
+  need_running
+  local env_id host group base pid setup
+  guest '[ -s ~/.config/recinto/credentials/git-token ]' || die "the git token is not placed. Run: recinto-bootstrap $CO admin"
+  guest "$GUEST_DIR/clone-repos.sh"
+  guest "$GUEST_DIR/trust-repos.sh"
+  env_id=$(environment_id)
+  [ -n "$env_id" ] || die "the environment is not paired. Run: recinto-bootstrap $CO orca"
+  host=$(y .forge.host); group=$(y .forge.group)
+  base=$(guest 'ls -d /mnt/lima-*-data | head -1')/code
+  for r in $(yq -r '(.repositories // {}) | keys | .[]' "$DEF"); do
+    pid=$(tr '[:upper:]' '[:lower:]' <<<"git:$host/$group/$r")
+    setup=$(orca project setups --environment "$CO" --json | jq -r --arg p "$base/$r" '.result | (.setups // .)[] | select(.path == $p) | .id')
+    if [ -z "$setup" ]; then
+      orca project setup-existing-folder --project "$pid" --host "runtime:$env_id" --path "$base/$r" --kind git >/dev/null
+      setup=$(orca project setups --environment "$CO" --json | jq -r --arg p "$base/$r" '.result | (.setups // .)[] | select(.path == $p) | .id')
+      echo "added  $r"
+    else
+      echo "have   $r"
+    fi
+    orca project setup-update --environment "$CO" --setup "$setup" --worktree-base-path "$base/worktrees" >/dev/null
+  done
+}
+
+step_start() {
+  [ -n "$(vm_status)" ] || die "the VM $CO does not exist. Run: recinto-bootstrap $CO vm"
+  [ "$(vm_status)" = Running ] || limactl start "$CO" --tty=false >/dev/null 2>&1
+  wait_for_server || echo "Warning: the Orca server does not answer yet."
+  step_orca
+}
+
+case "$STEP" in
+  check) step_check ;;
+  vm) step_vm ;;
+  provision) step_provision ;;
+  orca) step_orca ;;
+  admin) step_admin ;;
+  repos) step_repos ;;
+  start) step_start ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

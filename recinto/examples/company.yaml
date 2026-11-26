@@ -1,0 +1,58 @@
+# Recinto company definition, neutral example. All values are placeholders.
+# Copy it to ~/.config/recinto/companies/<id>.yaml and set the values. The file name must match the id.
+# It holds no secrets. Credential entries are names, scopes and dates only.
+id: acme
+forge:
+  kind: gitlab          # gitlab or github
+  host: gitlab.com
+  group: acme-group
+  credential: git-token
+
+environment:
+  form: vm              # this version builds the form vm with the tool lima only
+  tool: lima
+  cpus: 4
+  memory: 8GiB
+  swap: 4GiB            # a swap file on the system disk, so a memory peak slows the VM and kills nothing
+  system_disk: 60GiB
+  data_disk: 80GiB
+  ssh_port: 60022       # one free port for each environment on this Mac
+  orca_server_port: 6800
+  docker: true
+  toolchains:
+    node: "22"
+    go: "1.25"          # the minor version. The provision step installs its newest patch release
+    pnpm: "10.0.0"
+    bun: "1.3.0"
+    apt: [just, glab]
+    pipx: ["ruff==0.14.0", uv]
+    python_extra: ["3.12"]
+    kubectl: true
+  skills: [crisol-bootstrap, crisol-doctor, crisol-scaffold]
+
+agents: [claude, grok]
+agent_policy:
+  permission_mode: auto
+  bypass: disabled
+
+repositories:
+  # Each key is the path of a repository below the forge group. "stack" is a note for people.
+  backend/api:  {stack: "django, postgres, redis, docker compose"}
+  frontend/web: {stack: "node, pnpm", simulator_work: host}
+
+stacks:
+  # Containers that an agent starts on demand with start-stacks.sh. Nothing starts them with the VM.
+  # The command runs in the main checkout of the repository.
+  - repository: backend/api
+    start: "docker compose up -d postgres redis"
+
+credentials:
+  # Whether a credential is placed is a fact of the environment. This file does not state it.
+  git-token:     {scope: "group acme-group, no merge, no approve"}
+  kubeconfig-ro: {scope: "read-only, example namespaces", renew: "daily"}
+
+roles:
+  coder: {credentials: [git-token, kubeconfig-ro]}
+  ops:   {environment: host-ops-session, credentials: [kubeconfig-ro], reserved: [production-write]}
+
+approvers: [developer, orchestrator]
