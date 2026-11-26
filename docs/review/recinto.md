@@ -68,12 +68,31 @@ helper.
 
 | Layer | Question | Tool | State |
 |---|---|---|---|
+| Root workspace | Where does management work run? | `~/Documents/projects.nosync/_root` on the Mac | Exists since 2026-11-26 |
 | Developer | Who decides what runs? | A person, or a delegate that acts as that person | Works |
 | Task | Do parallel runs collide? | Orca worktrees | Works |
 | Quality | Is the work good? | Crisol, `CLAUDE.md` | Works |
 | Company environment | What can a session see and use? | Recinto | This plan |
 | Outside world | What can leave the machine and change something? | Tokens and cluster identities | Partly done |
 | Oversight | Who approved it, and is there a record? | Plan approvals, logs | Partly done |
+
+### The root workspace
+
+The root workspace is the top layer. It is the developer level and it sits above the company
+environments. Management sessions start there.
+
+- Place: `~/Documents/projects.nosync/_root`, next to the company folders. It is its own git
+  repository.
+- Content: a `CLAUDE.md`, settings with the sandbox off, and an `.mcp.json` with the memory servers
+  of all five companies. Git ignores the `.mcp.json`.
+- Reach: the settings add `~/Documents/projects.nosync`, `~/recinto` and `~/.config/recinto` as
+  directories.
+- Work that belongs there: build, start, stop and check environments, Orca, the machine setup,
+  planning, and work that crosses companies.
+- Work that does not belong there: company work. That runs inside the company's environment and
+  starts through Orca.
+- It is the only place that reaches the memory of every company. That is the purpose of the
+  developer level, and it is also the reason no company work runs there.
 
 ## 5. Roles
 
@@ -220,6 +239,7 @@ Two options that I rejected without a test:
 
 ```
 Mac (host)
+├─ Root workspace  (~/Documents/projects.nosync/_root: management sessions, memory of all companies)
 ├─ Orca desktop, the developer, simulators, Xcode
 │
 ├─ Work environment "cryptospace"  (Lima VM, no folder of the Mac mounted)
@@ -358,7 +378,7 @@ unlocked for the test period.
 | 0 | Approve this plan | The standard is fixed | Done on 2026-11-26 |
 | 1 | Prepare the Mac: one folder for each company | Done on 2026-11-26 | Done |
 | 2 | Spike on a neutral fixture | A go for Lima, the data disk and the paired server | Done |
-| 3 | Company definition and bootstrap, first version, for Cryptospace | Cryptospace runs on Recinto | Next |
+| 3 | Company definition and bootstrap, first version, for Cryptospace | Cryptospace runs on Recinto | The pass list ran on 2026-11-26. Open: the trust question, the push rule of `main`, the bootstrap |
 | 4 | CINCEL through the same bootstrap | Proof that the core is generic | |
 | 5 | C4 flow for the ops agent | One approval for each operation, full log | |
 | 6 | Host form and the device runner for mobile | Kavori and Personal | |
@@ -447,6 +467,60 @@ And these must fail:
 - A merge, with the company token.
 - A production write without an approved plan.
 
+### Phase 3: results of the pass list
+
+The pass list ran on 2026-11-26 in the Cryptospace environment (4 CPUs, 16 GiB). No permission
+rule was changed.
+
+| Item | Result | Evidence |
+|---|---|---|
+| `git fetch`, commit, `git worktree add`, `git branch -u` | Pass | First session of phase 3 |
+| Installs with pnpm, bun and npm, and husky hooks | Pass | First session of phase 3 |
+| Lint and tests that read env template files | Pass | `frontend/app`: lint exit 0, 9,312 tests passed in 135 s. `frontend/mobile-app`: lint exit 0, 155 tests passed in 15 s |
+| `docker compose` with the database and the full test suite | Pass, with one repository fault | `backend/core`: build 86 s, `manage check` clean, 2,614 passed and 1 failed in 237 s. The failed test passes when its file runs alone |
+| Pre-commit gate of `backend/core` | Pass after two installs | 17 hooks passed in 25 s. The environment lacked ruff, pre-commit and Python 3.12 |
+| `crisol-sync` and Crisol evidence capture | Pass after one placement | Seed, `crisol-check-env --write`, a gate capture, a green capture and a forced sync all exit 0. The Crisol skills were not in the environment |
+| `glab` with the company token, and CI logs | Pass | Pipelines, jobs and a job log of 347 lines |
+| Read-only cluster access | Pass | Pods, deployments and logs are readable as `claude-readonly` |
+| Two worktrees that run at the same time | Pass, with one repository limit | Two test runs in two worktrees of `backend/core` ran together. Two Claude Code agents ran together through Orca in `card-core` and `affiliate-program`, both in auto mode with no prompt |
+| A Claude Code agent in a new worktree of `backend/core` | Fail | The agent stops on the trust question of Claude Code, and the Orca launch times out |
+| Must fail: another company's code or credentials | Pass, with one finding | No Mac folder is mounted. No other company folder, SSH key, agent socket, AWS profile or GitHub login exists. The token is refused on the repositories of five other namespaces |
+| Must fail: a merge with the company token | Pass | The developer ran the probe on merge request 588 of `backend/core`. GitLab answered 403 `insufficient_granular_scope`: the token lacks the permission `Merge Request: Merge`. The approve call is not tested |
+| Must fail: a production write without an approved plan | Pass | The server refuses secrets, exec, delete, patch and scale for `claude-readonly`. No other cluster credential is in the environment |
+
+Findings:
+
+1. **Trust question for each new worktree.** `backend/core` and `frontend/app` ship a
+   `.claude/settings.json` with allow rules and hooks, and an `.mcp.json`. Claude Code asks "do you
+   trust this folder" in every new worktree of them. The other nine repositories do not ask.
+   Proposal: the bootstrap marks the code root of the data disk as trusted in the agent's own
+   state file, because the environment holds only that company's code. This is a decision for the
+   developer.
+2. **The token reaches the developer's personal namespace.** The fine-grained GitLab token lists
+   the project names of every namespace the account belongs to, and it can read the repositories
+   of the personal namespace `EnriqueePerez`. It cannot read the repositories of the other
+   namespaces. C2 asks for the company group only.
+3. **A direct push to `main` is not verified.** The merge API needs a token permission. A push of
+   a branch to `main` is a second path, and only the protected branch rule stops it. The token
+   cannot read that rule. The developer checks it in the GitLab settings of each repository.
+4. **Worktrees of `backend/core` share one stack.** The compose file fixes the container names and
+   the ports, and the compose project name is the folder name. A worktree needs
+   `COMPOSE_PROJECT_NAME=core` to reach the database of the main checkout. Without it, the test
+   recipe waits for PostgreSQL without end.
+5. **Worktrees of `backend/core` share one test database.** Two test runs at the same time can
+   deadlock when a test truncates tables. Measured: one teardown error in 290 tests. A test
+   database name for each worktree would remove it. That is a change in the repository.
+6. **Tools that the definition did not list.** ruff 0.14.10, pre-commit 3.7.1, uv, Python 3.12 and
+   the three Crisol skills. `provision.sh` and the definition now list them, and
+   `place-crisol-skills.sh` copies the skills.
+7. **`docker compose up` with no service name fails**, here and on the Mac. The `card-core` service
+   names two `.env` files that exist on neither side. `docker compose up -d postgres redis` works.
+8. **Repository faults, the same on the Mac.** `pnpm typecheck` of `frontend/mobile-app` fails with
+   two errors at the same commit on both sides. `glab ci trace` on a skipped job waits without end.
+9. **The read-only token renewal.** The old script wrote an empty token when the admin login was
+   expired, and it reported success. The new script stops before it changes the kubeconfig, and
+   it copies the renewed kubeconfig into the environment. `--copy-only` copies without a renewal.
+
 ### Mobile, planned last
 
 Facts from the research:
@@ -474,6 +548,8 @@ XcodeBuildMCP are the candidates.
 | Auto mode is a soft layer | Docs | Accepted. Scoped credentials and limited identities bound the damage |
 | The network is open inside the environment | Lima has no policy | Accepted for version 1. Docker Sandboxes or a proxy can add a policy later |
 | Install scripts of agent CLIs run from the vendor's site | The grok and Kiro installers | The bootstrap pins the versions |
+| The root workspace reaches every company | Its `.mcp.json` holds the memory servers of all five companies, and its settings add every company folder | No company work runs there. It stays the developer level only |
+| Claude Code asks the trust question in each new worktree of two repositories | Pass list of phase 3 | The bootstrap marks the code root as trusted, if the developer approves |
 
 ## 13. Decisions I need from you
 
@@ -525,3 +601,5 @@ content is replaced in phase 7; the memory limit of an environment is 16 GiB by 
 | 2026-11-26 | The memory limit of an environment is 16 GiB by default |
 | 2026-11-26 | Disk encryption for each company uses a YubiKey. Planned for version 1.1 |
 | 2026-11-26 | The Mac folder of a company stays until its pass list is green in the environment. Then it is archived like the retired folders |
+| 2026-11-26 | Production values do not belong in the work environment. The placement of local env files leaves out `.tfvars` files |
+| 2026-11-26 | The root workspace `~/Documents/projects.nosync/_root` is the top layer. Management sessions start there |
