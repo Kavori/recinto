@@ -12,20 +12,22 @@ usage() {
 Usage: recinto-bootstrap <company> [step]
 
 Steps, in the order of a first build:
-  check      Show the state of the environment, with one line for each MCP server of the
-             definition. Changes nothing. This is the default.
+  check      Show the state of the environment, with the lines of the ops agent and one line
+             for each MCP server of the definition. Changes nothing. This is the default.
   vm         Create the data disk and the VM, and start the VM.
              On an existing VM, apply the CPU count and the memory size of the definition.
-  provision  Copy the definition, the guest scripts and the coder instructions into the VM, then
-             install the toolchains, the MCP servers of the definition and the services.
+  provision  Copy the definition, the guest scripts, the instructions and the optional settings
+             layers into the VM, then install the toolchains, the user settings of Claude
+             Code, the MCP servers of the definition and the services.
   orca       Install the Orca server of the desktop version, start it and pair it.
              FORCE=1 restarts the server while agent terminals are open.
   admin      Print the steps that the admin does by hand: credentials, MCP tokens, env files,
              sign-in.
   repos      Clone the repositories, mark them as trusted and add them to the Orca server.
-  ops        Set up the ops agent of the company, which is an Orca bot on the Mac. Write its
-             SOUL.md from the template, and point its folder at the ops login and the read-only
-             kubeconfig. It needs no VM. FORCE=1 replaces a SOUL.md that Recinto did not write.
+  ops        Set up the ops agent of the company, which is a Claude Code session in the folder
+             ops of the data disk. Write its role file from the template and the optional
+             company layer, point the folder at the ops login and the read-only kubeconfig, and
+             add the folder to the Orca server. Print the commands for the logins.
   start      Start the VM, bring the Orca server to the desktop version and wait for it.
 EOF
 }
@@ -37,9 +39,7 @@ STEP="${2:-check}"
 [ -n "$CO" ] || { usage; exit 2; }
 DEF="$RECINTO_HOME/companies/$CO.yaml"
 [ -f "$DEF" ] || die "no definition at $DEF"
-# The ops step works on files of the Mac only, so it needs no VM tool and no Orca command.
-case "$STEP" in ops) TOOLS="yq jq" ;; *) TOOLS="yq jq limactl orca" ;; esac
-for t in $TOOLS; do command -v "$t" >/dev/null || die "missing tool on the Mac: $t"; done
+for t in yq jq limactl orca; do command -v "$t" >/dev/null || die "missing tool on the Mac: $t"; done
 
 y() { yq -r "$1 // \"\"" "$DEF"; }
 ylist() { yq -r "($1 // []) | join(\" \")" "$DEF"; }
@@ -60,37 +60,6 @@ open_terminals() { orca terminal list --environment "$CO" --json 2>/dev/null | j
 wait_for_server() {
   for _ in $(seq 30); do orca worktree list --environment "$CO" >/dev/null 2>&1 && return 0; sleep 2; done
   return 1
-}
-
-# The ops agent is an Orca bot on the Mac. The slug of its folder comes from the name of the bot.
-OPS_MARKER='<!-- recinto: ops-agent -->'
-ops_bot_dir() {
-  echo "${ORCA_BOTS_DIR:-$HOME/.orca/bots}/$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g')"
-}
-ops_glab_dir() { echo "$RECINTO_HOME/ops/$CO/glab"; }
-# Run glab on the ops folder. A glab variable of this shell is not a setting of the folder.
-ops_glab() {
-  env -u GITLAB_TOKEN -u GITLAB_ACCESS_TOKEN -u OAUTH_TOKEN -u GLAB_USE_KEYRING -u USE_KEYRING \
-    GLAB_CONFIG_DIR="$(ops_glab_dir)" glab "$@"
-}
-# Only the exit status counts.
-ops_login() {
-  command -v glab >/dev/null || return 1
-  ops_glab auth status --hostname "$(y .forge.host)" >/dev/null 2>&1
-}
-# Print where the ops folder keeps its token: file, keyring or missing. $1 is the login state.
-ops_token_store() {
-  local host; host=$(y .forge.host)
-  command -v glab >/dev/null || { echo missing; return 0; }
-  # A folder that is set to the keyring ignores a token in its file.
-  case "$(ops_glab config get use_keyring --host "$host" 2>/dev/null)" in
-    1|t|T|true|TRUE|True) echo keyring; return 0 ;;
-  esac
-  # Only the length of the output counts. The token is never printed.
-  if [ -n "$(ops_glab config get token --host "$host" 2>/dev/null)" ]; then echo file
-  elif [ "${1:-}" = works ]; then echo keyring
-  else echo missing
-  fi
 }
 
 # Print the environment file that the guest scripts read. Bash inside the VM sources the file, so
@@ -147,11 +116,16 @@ mcp_entries() {
   printf '%s\n' "$out"
 }
 
-# The optional layers of the coder instructions. The developer writes them. install.sh never does.
+# The optional layers of the instructions and of the Claude Code user settings. The developer
+# writes them. install.sh never does.
 CODER_COMPANY_LAYER="$RECINTO_HOME/environments/$CO/coder.md"
 CODER_PERSONAL_LAYER="$RECINTO_HOME/developer.md"
-# Print the instructions of a coder agent: the generic part, then the company layer and the personal
-# layer when their files exist. A comment line before each part names its source.
+OPS_COMPANY_LAYER="$RECINTO_HOME/environments/$CO/ops.md"
+SETTINGS_COMPANY_LAYER="$RECINTO_HOME/environments/$CO/claude-settings.json"
+SETTINGS_PERSONAL_LAYER="$RECINTO_HOME/claude-settings.json"
+# Print the instructions of every session in the environment: the generic part, then the company
+# layer and the personal layer when their files exist. A comment line before each part names its
+# source.
 coder_instructions() {
   local part file sep=""
   [ -f "$RECINTO_HOME/guest/coder-agent.md" ] || die "no coder instructions at $RECINTO_HOME/guest/coder-agent.md. Run install.sh of the Recinto folder"
@@ -163,20 +137,27 @@ coder_instructions() {
   done
 }
 
+# Stop when a settings layer is not one JSON object or has the key hooks. Orca owns the hooks of
+# the settings file. The provision step runs this check before it writes anything.
+check_settings_layers() {
+  local part file
+  for part in "company:$SETTINGS_COMPANY_LAYER" "personal:$SETTINGS_PERSONAL_LAYER"; do
+    file="${part#*:}"
+    [ -f "$file" ] || continue
+    jq -es 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null 2>&1 \
+      || die "the ${part%%:*} settings layer is not one JSON object: $file"
+    jq -e 'has("hooks") | not' "$file" >/dev/null \
+      || die "the ${part%%:*} settings layer has the key hooks, which Orca owns. Remove the key: $file"
+  done
+}
+
 step_check() {
-  local status bot login mcp
-  status=$(vm_status); bot=$(y .ops.bot)
-  login=missing; ! ops_login || login=works
+  local status mcp
+  status=$(vm_status)
   echo "definition   $DEF"
   echo "vm           ${status:-absent}"
   echo "data disk    $(limactl disk list 2>/dev/null | awk -v n="$CO-data" '$1 == n { f = 1 } END { print (f ? "present" : "absent") }')"
   echo "paired       $([ -n "$(environment_id)" ] && echo yes || echo no)"
-  if [ -n "$bot" ]; then
-    echo "ops bot      $([ -d "$(ops_bot_dir "$bot")" ] && echo present || echo absent) ($(ops_bot_dir "$bot"))"
-  else
-    echo "ops bot      absent (the definition names no ops bot)"
-  fi
-  echo "ops login    $login, token store $(ops_token_store "$login") ($(ops_glab_dir))"
   [ "$status" = Running ] || return 0
   echo "orca server  inside $(guest "$GUEST_DIR/orca-server.sh version 2>/dev/null || echo none"), desktop $(desktop_version), reachable $(orca worktree list --environment "$CO" >/dev/null 2>&1 && echo yes || echo no)"
   guest '
@@ -195,6 +176,8 @@ step_check() {
     echo "containers   $(docker ps --format "{{.Names}}" 2>/dev/null | tr "\n" " ")"
   '
   echo "orca projects $(orca project list --environment "$CO" 2>/dev/null | grep -c . || true)"
+  # The ops agent: its folder, its role file, its login and the reserved kubeconfig.
+  guest "if [ -x $GUEST_DIR/ops-agent.sh ]; then $GUEST_DIR/ops-agent.sh status $(printf '%q ' "$(y .forge.kind)" "$(y .forge.host)"); else echo 'ops folder   no ops script in the environment. Run the ops step'; fi"
   # The check script gets the servers of the definition on stdin. It prints a status code only.
   mcp=$(mcp_entries)
   if [ -z "$mcp" ]; then
@@ -232,17 +215,30 @@ step_vm() {
 
 step_provision() {
   need_running
-  local mcp instructions
+  local mcp instructions part file
   mcp=$(mcp_entries)
   instructions=$(coder_instructions)
+  check_settings_layers
   environment_file | guest 'mkdir -p ~/.config/recinto && cat > ~/.config/recinto/environment.env'
   yq -r '(.stacks // [])[] | [.repository, .start] | @tsv' "$DEF" | guest 'cat > ~/.config/recinto/stacks'
   printf '%s\n' "$mcp" | guest 'cat > ~/.config/recinto/mcp'
   COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$RECINTO_HOME/guest" . \
     | guest "mkdir -p $GUEST_DIR && tar xf - -C $GUEST_DIR"
-  # Coder instructions. Recinto owns this file in an environment, so each run replaces it.
-  printf '%s\n' "$instructions" | guest 'mkdir -p ~/.claude && cat > ~/.claude/CLAUDE.md && chmod 644 ~/.claude/CLAUDE.md'
+  # Instructions of every session. Recinto owns this file in an environment, so each run replaces
+  # it. The text names the ops folder, and only the environment knows the path of its data disk.
+  printf '%s\n' "$instructions" | guest 'D=$(ls -d /mnt/lima-*-data | head -1); [ -n "$D" ] || { echo "no data disk in the environment" >&2; exit 1; }; mkdir -p ~/.claude && sed "s|{{OPS_FOLDER}}|$D/ops|g" > ~/.claude/CLAUDE.md && chmod 644 ~/.claude/CLAUDE.md'
+  # Settings layers. A layer that is gone from the Mac is removed from the copy in the environment.
+  guest 'mkdir -p ~/.config/recinto/claude-settings'
+  for part in "company:$SETTINGS_COMPANY_LAYER" "personal:$SETTINGS_PERSONAL_LAYER"; do
+    file="${part#*:}"
+    if [ -f "$file" ]; then
+      guest "cat > ~/.config/recinto/claude-settings/${part%%:*}.json" < "$file"
+    else
+      guest "rm -f ~/.config/recinto/claude-settings/${part%%:*}.json"
+    fi
+  done
   guest "$GUEST_DIR/provision.sh"
+  echo "settings layers: company layer $([ -f "$SETTINGS_COMPANY_LAYER" ] && echo found || echo absent) ($SETTINGS_COMPANY_LAYER) | personal layer $([ -f "$SETTINGS_PERSONAL_LAYER" ] && echo found || echo absent) ($SETTINGS_PERSONAL_LAYER)"
   echo "coder instructions: generic placed | company layer $([ -f "$CODER_COMPANY_LAYER" ] && echo found || echo absent) ($CODER_COMPANY_LAYER) | personal layer $([ -f "$CODER_PERSONAL_LAYER" ] && echo found || echo absent) ($CODER_PERSONAL_LAYER)"
 }
 
@@ -332,11 +328,10 @@ step_repos() {
 }
 
 step_ops() {
-  local bot kc host group repos r bot_dir ops_dir glab_dir gitconfig tmpl soul settings rendered soul_state old new settings_state login store
-  bot=$(y .ops.bot); kc=$(y .ops.kubeconfig); host=$(y .forge.host); group=$(y .forge.group)
-  [ -n "$bot" ] || die "the definition names no ops bot. Add an ops section with a bot to $DEF"
-  [ "$(y .forge.kind)" = gitlab ] || die "the ops step supports the forge kind gitlab only"
-  [[ "$bot" =~ ^[A-Za-z0-9\ ._-]+$ ]] || die "ops.bot has a character that is not allowed"
+  need_running
+  local kind host group repos r tmpl ops old_login
+  kind=$(y .forge.kind); host=$(y .forge.host); group=$(y .forge.group)
+  [ "$kind" = gitlab ] || die "the ops step supports the forge kind gitlab only"
   [[ "$CO" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$group" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the id or the forge group has a character that is not allowed"
   [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || die "forge.host has a character that is not allowed"
   # The repositories of the ops agent are path prefixes inside the forge group.
@@ -346,106 +341,57 @@ step_ops() {
     [[ "$r" =~ ^[A-Za-z0-9._/-]+$ ]] || die "ops.repositories has an entry with a character that is not allowed"
     repos="${repos:+$repos, }$r"
   done < <(yq -r '(.ops.repositories // [])[]' "$DEF")
-  bot_dir=$(ops_bot_dir "$bot")
-  [[ "$(basename "$bot_dir")" =~ [a-z0-9] ]] || die "ops.bot gives no folder name"
-  ops_dir="$RECINTO_HOME/ops/$CO"; glab_dir=$(ops_glab_dir)
-  tmpl="$RECINTO_HOME/ops-templates/SOUL.md.tmpl"
-  [ -f "$tmpl" ] || die "no template at $tmpl. Run install.sh of the Recinto folder"
+  tmpl="$RECINTO_HOME/ops-templates/ops-agent.md.tmpl"
+  [ -f "$tmpl" ] && [ -f "$RECINTO_HOME/guest/ops-agent.sh" ] || die "no template at $tmpl, or no guest/ops-agent.sh. Run install.sh of the Recinto folder"
+  [ -n "$(environment_id)" ] || die "the environment is not paired. Run: recinto-bootstrap $CO orca"
+  wait_for_server || die "the Orca server does not answer"
 
-  # Orca creates the folder when the owner accepts the bot. This step never creates it.
-  if [ ! -d "$bot_dir" ]; then
-    echo "The bot \"$bot\" has no folder at $bot_dir"
-    echo "Offer the bot to its owner with this command:"
-    echo "  orca bot create --offer --name \"$bot\" --purpose \"Ops agent of $CO in Recinto: it works on CI and infrastructure. It does routine work itself and brings the rest to the developer. It never merges.\""
-    echo "The owner must accept the card in Orca. Then run this step again."
-    exit 1
-  fi
-
-  # A file without the marker belongs to its author, unless it is the placeholder that Orca writes.
-  soul="$bot_dir/SOUL.md"
-  rendered=$(sed -e "s|{{COMPANY}}|$CO|g" -e "s|{{FORGE_GROUP}}|$group|g" -e "s|{{OPS_REPOSITORIES}}|${repos:-none yet}|g" "$tmpl")
-  if [ ! -f "$soul" ]; then
-    soul_state="written"
-  elif [ "$rendered" = "$(cat "$soul")" ]; then
-    soul_state="same"
-  elif grep -qxF -e "$OPS_MARKER" "$soul"; then
-    soul_state="written, the old file is SOUL.md.bak"
-  elif grep -qw Describe "$soul" && grep -qw here "$soul"; then
-    soul_state="written over the placeholder of Orca, the old file is SOUL.md.bak"
-  elif [ "${FORCE:-0}" = 1 ]; then
-    soul_state="written with FORCE=1, the old file is SOUL.md.bak"
+  # The guest script, the template and the optional company layer go into the environment. The
+  # guest script renders the role file, because only the environment knows the path of its data disk.
+  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$RECINTO_HOME/guest" ops-agent.sh \
+    | guest "mkdir -p $GUEST_DIR && tar xf - -C $GUEST_DIR"
+  guest 'mkdir -p ~/.config/recinto/ops-agent && cat > ~/.config/recinto/ops-agent/ops-agent.md.tmpl' < "$tmpl"
+  if [ -f "$OPS_COMPANY_LAYER" ]; then
+    guest 'cat > ~/.config/recinto/ops-agent/ops.md' < "$OPS_COMPANY_LAYER"
   else
-    soul_state="kept. Recinto did not write this file. Run again with FORCE=1 to replace it"
+    guest 'rm -f ~/.config/recinto/ops-agent/ops.md'
   fi
-  case "$soul_state" in
-    written*)
-      [ ! -f "$soul" ] || cp -p "$soul" "$soul.bak"
-      printf '%s\n' "$rendered" > "$soul"
-      ;;
-  esac
+  guest "$GUEST_DIR/ops-agent.sh setup $(printf '%q ' "$CO" "$kind" "$host" "$group" "${repos:-none yet}")"
+  ops=$(guest "$GUEST_DIR/ops-agent.sh folder")
+  [[ "$ops" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the environment gave no path for the ops folder"
 
-  mkdir -p "$glab_dir"
-  chmod 700 "$RECINTO_HOME/ops" "$ops_dir" "$glab_dir"
-
-  # Git of the ops agent uses the ops login over HTTPS. The empty helper clears each earlier helper.
-  gitconfig="$ops_dir/gitconfig"
-  rm -f "$gitconfig"
-  (umask 077; cat > "$gitconfig" <<EOF
-[include]
-    path = ~/.gitconfig
-[credential "https://$host"]
-    helper =
-    helper = !glab auth git-credential
-[url "https://$host/"]
-    insteadOf = git@$host:
-    insteadOf = ssh://git@$host/
-EOF
-  )
-
-  # Without a kubeconfig in the definition, kubectl gets a path of the ops folder, never ~/.kube/config.
-  case "$kc" in
-    "") kc="$ops_dir/kubeconfig" ;;
-    \~/*) kc="$HOME/${kc#\~/}" ;;
-  esac
-  settings="$bot_dir/.claude/settings.json"
-  if [ -s "$settings" ]; then old=$(cat "$settings"); else old='{}'; fi
-  new=$(jq --arg g "$glab_dir" --arg k "$kc" --arg c "$gitconfig" \
-    '.env.GLAB_CONFIG_DIR = $g | .env.KUBECONFIG = $k | .env.GIT_CONFIG_GLOBAL = $c' <<<"$old" 2>/dev/null) && [ -n "$new" ] \
-    || die "$settings is not a JSON object. The step did not change it"
-  if [ -s "$settings" ] && [ "$new" = "$(jq . "$settings")" ]; then
-    settings_state="same"
+  # A coordinator starts the ops session in a project of the Orca server. The folder is not a git
+  # repository, so it is a folder project.
+  if orca repo list --environment "$CO" --json 2>/dev/null | jq -e --arg p "$ops" '(.result.repos // []) | any(.path == $p)' >/dev/null 2>&1; then
+    echo "orca project have ($ops)"
   else
-    mkdir -p "$bot_dir/.claude"
-    printf '%s\n' "$new" > "$settings"
-    settings_state="written"
+    orca repo add --path "$ops" --kind folder --environment "$CO" >/dev/null
+    echo "orca project added ($ops, kind folder)"
   fi
-
-  login=missing; ! ops_login || login=works
-  store=$(ops_token_store "$login")
-  echo "bot folder   $bot_dir"
-  echo "SOUL.md      $soul_state"
   echo "repositories ${repos:-none yet (the definition lists no ops.repositories)}"
-  echo "settings     $settings_state ($settings)"
-  echo "glab login   $login ($glab_dir)"
-  case "$store" in
-    file) echo "token store  file" ;;
-    *) echo "token store  keyring or missing: run the command below again" ;;
-  esac
-  echo "git config   written ($gitconfig)"
-  echo "kubeconfig   $([ -f "$kc" ] && echo present || echo absent) ($kc)"
-  [ "$login" = missing ] || [ "$store" != file ] || return 0
-  echo
-  if [ "$login" = missing ]; then
-    echo "The ops login is missing. Copy the token of the ops identity to the clipboard first. Then run:"
+  echo "company layer $([ -f "$OPS_COMPANY_LAYER" ] && echo found || echo absent) ($OPS_COMPANY_LAYER)"
+  [ -z "$(y .ops.bot)" ] || echo "ops.bot      not used any more. The ops agent is a session in the ops folder. The owner of the bot can delete it in Orca. Remove the key from $DEF"
+  [ -z "$(y .ops.kubeconfig)" ] || echo "ops.kubeconfig not used any more. The ops agent uses the read-only kubeconfig of the environment. Remove the key from $DEF"
+
+  # The step never copies or deletes a login. It prints the commands for the admin.
+  old_login="$RECINTO_HOME/ops/$CO/glab/config.yml"
+  if guest "$GUEST_DIR/ops-agent.sh has-login $(printf '%q ' "$kind" "$host")"; then
+    [ ! -f "$old_login" ] || echo "The login file of the old setup is still on the Mac. Nothing uses it. You can delete it: $old_login"
   else
-    echo "The ops login works, but the ops folder does not hold its token. Copy the token of the ops identity to the clipboard first. Then run:"
+    echo
+    echo "The ops login is missing. Copy the token of the ops identity to the clipboard first. Then run:"
+    echo "  pbpaste | limactl shell --workdir / $CO bash -lc '$GUEST_DIR/ops-agent.sh login $kind $host' && pbcopy < /dev/null"
+    if [ -f "$old_login" ]; then
+      echo "A login file of the old setup is on the Mac. To use that login, run this command and not the command above:"
+      printf "  limactl shell --workdir / %s bash -lc 'umask 077; cat > %s/login/glab/config.yml && chmod 600 %s/login/glab/config.yml' < %q\n" "$CO" "$ops" "$ops" "$old_login"
+      echo "Then run this step again. When it says that the ops login works, you can delete the Mac copy."
+    fi
   fi
-  # The login writes the token to the config file of the ops folder, not to the keyring of the Mac.
-  printf '  pbpaste | GLAB_CONFIG_DIR=%q glab auth login --hostname %q --stdin --insecure-storage && pbcopy < /dev/null\n' "$glab_dir" "$host"
-  if [ "$store" = keyring ]; then
-    echo "The earlier login went to the keyring of the Mac and replaced your own glab login for $host. After the command above, log in again with your own glab:"
-    echo "  glab auth login --hostname $host"
-  fi
+  echo
+  echo "Reserved cluster credential, for one approved plan only. To place a short-lived kubeconfig, run:"
+  echo "  limactl shell --workdir / $CO bash -lc 'umask 077; cat > $ops/login/kubeconfig-exec && chmod 600 $ops/login/kubeconfig-exec' < <path of the kubeconfig file>"
+  echo "To remove it when the plan is done, run:"
+  echo "  limactl shell --workdir / $CO rm -f $ops/login/kubeconfig-exec"
 }
 
 step_start() {

@@ -62,13 +62,10 @@ credentials:
 
 roles:
   coder: {credentials: [git-token, kubeconfig-ro, memory-token, board-token]}
-  ops:   {environment: host-ops-session, credentials: [kubeconfig-ro], reserved: [production-write]}
+  ops:   {folder: ops, credentials: [kubeconfig-ro], reserved: [cluster-write, cloud-account]}
 
 ops:
-  # The name of the Orca bot on the Mac that is the ops agent of this company.
-  bot: "Acme ops"
-  # The read-only kubeconfig on the Mac that the ops agent uses by default.
-  kubeconfig: "~/.company-env/acme/kubeconfig-readonly"
+  # The ops agent is a session in the folder ops of the data disk. The ops step sets it up.
   # The path prefixes inside the forge group that the ops agent may change, with a merge request.
   repositories: ["infrastructure/"]
 
