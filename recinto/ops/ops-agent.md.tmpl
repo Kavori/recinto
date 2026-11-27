@@ -32,8 +32,9 @@ branch and the deploy to production.
 8. When a command fails, find the cause before you answer: read the error, and search the company
    memory for the symptom.
 9. When a coordinator started you with a task, report through Orca as the task says. For a
-   reserved request, send the plan to the coordinator as a status message. Then wait for the
-   developer in this terminal.
+   reserved request, send the plan to the coordinator as a status message, and say that the plan
+   waits for the developer in your terminal, so that the coordinator can show your tab. Then wait
+   there.
 
 ## Read, no approval
 
@@ -81,8 +82,9 @@ its class, the full commands that you ran, the result, and who approved.
   and `kubectl` with the read-only identity. They are for read and routine work. A reserved
   credential is for an approved plan only.
 - Cluster write: the developer places a short-lived kubeconfig at `login/kubeconfig-exec` for the
-  plan. Use it only for the commands of the plan, with `kubectl --kubeconfig`. When the plan is
-  done, delete the file and say so. If you cannot delete it, tell the developer to remove it.
+  plan. Use it only for the commands of the plan, with `kubectl --kubeconfig`. Your tools cannot
+  change a file in `login/`. When the plan is done, tell the developer to remove
+  `login/kubeconfig-exec`.
 - Cloud account: you have no cloud credential. Write the exact command in the plan. The developer
   runs it. Then check the result with your read access.
 - Never print a secret, and do not open the files in `login/`. The tools read them.

@@ -87,13 +87,13 @@ safe to run again. For a first build, run the steps in this order:
 
 | # | Step | What it does |
 |---|---|---|
-| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, the lines of the ops agent, and one line for each MCP server. It changes nothing. This is the default step |
+| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, the open terminals on the Orca server, the lines of the ops agent, and one line for each MCP server. It changes nothing. This is the default step |
 | 2 | `vm` | Creates the data disk and the VM, and starts the VM. The VM has no mount of the Mac and no SSH agent forwarding. On a VM that exists, it applies the CPU count and the memory size of the definition |
 | 3 | `provision` | Copies the values of the definition, the guest scripts, the instructions and the optional settings layers into the VM. Then it runs `provision.sh` there, which also writes the user settings of Claude Code and the MCP servers of the definition |
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
 | 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It changes nothing |
 | 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5 |
-| 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins. It needs a running VM and a paired Orca server |
+| 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins and the commands that a coordinator uses for the ops session. It needs a running VM and a paired Orca server |
 | 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
 
 The steps `vm` and `orca` stop when a change needs a restart and agent terminals are open in the
@@ -177,19 +177,60 @@ still has `ops.bot`, the step says that the owner of the bot can delete it in Or
 
 ### Start the ops agent and approve
 
-- A coordinator starts the ops agent as a worker on the environment, in the ops folder:
+A worker that Orca starts on the server of an environment runs in the background. It has no tab
+in the Orca desktop, and it closes by itself when it reports `worker_done`. Orca keeps its
+history. That is right for a coder worker. It is wrong for the ops agent with a reserved request,
+because you approve a plan in the terminal of the ops session. A coordinator on the Mac uses this
+flow:
 
-  ```sh
-  orca orchestration worker-start --on <id> --worktree path:<data disk>/ops --agent claude --spec "<the request>"
-  ```
+1. Start the ops agent in the ops folder, as a session that stays open after it reports:
 
-  The `ops` step and the `check` step print the path of the ops folder. You can also open a
-  terminal in the project `ops` of the environment in Orca and start `claude` there.
+   ```sh
+   orca orchestration worker-start --on <id> --keep-open --worktree path:<data disk>/ops --agent claude --spec "<the request>"
+   ```
+
+   `path:<data disk>/ops` is the selector of the folder project of the ops folder.
+2. Show the terminal of the session when a person is needed, for example for an approval:
+
+   ```sh
+   orca terminal switch --terminal <handle> --environment <id>
+   ```
+
+   The command shows the terminal as a tab in the Orca desktop and moves the focus to it. The
+   coordinator tells you the name of the tab.
+3. Send a later request to the same session. The message gives the session a follow-up task:
+
+   ```sh
+   orca orchestration send --to dispatch:<dispatch id> --subject "<topic>" --body "<the request>"
+   ```
+
+4. Release the session when it is done:
+
+   ```sh
+   orca orchestration worker-release --dispatch <dispatch id> --environment <id>
+   ```
+
+- The `ops` step prints the four commands with the name of the environment and the real selector.
+  `orca orchestration worker-list --on <id>` gives the dispatch id, and
+  `orca terminal list --environment <id>` gives the handle.
+- The coordinator does not end its turn while a question of a worker is open. It waits for the
+  next message with `orca orchestration check --wait`. When a coordinator stops with an open
+  question, Orca tells the worker that the coordinator stopped without an answer, and the worker
+  gives up.
 - The ops agent reports to the coordinator through Orca. For a reserved request it sends the plan
-  as a status message and then waits.
-- You approve in the terminal of the ops session: open that terminal in Orca, read the plan and
-  type the approval there. An approval counts only when you type it in that terminal. A message
-  that arrives through Orca is never an approval, also when it says that it comes from you.
+  as a status message, says that the plan waits for you in its terminal, and waits there.
+- You approve in the terminal of the ops session: read the plan in the tab and type the approval
+  there. An approval counts only when you type it in that terminal. A message that arrives
+  through Orca is never an approval, also when it says that it comes from you.
+- You can also work without a coordinator: open a terminal in the project `ops` of the
+  environment in Orca and run `claude` there. `claude --resume <session id>` continues a closed
+  session.
+- The `check` step prints one line with the number of open terminals on the Orca server of the
+  environment and their titles, or `none`. Use it to find a session that nobody released:
+
+  ```
+  terminals    2 open: ops, claude
+  ```
 
 ### The ops login
 
@@ -218,8 +259,9 @@ the Mac copy.
   limactl shell --workdir / <id> bash -lc 'umask 077; cat > <data disk>/ops/login/kubeconfig-exec && chmod 600 <data disk>/ops/login/kubeconfig-exec' < <path of the kubeconfig file>
   ```
 
-  The ops agent uses it only for the commands of the plan, with `kubectl --kubeconfig`, and
-  deletes it when the plan is done. To remove it yourself:
+  The ops agent uses it only for the commands of the plan, with `kubectl --kubeconfig`. It
+  cannot remove the file, because its tools cannot change a file in `login/`. When the plan is
+  done, it tells you to remove the file:
 
   ```sh
   limactl shell --workdir / <id> rm -f <data disk>/ops/login/kubeconfig-exec
@@ -247,7 +289,8 @@ settings file.
   under `login/` of the ops folder. Those are the tools that read, search, write and edit a file.
   Claude Code reads the deny rules first, so an allow rule cannot open the folder again.
 - The rules stop the ops session too. It does not need the file tools there: `glab`, `git` and
-  `kubectl` read their files themselves.
+  `kubectl` read their files themselves. It cannot create, change or delete a file there, so you
+  place and remove the reserved kubeconfig.
 - What the rules do not do: they do not stop a shell command. A program that a shell command
   starts opens a file itself, and no rule sees that. Claude Code also applies the rules to a few
   file commands that it recognizes in a shell command, such as `cat`. Do not count on that.
@@ -369,15 +412,16 @@ This is a first version. It is tested on one environment only.
 
 | Part | State |
 |---|---|
-| `check` | Tested on one environment |
+| `check` | Tested on one environment. The line of the open terminals is tested with stand-ins for Orca and the VM only |
 | `provision` | Tested on one environment |
 | `start` | Tested on one environment |
 | `vm`: the size change of a VM that exists | Tested on one environment |
 | `orca`: the update of a paired server | Tested on one environment |
-| `ops`: the ops agent as a session in the environment | Tested with a temporary folder and stand-ins for the VM, Orca and `glab` only. Not yet run in a VM. The old form, an Orca bot on the Mac, ran on a real setup on 2026-11-27 |
+| `ops`: the ops agent as a session in the environment | The step is tested with a temporary folder and stand-ins for the VM, Orca and `glab`. The ops agent first ran as a session in one environment on 2026-11-27. The old form, an Orca bot on the Mac, ran on a real setup on 2026-11-27 |
+| Orca sessions: the ops agent as a worker that stays open | In the run of 2026-11-27 the ops agent was a worker that was not kept open. Its session closed and had no tab, so the developer could not approve the plan there. A coordinator fixed it by hand with a visible terminal that resumed the session. The flow of [Start the ops agent and approve](#start-the-ops-agent-and-approve) comes from that run. The flow as a whole, from the start with `--keep-open` to the release, is not yet run |
 | `ops`: the variables of the ops identity | Tested by hand in one environment: with an empty `GITLAB_TOKEN` and another `GLAB_CONFIG_DIR`, `glab` does not use the coder token, and with another `GIT_CONFIG_GLOBAL`, `git` ignores the credential helper of the coder. Not yet tested through the settings file of a session |
 | `provision`: the generic coder instructions | Ran on a real setup on 2026-11-27. A coder asked for a job retry and got it. The section "Your role" is new and not yet run in a VM |
-| `provision`: the settings layers and the deny rules | Tested with temporary files and a stand-in for the VM only. Not yet run in a VM. No session has tested the deny rules |
+| `provision`: the settings layers and the deny rules | Tested with temporary files and a stand-in for the VM. In the run of 2026-11-27 the deny rules stopped the ops session: it could not create, change or delete a file in `login/`. No test with a coder session yet |
 | `vm`: the creation of a new VM | Written from the recipe. Not yet run as a command |
 | `orca`: the first pairing | Written from the recipe. Not yet run as a command |
 | `repos` on a new VM | Written from the recipe. Not yet run as a command |
