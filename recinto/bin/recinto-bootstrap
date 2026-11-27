@@ -12,14 +12,16 @@ usage() {
 Usage: recinto-bootstrap <company> [step]
 
 Steps, in the order of a first build:
-  check      Show the state of the environment. Changes nothing. This is the default.
+  check      Show the state of the environment, with one line for each MCP server of the
+             definition. Changes nothing. This is the default.
   vm         Create the data disk and the VM, and start the VM.
              On an existing VM, apply the CPU count and the memory size of the definition.
-  provision  Copy the definition and the guest scripts into the VM, then install the toolchains
-             and the services.
+  provision  Copy the definition, the guest scripts and the coder instructions into the VM, then
+             install the toolchains, the MCP servers of the definition and the services.
   orca       Install the Orca server of the desktop version, start it and pair it.
              FORCE=1 restarts the server while agent terminals are open.
-  admin      Print the steps that the admin does by hand: credentials, env files, sign-in.
+  admin      Print the steps that the admin does by hand: credentials, MCP tokens, env files,
+             sign-in.
   repos      Clone the repositories, mark them as trusted and add them to the Orca server.
   ops        Set up the ops agent of the company, which is an Orca bot on the Mac. Write its
              SOUL.md from the template, and point its folder at the ops login and the read-only
@@ -120,8 +122,49 @@ EOF
   printf '%s\n' "$out"
 }
 
+# Print the MCP servers of the definition, one on each line: name, URL and credential name, with
+# tabs between them. A token is never part of the definition. The URL takes no user and no query,
+# because the managed file is readable by every user and either part can hold a secret.
+mcp_entries() {
+  local out name url cred n=0 seen=" "
+  local name_re='^[A-Za-z0-9_-]+$'
+  local url_re='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/%+-]*)?$'
+  local cred_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+  [ "$(yq -r '(.mcp // []) | tag' "$DEF")" = '!!seq' ] || die "mcp must be a list"
+  [ "$(yq -r '[(.mcp // [])[] | select(tag != "!!map" or (.name | tag) != "!!str" or (.url | tag) != "!!str" or (.credential | tag) != "!!str")] | length' "$DEF")" = 0 ] \
+    || die "each mcp entry needs a name, a url and a credential, as text"
+  out=$(yq -r '(.mcp // [])[] | [.name, .url, .credential] | @tsv' "$DEF")
+  [ -n "$out" ] || return 0
+  # A message gives the number of the entry and never a value: a wrong URL can hold a secret.
+  while IFS=$'\t' read -r name url cred; do
+    n=$((n+1))
+    [[ "$name" =~ $name_re ]] || die "mcp entry $n: the name is empty or has a character that is not allowed"
+    [[ "$url" =~ $url_re ]] || die "mcp entry $n: the url must start with https:// and have only a host, a port and a path"
+    [[ "$cred" =~ $cred_re ]] || die "mcp entry $n: the credential is empty or has a character that is not allowed"
+    case "$seen" in *" $name "*) die "mcp entry $n: the name $name is in the list twice" ;; esac
+    seen="$seen$name "
+  done <<<"$out"
+  printf '%s\n' "$out"
+}
+
+# The optional layers of the coder instructions. The developer writes them. install.sh never does.
+CODER_COMPANY_LAYER="$RECINTO_HOME/environments/$CO/coder.md"
+CODER_PERSONAL_LAYER="$RECINTO_HOME/developer.md"
+# Print the instructions of a coder agent: the generic part, then the company layer and the personal
+# layer when their files exist. A comment line before each part names its source.
+coder_instructions() {
+  local part file sep=""
+  [ -f "$RECINTO_HOME/guest/coder-agent.md" ] || die "no coder instructions at $RECINTO_HOME/guest/coder-agent.md. Run install.sh of the Recinto folder"
+  for part in "generic:$RECINTO_HOME/guest/coder-agent.md" "company:$CODER_COMPANY_LAYER" "developer:$CODER_PERSONAL_LAYER"; do
+    file="${part#*:}"
+    [ -f "$file" ] || continue
+    printf '%s<!-- recinto: %s -->\n%s\n' "$sep" "${part%%:*}" "$(cat "$file")"
+    sep=$'\n'
+  done
+}
+
 step_check() {
-  local status bot login
+  local status bot login mcp
   status=$(vm_status); bot=$(y .ops.bot)
   login=missing; ! ops_login || login=works
   echo "definition   $DEF"
@@ -152,6 +195,13 @@ step_check() {
     echo "containers   $(docker ps --format "{{.Names}}" 2>/dev/null | tr "\n" " ")"
   '
   echo "orca projects $(orca project list --environment "$CO" 2>/dev/null | grep -c . || true)"
+  # The check script gets the servers of the definition on stdin. It prints a status code only.
+  mcp=$(mcp_entries)
+  if [ -z "$mcp" ]; then
+    echo "mcp          none in the definition"
+  else
+    printf '%s\n' "$mcp" | guest "if [ -x $GUEST_DIR/mcp-check.sh ]; then $GUEST_DIR/mcp-check.sh; else echo 'mcp          no check script in the environment. Run the provision step'; fi"
+  fi
 }
 
 step_vm() {
@@ -182,11 +232,18 @@ step_vm() {
 
 step_provision() {
   need_running
+  local mcp instructions
+  mcp=$(mcp_entries)
+  instructions=$(coder_instructions)
   environment_file | guest 'mkdir -p ~/.config/recinto && cat > ~/.config/recinto/environment.env'
   yq -r '(.stacks // [])[] | [.repository, .start] | @tsv' "$DEF" | guest 'cat > ~/.config/recinto/stacks'
+  printf '%s\n' "$mcp" | guest 'cat > ~/.config/recinto/mcp'
   COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$RECINTO_HOME/guest" . \
     | guest "mkdir -p $GUEST_DIR && tar xf - -C $GUEST_DIR"
+  # Coder instructions. Recinto owns this file in an environment, so each run replaces it.
+  printf '%s\n' "$instructions" | guest 'mkdir -p ~/.claude && cat > ~/.claude/CLAUDE.md && chmod 644 ~/.claude/CLAUDE.md'
   guest "$GUEST_DIR/provision.sh"
+  echo "coder instructions: generic placed | company layer $([ -f "$CODER_COMPANY_LAYER" ] && echo found || echo absent) ($CODER_COMPANY_LAYER) | personal layer $([ -f "$CODER_PERSONAL_LAYER" ] && echo found || echo absent) ($CODER_PERSONAL_LAYER)"
 }
 
 step_orca() {
@@ -215,7 +272,17 @@ step_orca() {
 }
 
 step_admin() {
-  local kind; kind=$(y .forge.kind)
+  local kind mcp mcp_lines name cred
+  kind=$(y .forge.kind)
+  mcp=$(mcp_entries)
+  mcp_lines="   none (the definition names no MCP server)"
+  if [ -n "$mcp" ]; then
+    mcp_lines=""
+    while IFS=$'\t' read -r name _ cred; do
+      mcp_lines="$mcp_lines   $name:"$'\n'"   pbpaste | limactl shell --workdir / $CO bash -lc 'umask 077; cat > ~/.config/recinto/credentials/$cred && chmod 600 ~/.config/recinto/credentials/$cred' && pbcopy < /dev/null"$'\n'
+    done <<<"$mcp"
+    mcp_lines="${mcp_lines%$'\n'}"$'\n'"   Then run: recinto-bootstrap $CO check"
+  fi
   cat <<EOF
 Steps for the admin. Run them on the Mac. They print no secret.
 
@@ -223,16 +290,20 @@ Steps for the admin. Run them on the Mac. They print no secret.
    limactl shell --workdir / $CO bash -lc 'umask 077; cat > ~/.config/recinto/credentials/git-token' < <path of the token file>
 
 2. Place the other credentials that the definition names:
-$(yq -r '(.credentials // {}) | to_entries[] | select(.key != "git-token") | "   " + .key + " (" + (.value.scope // "") + ")" + (if .value.renew then ", renew: " + .value.renew else "" end)' "$DEF")
+$(yq -r '[(.mcp // [])[].credential] as $m | (.credentials // {}) | to_entries[] | select(.key != "git-token" and ([.key] - $m | length > 0)) | "   " + .key + " (" + (.value.scope // "") + ")" + (if .value.renew then ", renew: " + .value.renew else "" end)' "$DEF")
 
-3. Place the local env files and the skills, when the company has scripts for them:
+3. Place the token of each MCP server. Copy the token to the clipboard first. Then run the
+   command of the server. It writes the token file with mode 600 and clears the clipboard:
+$mcp_lines
+
+4. Place the local env files and the skills, when the company has scripts for them:
 $(ls "$RECINTO_HOME/environments/$CO"/place-*.sh 2>/dev/null | sed 's/^/   bash /' || true)
 
-4. Sign in the agents inside the environment: $(ylist .agents)
+5. Sign in the agents inside the environment: $(ylist .agents)
    limactl shell $CO
    claude        (then /login)
 
-5. Then run: recinto-bootstrap $CO repos
+6. Then run: recinto-bootstrap $CO repos
 EOF
 }
 

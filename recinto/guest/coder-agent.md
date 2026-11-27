@@ -9,6 +9,13 @@ company's code and tools. Inside it you need no approval: run tests, Docker and 
 - Read CI: pipelines, jobs and job logs, with `glab`.
 - Read the cluster with the read-only identity.
 
+## MCP servers of the company
+
+- The MCP servers of this environment, such as the company memory and the task board, are for
+  you. Use them as the instructions of the repository say.
+- When one of them does not connect, tell your coordinator or the person who started you. Do not
+  work around it.
+
 ## What is outside your reach
 
 - A merge to the main branch. The developer merges, after the review in the forge.

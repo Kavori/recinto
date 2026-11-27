@@ -12,8 +12,8 @@ environment:
   form: vm              # this version builds the form vm with the tool lima only
   tool: lima
   cpus: 4
-  memory: 8GiB
-  swap: 4GiB            # a swap file on the system disk, so a memory peak slows the VM and kills nothing
+  memory: 6GiB
+  swap: 6GiB            # a swap file on the system disk, so a memory peak slows the VM and kills nothing
   system_disk: 60GiB
   data_disk: 80GiB
   ssh_port: 60022       # one free port for each environment on this Mac
@@ -46,13 +46,22 @@ stacks:
   - repository: backend/api
     start: "docker compose up -d postgres redis"
 
+mcp:
+  # The MCP servers that every agent in the environment gets. Only these servers load there.
+  # "credential" is the name of a token file in ~/.config/recinto/credentials inside the environment.
+  # The admin places that file. Never put a token here. The URL takes no user and no query.
+  - {name: company-memory, url: "https://memory.example.com/mcp", credential: memory-token}
+  - {name: task-board,     url: "https://board.example.com/mcp",  credential: board-token}
+
 credentials:
   # Whether a credential is placed is a fact of the environment. This file does not state it.
   git-token:     {scope: "group acme-group, no merge, no approve"}
   kubeconfig-ro: {scope: "read-only, example namespaces", renew: "daily"}
+  memory-token:  {scope: "company memory, read and write"}
+  board-token:   {scope: "task board, read and write"}
 
 roles:
-  coder: {credentials: [git-token, kubeconfig-ro]}
+  coder: {credentials: [git-token, kubeconfig-ro, memory-token, board-token]}
   ops:   {environment: host-ops-session, credentials: [kubeconfig-ro], reserved: [production-write]}
 
 ops:
@@ -63,4 +72,4 @@ ops:
   # The path prefixes inside the forge group that the ops agent may change, with a merge request.
   repositories: ["infrastructure/"]
 
-approvers: [developer, orchestrator]
+approvers: [developer]
