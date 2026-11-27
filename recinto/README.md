@@ -114,6 +114,10 @@ are manual for the developer: the merge to a main branch and the deploy to produ
   The `ops` step sets `GLAB_CONFIG_DIR` and `KUBECONFIG` in `.claude/settings.json` of the bot
   folder: a `glab` login of its own and a read-only kubeconfig. The step writes no secret. The
   admin does the login with the command that the step prints.
+- A `git push` of the ops agent uses the ops login, not the credential of the developer. The `ops`
+  step writes `ops/<id>/gitconfig` in the installed copy and sets `GIT_CONFIG_GLOBAL` to it. The
+  file includes `~/.gitconfig`, sends `git` to the forge host over HTTPS, and takes the credential
+  from `glab auth git-credential`.
 - The `ops` step keeps a `SOUL.md` that Recinto did not write, unless you set `FORCE=1`.
 
 The keys of the `ops` section of a definition:

@@ -242,12 +242,13 @@ step_repos() {
 }
 
 step_ops() {
-  local bot kc host group repos r bot_dir ops_dir glab_dir tmpl soul settings rendered soul_state old new settings_state login
+  local bot kc host group repos r bot_dir ops_dir glab_dir gitconfig tmpl soul settings rendered soul_state old new settings_state login
   bot=$(y .ops.bot); kc=$(y .ops.kubeconfig); host=$(y .forge.host); group=$(y .forge.group)
   [ -n "$bot" ] || die "the definition names no ops bot. Add an ops section with a bot to $DEF"
   [ "$(y .forge.kind)" = gitlab ] || die "the ops step supports the forge kind gitlab only"
   [[ "$bot" =~ ^[A-Za-z0-9\ ._-]+$ ]] || die "ops.bot has a character that is not allowed"
   [[ "$CO" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$group" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the id or the forge group has a character that is not allowed"
+  [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || die "forge.host has a character that is not allowed"
   # The repositories of the ops agent are path prefixes inside the forge group.
   [ "$(yq -r '(.ops.repositories // []) | tag' "$DEF")" = '!!seq' ] || die "ops.repositories must be a list"
   repos=""
@@ -296,6 +297,21 @@ step_ops() {
   mkdir -p "$glab_dir"
   chmod 700 "$RECINTO_HOME/ops" "$ops_dir" "$glab_dir"
 
+  # Git of the ops agent uses the ops login over HTTPS. The empty helper clears each earlier helper.
+  gitconfig="$ops_dir/gitconfig"
+  rm -f "$gitconfig"
+  (umask 077; cat > "$gitconfig" <<EOF
+[include]
+    path = ~/.gitconfig
+[credential "https://$host"]
+    helper =
+    helper = !glab auth git-credential
+[url "https://$host/"]
+    insteadOf = git@$host:
+    insteadOf = ssh://git@$host/
+EOF
+  )
+
   # Without a kubeconfig in the definition, kubectl gets a path of the ops folder, never ~/.kube/config.
   case "$kc" in
     "") kc="$ops_dir/kubeconfig" ;;
@@ -303,7 +319,8 @@ step_ops() {
   esac
   settings="$bot_dir/.claude/settings.json"
   if [ -s "$settings" ]; then old=$(cat "$settings"); else old='{}'; fi
-  new=$(jq --arg g "$glab_dir" --arg k "$kc" '.env.GLAB_CONFIG_DIR = $g | .env.KUBECONFIG = $k' <<<"$old" 2>/dev/null) && [ -n "$new" ] \
+  new=$(jq --arg g "$glab_dir" --arg k "$kc" --arg c "$gitconfig" \
+    '.env.GLAB_CONFIG_DIR = $g | .env.KUBECONFIG = $k | .env.GIT_CONFIG_GLOBAL = $c' <<<"$old" 2>/dev/null) && [ -n "$new" ] \
     || die "$settings is not a JSON object. The step did not change it"
   if [ -s "$settings" ] && [ "$new" = "$(jq . "$settings")" ]; then
     settings_state="same"
@@ -319,6 +336,7 @@ step_ops() {
   echo "repositories ${repos:-none yet (the definition lists no ops.repositories)}"
   echo "settings     $settings_state ($settings)"
   echo "glab login   $login ($glab_dir)"
+  echo "git config   written ($gitconfig)"
   echo "kubeconfig   $([ -f "$kc" ] && echo present || echo absent) ($kc)"
   if [ "$login" = missing ]; then
     echo
