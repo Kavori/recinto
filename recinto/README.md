@@ -114,6 +114,8 @@ are manual for the developer: the merge to a main branch and the deploy to produ
   The `ops` step sets `GLAB_CONFIG_DIR` and `KUBECONFIG` in `.claude/settings.json` of the bot
   folder: a `glab` login of its own and a read-only kubeconfig. The step writes no secret. The
   admin does the login with the command that the step prints.
+- The login command stores the token in the config file of `ops/<id>/glab/`, not in the keyring of
+  the Mac. The keyring has one entry for each forge host, so it would replace your own `glab` login.
 - A `git push` of the ops agent uses the ops login, not the credential of the developer. The `ops`
   step writes `ops/<id>/gitconfig` in the installed copy and sets `GIT_CONFIG_GLOBAL` to it. The
   file includes `~/.gitconfig`, sends `git` to the forge host over HTTPS, and takes the credential
