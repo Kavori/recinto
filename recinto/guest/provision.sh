@@ -65,6 +65,8 @@ if [ ! -f "$POLICY" ]; then
 fi
 mkdir -p ~/.claude
 [ -f ~/.claude/settings.json ] || echo '{"permissions":{"defaultMode":"auto"}}' > ~/.claude/settings.json
+# Coder instructions. Recinto owns this file in an environment, so each run replaces it.
+install -m 644 "$GUEST/coder-agent.md" ~/.claude/CLAUDE.md
 # MCP servers: only the servers in this file load. The admin owns it, so an existing file stays.
 [ -f /etc/claude-code/managed-mcp.json ] || echo '{"mcpServers":{}}' | sudo tee /etc/claude-code/managed-mcp.json >/dev/null
 
@@ -117,4 +119,5 @@ echo "node $(node --version) | go $(go version | cut -d' ' -f3) | python $(pytho
 echo "data disk: $D"
 echo "memory: $(free -m | awk '/^Mem:/ { print $2 }') MiB, swap: $(free -m | awk '/^Swap:/ { print $2 }') MiB"
 echo "git token placed: $([ -s ~/.config/recinto/credentials/git-token ] && echo yes || echo no) | kubeconfig placed: $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo yes || echo no) | crisol templates placed: $([ -d ~/.claude/skills/crisol-bootstrap/templates/crisol-feat ] && echo yes || echo no)"
+echo "coder instructions: $(cmp -s "$GUEST/coder-agent.md" ~/.claude/CLAUDE.md && echo placed || echo missing)"
 echo "policy: $(jq -c . "$POLICY")"

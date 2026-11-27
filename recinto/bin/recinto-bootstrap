@@ -21,6 +21,9 @@ Steps, in the order of a first build:
              FORCE=1 restarts the server while agent terminals are open.
   admin      Print the steps that the admin does by hand: credentials, env files, sign-in.
   repos      Clone the repositories, mark them as trusted and add them to the Orca server.
+  ops        Set up the ops agent of the company, which is an Orca bot on the Mac. Write its
+             SOUL.md from the template, and point its folder at the ops login and the read-only
+             kubeconfig. It needs no VM. FORCE=1 replaces a SOUL.md that Recinto did not write.
   start      Start the VM, bring the Orca server to the desktop version and wait for it.
 EOF
 }
@@ -32,7 +35,9 @@ STEP="${2:-check}"
 [ -n "$CO" ] || { usage; exit 2; }
 DEF="$RECINTO_HOME/companies/$CO.yaml"
 [ -f "$DEF" ] || die "no definition at $DEF"
-for t in yq jq limactl orca; do command -v "$t" >/dev/null || die "missing tool on the Mac: $t"; done
+# The ops step works on files of the Mac only, so it needs no VM tool and no Orca command.
+case "$STEP" in ops) TOOLS="yq jq" ;; *) TOOLS="yq jq limactl orca" ;; esac
+for t in $TOOLS; do command -v "$t" >/dev/null || die "missing tool on the Mac: $t"; done
 
 y() { yq -r "$1 // \"\"" "$DEF"; }
 ylist() { yq -r "($1 // []) | join(\" \")" "$DEF"; }
@@ -53,6 +58,19 @@ open_terminals() { orca terminal list --environment "$CO" --json 2>/dev/null | j
 wait_for_server() {
   for _ in $(seq 30); do orca worktree list --environment "$CO" >/dev/null 2>&1 && return 0; sleep 2; done
   return 1
+}
+
+# The ops agent is an Orca bot on the Mac. The slug of its folder comes from the name of the bot.
+OPS_MARKER='<!-- recinto: ops-agent -->'
+ops_bot_dir() {
+  echo "${ORCA_BOTS_DIR:-$HOME/.orca/bots}/$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g')"
+}
+ops_glab_dir() { echo "$RECINTO_HOME/ops/$CO/glab"; }
+# Only the exit status counts. A token in a variable of this shell is not the login of the folder.
+ops_login() {
+  command -v glab >/dev/null || return 1
+  env -u GITLAB_TOKEN -u GITLAB_ACCESS_TOKEN -u OAUTH_TOKEN GLAB_CONFIG_DIR="$(ops_glab_dir)" \
+    glab auth status --hostname "$(y .forge.host)" >/dev/null 2>&1
 }
 
 # Print the environment file that the guest scripts read. Bash inside the VM sources the file, so
@@ -85,11 +103,18 @@ EOF
 }
 
 step_check() {
-  local status; status=$(vm_status)
+  local status bot
+  status=$(vm_status); bot=$(y .ops.bot)
   echo "definition   $DEF"
   echo "vm           ${status:-absent}"
   echo "data disk    $(limactl disk list 2>/dev/null | awk -v n="$CO-data" '$1 == n { f = 1 } END { print (f ? "present" : "absent") }')"
   echo "paired       $([ -n "$(environment_id)" ] && echo yes || echo no)"
+  if [ -n "$bot" ]; then
+    echo "ops bot      $([ -d "$(ops_bot_dir "$bot")" ] && echo present || echo absent) ($(ops_bot_dir "$bot"))"
+  else
+    echo "ops bot      absent (the definition names no ops bot)"
+  fi
+  echo "ops login    $(ops_login && echo works || echo missing) ($(ops_glab_dir))"
   [ "$status" = Running ] || return 0
   echo "orca server  inside $(guest "$GUEST_DIR/orca-server.sh version 2>/dev/null || echo none"), desktop $(desktop_version), reachable $(orca worktree list --environment "$CO" >/dev/null 2>&1 && echo yes || echo no)"
   guest '
@@ -216,6 +241,84 @@ step_repos() {
   done
 }
 
+step_ops() {
+  local bot kc host group bot_dir ops_dir glab_dir tmpl soul settings rendered soul_state old new settings_state login
+  bot=$(y .ops.bot); kc=$(y .ops.kubeconfig); host=$(y .forge.host); group=$(y .forge.group)
+  [ -n "$bot" ] || die "the definition names no ops bot. Add an ops section with a bot to $DEF"
+  [ "$(y .forge.kind)" = gitlab ] || die "the ops step supports the forge kind gitlab only"
+  [[ "$bot" =~ ^[A-Za-z0-9\ ._-]+$ ]] || die "ops.bot has a character that is not allowed"
+  [[ "$CO" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$group" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the id or the forge group has a character that is not allowed"
+  bot_dir=$(ops_bot_dir "$bot")
+  [[ "$(basename "$bot_dir")" =~ [a-z0-9] ]] || die "ops.bot gives no folder name"
+  ops_dir="$RECINTO_HOME/ops/$CO"; glab_dir=$(ops_glab_dir)
+  tmpl="$RECINTO_HOME/ops-templates/SOUL.md.tmpl"
+  [ -f "$tmpl" ] || die "no template at $tmpl. Run install.sh of the Recinto folder"
+
+  # Orca creates the folder when the owner accepts the bot. This step never creates it.
+  if [ ! -d "$bot_dir" ]; then
+    echo "The bot \"$bot\" has no folder at $bot_dir"
+    echo "Offer the bot to its owner with this command:"
+    echo "  orca bot create --offer --name \"$bot\" --purpose \"Ops agent of $CO in Recinto: it reads CI and production, and it writes only under a plan that the developer approves.\""
+    echo "The owner must accept the card in Orca. Then run this step again."
+    exit 1
+  fi
+
+  # A file without the marker belongs to its author, unless it is the placeholder that Orca writes.
+  soul="$bot_dir/SOUL.md"
+  rendered=$(sed -e "s|{{COMPANY}}|$CO|g" -e "s|{{FORGE_GROUP}}|$group|g" "$tmpl")
+  if [ ! -f "$soul" ]; then
+    soul_state="written"
+  elif [ "$rendered" = "$(cat "$soul")" ]; then
+    soul_state="same"
+  elif grep -qxF -e "$OPS_MARKER" "$soul"; then
+    soul_state="written, the old file is SOUL.md.bak"
+  elif grep -qw Describe "$soul" && grep -qw here "$soul"; then
+    soul_state="written over the placeholder of Orca, the old file is SOUL.md.bak"
+  elif [ "${FORCE:-0}" = 1 ]; then
+    soul_state="written with FORCE=1, the old file is SOUL.md.bak"
+  else
+    soul_state="kept. Recinto did not write this file. Run again with FORCE=1 to replace it"
+  fi
+  case "$soul_state" in
+    written*)
+      [ ! -f "$soul" ] || cp -p "$soul" "$soul.bak"
+      printf '%s\n' "$rendered" > "$soul"
+      ;;
+  esac
+
+  mkdir -p "$glab_dir"
+  chmod 700 "$RECINTO_HOME/ops" "$ops_dir" "$glab_dir"
+
+  # Without a kubeconfig in the definition, kubectl gets a path of the ops folder, never ~/.kube/config.
+  case "$kc" in
+    "") kc="$ops_dir/kubeconfig" ;;
+    \~/*) kc="$HOME/${kc#\~/}" ;;
+  esac
+  settings="$bot_dir/.claude/settings.json"
+  if [ -s "$settings" ]; then old=$(cat "$settings"); else old='{}'; fi
+  new=$(jq --arg g "$glab_dir" --arg k "$kc" '.env.GLAB_CONFIG_DIR = $g | .env.KUBECONFIG = $k' <<<"$old" 2>/dev/null) && [ -n "$new" ] \
+    || die "$settings is not a JSON object. The step did not change it"
+  if [ -s "$settings" ] && [ "$new" = "$(jq . "$settings")" ]; then
+    settings_state="same"
+  else
+    mkdir -p "$bot_dir/.claude"
+    printf '%s\n' "$new" > "$settings"
+    settings_state="written"
+  fi
+
+  login=missing; ! ops_login || login=works
+  echo "bot folder   $bot_dir"
+  echo "SOUL.md      $soul_state"
+  echo "settings     $settings_state ($settings)"
+  echo "glab login   $login ($glab_dir)"
+  echo "kubeconfig   $([ -f "$kc" ] && echo present || echo absent) ($kc)"
+  if [ "$login" = missing ]; then
+    echo
+    echo "The ops login is missing. Copy the token of the ops identity to the clipboard first. Then run:"
+    printf '  pbpaste | GLAB_CONFIG_DIR=%q glab auth login --hostname %q --stdin && pbcopy < /dev/null\n' "$glab_dir" "$host"
+  fi
+}
+
 step_start() {
   [ -n "$(vm_status)" ] || die "the VM $CO does not exist. Run: recinto-bootstrap $CO vm"
   [ "$(vm_status)" = Running ] || limactl start "$CO" --tty=false >/dev/null 2>&1
@@ -230,6 +333,7 @@ case "$STEP" in
   orca) step_orca ;;
   admin) step_admin ;;
   repos) step_repos ;;
+  ops) step_ops ;;
   start) step_start ;;
   -h|--help|help) usage ;;
   *) usage; exit 2 ;;

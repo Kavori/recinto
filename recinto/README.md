@@ -15,14 +15,16 @@ later phase replaces. The full plan is `docs/review/recinto.md` on the branch
 | `bin/recinto-bootstrap` | Builds and maintains the environment of one company. Runs on the Mac |
 | `bin/recinto-orca-sync` | Brings the Orca server of every running environment to the desktop version. Runs on the Mac |
 | `guest/*.sh` | Scripts that the provision step copies into the VM. They run inside the VM |
+| `guest/coder-agent.md` | The instructions of a coder agent. The provision step installs them in the VM as `~/.claude/CLAUDE.md` |
+| `ops/SOUL.md.tmpl` | The template of the instructions of an ops agent. The `ops` step renders it for one company |
 | `examples/company.yaml` | A neutral example of a company definition |
-| `install.sh` | Copies `bin/` and `guest/` into the installed copy |
+| `install.sh` | Copies `bin/`, `guest/` and `ops/` into the installed copy |
 
 The scripts in `guest/`:
 
 | Script | What it does |
 |---|---|
-| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the credential wiring and the Orca service |
+| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the coder instructions, the credential wiring and the Orca service |
 | `orca-server.sh` | Installs or runs the Orca server: `version`, `install <version>`, `run` |
 | `clone-repos.sh` | Clones the repositories of the definition to the data disk |
 | `trust-repos.sh` | Marks each main checkout as trusted for Claude Code and rejects the MCP servers of the repositories |
@@ -37,20 +39,23 @@ of this repository. To install or update the copy, run:
 recinto/install.sh
 ```
 
-The script copies `bin/` and `guest/` into `${RECINTO_HOME:-$HOME/.config/recinto}` and prints one
-line for each file: `new`, `updated` or `same`. It does not touch `companies/` or `environments/`
-in that folder. It does not delete files. A file that is in the installed copy but not in this
+The script copies `bin/` and `guest/` into `${RECINTO_HOME:-$HOME/.config/recinto}`, and `ops/`
+into `ops-templates/` there. It prints one line for each file: `new`, `updated` or `same`. It does
+not touch `companies/`, `environments/` or `ops/` in that folder. It does not delete files. A file that is in the installed copy but not in this
 repository shows as `extra`. You can run the script again at any time.
 
 The installed copy has this layout:
 
 | Path | Contents | Written by |
 |---|---|---|
-| `bin/`, `guest/` | The commands and the guest scripts | `install.sh` |
+| `bin/`, `guest/` | The commands, the guest scripts and the coder instructions | `install.sh` |
+| `ops-templates/` | The template of the ops agent instructions | `install.sh` |
 | `companies/<id>.yaml` | One definition for each company | You |
 | `environments/<id>/` | Optional `place-*.sh` scripts of a company, which the admin step lists | You |
+| `ops/<id>/glab/` | The `glab` login of the ops agent of a company. Mode 700 | The `ops` step creates the folder. The admin does the login |
 
-The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`.
+The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`. The `ops` step needs
+only `yq` and `jq`, and `glab` for the login check.
 
 ## Add a company
 
@@ -76,10 +81,26 @@ safe to run again. For a first build, run the steps in this order:
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
 | 5 | `admin` | Prints the steps that the admin does by hand: place the credentials and the env files, sign in the agents. It changes nothing |
 | 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5 |
-| 7 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
+| 7 | `ops` | Sets up the ops agent of the company, which is an Orca bot on the Mac. It writes the `SOUL.md` of the bot from the template and points the bot folder at the ops login and the read-only kubeconfig. It needs no VM |
+| 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
 
 The steps `vm` and `orca` stop when a change needs a restart and agent terminals are open in the
 environment. Close the terminals, or set `FORCE=1` to restart anyway.
+
+## Coder and ops agents
+
+- A coder agent works inside the VM. Its instructions say what is outside its reach: merges, jobs
+  on the main branch, deploys and writes to the cluster. It asks the ops agent with the prefix
+  `OPS:` to its coordinator, or it asks the person who started it.
+- The ops agent is an Orca bot on the Mac, one for each company. `ops.bot` in the definition names
+  it. Its instructions are the `SOUL.md` in `~/.orca/bots/<slug>/`.
+- The ops agent judges each request: read, routine or reserved. For a reserved action it writes a
+  plan, and only the developer approves, in the chat of the bot.
+- The hard limit of the bot is its credentials. The `ops` step sets `GLAB_CONFIG_DIR` and
+  `KUBECONFIG` in `.claude/settings.json` of the bot folder: a `glab` login of its own and a
+  read-only kubeconfig. The step writes no secret. The admin does the login with the command that
+  the step prints.
+- The `ops` step keeps a `SOUL.md` that Recinto did not write, unless you set `FORCE=1`.
 
 ## recinto-orca-sync
 
@@ -106,6 +127,8 @@ This is a first version. It is tested on one environment only.
 | `vm`: the creation of a new VM | Written from the recipe. Not yet run |
 | `orca`: the first pairing | Written from the recipe. Not yet run |
 | `repos` | Written from the recipe. Not yet run |
+| `ops` | Tested with temporary folders only. Not yet run on a real bot folder |
+| `provision`: the coder instructions | Written. Not yet run in a VM |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single
 `recinto` command with `up` and `down`.
