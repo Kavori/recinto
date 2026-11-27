@@ -7,6 +7,11 @@ set -euo pipefail
 . "$HOME/.config/recinto/environment.env"
 GUEST="$HOME/.local/share/recinto/guest"
 export DEBIAN_FRONTEND=noninteractive
+# What the Orca server reads once, when it starts: ~/.profile and the default Node version.
+profile_state() { cat ~/.profile ~/.nvm/alias/default 2>/dev/null | cksum || true; }
+PROFILE_BEFORE=$(profile_state)
+# The PATH of all users, without the Node versions of nvm.
+SYSTEM_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 sudo apt-get update -qq
 # shellcheck disable=SC2086
@@ -30,9 +35,13 @@ if [ -n "${RECINTO_GO:-}" ]; then
   sudo ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/
 fi
 
-# Node package managers and the Claude Code CLI.
-[ -z "${RECINTO_PNPM:-}" ] || [ "$(pnpm --version 2>/dev/null)" = "$RECINTO_PNPM" ] || sudo npm install -g "pnpm@$RECINTO_PNPM" >/dev/null 2>&1
+# Node package managers and the Claude Code CLI, for all users. sudo runs the npm of apt.
+[ -z "${RECINTO_PNPM:-}" ] || [ "$(PATH="$SYSTEM_PATH" pnpm --version 2>/dev/null)" = "$RECINTO_PNPM" ] || sudo npm install -g "pnpm@$RECINTO_PNPM" >/dev/null 2>&1
+[ -z "${RECINTO_YARN:-}" ] || [ "$(PATH="$SYSTEM_PATH" yarn --version 2>/dev/null)" = "$RECINTO_YARN" ] || sudo npm install -g "yarn@$RECINTO_YARN" >/dev/null 2>&1
 command -v claude >/dev/null || sudo npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+# The Node versions of the definition, with nvm. Without one, the Node of apt is the only Node.
+NODE_STATE=""
+[ -z "${RECINTO_NODE:-}" ] || NODE_STATE=$("$GUEST/node-versions.sh")
 if [ -n "${RECINTO_BUN:-}" ] && [ "$(~/.bun/bin/bun --version 2>/dev/null)" != "$RECINTO_BUN" ]; then
   curl -fsSL https://bun.sh/install | bash -s "bun-v$RECINTO_BUN" >/dev/null 2>&1
 fi
@@ -94,6 +103,23 @@ if [ "${RECINTO_KUBECTL:-false}" = true ]; then
     || echo '[ -r ~/.config/recinto/credentials/kubeconfig-ro ] && export KUBECONFIG=~/.config/recinto/credentials/kubeconfig-ro' >> ~/.profile
 fi
 
+# AWS CLI version 2, from the installer of AWS for the architecture of the VM.
+if [ -n "${RECINTO_AWSCLI:-}" ]; then
+  HAVE=$(aws --version 2>/dev/null | sed -n 's|^aws-cli/\([0-9.]*\) .*|\1|p' || true)
+  if [ -z "$HAVE" ] || { [ "$RECINTO_AWSCLI" != true ] && [ "$HAVE" != "$RECINTO_AWSCLI" ]; }; then
+    FILE="awscli-exe-linux-$(uname -m)"
+    [ "$RECINTO_AWSCLI" = true ] || FILE="$FILE-$RECINTO_AWSCLI"
+    T=$(mktemp -d)
+    curl -fsSL -o "$T/awscli.zip" "https://awscli.amazonaws.com/$FILE.zip"
+    unzip -q "$T/awscli.zip" -d "$T"
+    sudo "$T/aws/install" --update >/dev/null
+    rm -rf "$T"
+  fi
+fi
+
+# Session variables of the definition: one block in ~/.profile that each run replaces.
+SESSION_STATE=$("$GUEST/session-env.sh")
+
 # Service: the Orca server starts with the VM. Stack containers do not start by themselves: an
 # agent starts the stack that it needs, or runs start-stacks.sh.
 sudo loginctl enable-linger "$(id -un)"
@@ -115,11 +141,18 @@ rm -f ~/.config/systemd/user/recinto-stacks.service
 systemctl --user daemon-reload
 systemctl --user enable -q recinto-orca.service
 
-echo "node $(node --version) | go $(go version | cut -d' ' -f3) | python $(python3 --version | cut -d' ' -f2) | pnpm $(pnpm --version 2>/dev/null || echo none) | bun $(~/.local/bin/bun --version 2>/dev/null || echo none) | docker $(docker --version | cut -d' ' -f3 | tr -d ,) | claude $(claude --version | cut -d' ' -f1)"
-[ -z "${RECINTO_NODE:-}" ] || node --version | grep -q "^v$RECINTO_NODE\." || echo "Warning: the definition asks for node $RECINTO_NODE."
+EXTRA=""
+[ -z "${RECINTO_YARN:-}" ] || EXTRA="$EXTRA | yarn $(PATH="$SYSTEM_PATH" yarn --version 2>/dev/null || echo none)"
+[ -z "${RECINTO_AWSCLI:-}" ] || EXTRA="$EXTRA | aws $(aws --version 2>/dev/null | sed -n 's|^aws-cli/\([0-9.]*\) .*|\1|p' || true)"
+echo "node ${NODE_STATE:-$(node --version)} | go $(go version | cut -d' ' -f3) | python $(python3 --version | cut -d' ' -f2) | pnpm $(PATH="$SYSTEM_PATH" pnpm --version 2>/dev/null || echo none) | bun $(~/.local/bin/bun --version 2>/dev/null || echo none) | docker $(docker --version | cut -d' ' -f3 | tr -d ,) | claude $(claude --version | cut -d' ' -f1)$EXTRA"
 echo "data disk: $D"
 echo "memory: $(free -m | awk '/^Mem:/ { print $2 }') MiB, swap: $(free -m | awk '/^Swap:/ { print $2 }') MiB"
 echo "git token placed: $([ -s ~/.config/recinto/credentials/git-token ] && echo yes || echo no) | kubeconfig placed: $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo yes || echo no) | crisol templates placed: $([ -d ~/.claude/skills/crisol-bootstrap/templates/crisol-feat ] && echo yes || echo no)"
 echo "$SETTINGS_STATE"
 echo "policy: $(jq -c . "$POLICY")"
 echo "$MCP_STATE"
+echo "$SESSION_STATE"
+# The Orca server reads ~/.profile once. A server that runs keeps the old values until it restarts.
+if [ "$PROFILE_BEFORE" != "$(profile_state)" ] && systemctl --user is-active -q recinto-orca.service; then
+  echo "Restart needed: ~/.profile or the default Node version changed, and the Orca server read them when it started. The sessions that it starts get the change after a restart. Run on the Mac: recinto-bootstrap $RECINTO_COMPANY restart"
+fi

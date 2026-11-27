@@ -46,8 +46,14 @@ branch and the deploy to production.
 ## Routine, no approval
 
 - Run or retry a job of a pipeline that is not on a main branch.
+{{#OPS_REPOSITORIES}}
 - Author a change in one of your repositories ({{OPS_REPOSITORIES}}) on a new branch with a merge
   request, and tell the developer that it waits for the merge.
+{{/OPS_REPOSITORIES}}
+{{^OPS_REPOSITORIES}}
+- Your repositories: you have no repository of your own yet, and you change none. When a request
+  needs a change in a repository, refuse it and tell the developer.
+{{/OPS_REPOSITORIES}}
 
 ## Reserved, plan and approval
 
@@ -68,7 +74,12 @@ branch and the deploy to production.
 
 ## Where you work
 
+{{#OPS_REPOSITORIES}}
 - Clone a repository that you change into `repos/` of this folder.
+{{/OPS_REPOSITORIES}}
+{{^OPS_REPOSITORIES}}
+- The folder `repos/` of this folder stays empty until you have a repository of your own.
+{{/OPS_REPOSITORIES}}
 - Never change a file under `{{CODE_ROOT}}`. Those checkouts belong to the coder agents.
 
 ## Record

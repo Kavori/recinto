@@ -22,10 +22,12 @@ example company is `acme` with the group `acme-group`. The [README](../README.md
 |---|---|
 | Tools on the Mac | Lima (`limactl`), the Orca desktop with its `orca` CLI, `yq` and `jq`. `recinto-bootstrap` stops when one is missing. `pbpaste` and `pbcopy` are part of macOS |
 | A forge CLI | `glab` or `gh` on the Mac, for your own checks. No Recinto command on the Mac uses it. Inside the VM, the forge CLI comes from `environment.toolchains.apt` |
+| The tools of the repositories | The Node versions that the repositories need: read each `.nvmrc` and each `engines` entry. The package managers: pnpm, yarn 1, bun. They go in `environment.toolchains`. `nvm` installs the Node versions inside the VM |
+| The cluster login | A token in a kubeconfig, or a login through a cloud CLI. See section 4. For the second form you need the AWS CLI in the VM (`environment.toolchains.awscli`) and the variables of `environment.session_env` |
 | The Orca desktop | It runs. The `orca` step reads its version and pairs with it |
 | Two free ports | One for `ssh_port` and one for `orca_server_port`. No other environment on the Mac uses them |
 | Application repositories | The paths below the forge group. They go in `repositories` |
-| Infrastructure repositories | The path prefixes below the forge group. They go in `ops.repositories` |
+| Infrastructure repositories | The path prefixes below the forge group. They go in `ops.repositories`. The list can be empty: the ops agent then reads CI and the cluster, and changes no repository |
 | The gates of the company | Which server action is the merge, and which is the deploy. For example: the merge of a merge request to `main`, and a manual job on a pipeline of `main` |
 | Memory | 6 GiB for each environment. Count the environments that run at the same time |
 | Accounts | Your forge account, the sign-in of each agent, and one token for each MCP server |
@@ -78,6 +80,45 @@ Skip this section when the company has no cluster, and set `kubectl: false` in t
 You create both identities. Recinto only places the files. When the read-only credential is
 short-lived, write the renewal in its `renew` note in the definition.
 
+The read-only login has two forms.
+
+### A token in the kubeconfig
+
+The kubeconfig file holds the token of the read-only identity. Nothing else is needed: place the
+file as `kubeconfig-ro`.
+
+### A login through a cloud CLI
+
+The kubeconfig holds no token. It calls a cloud CLI for each `kubectl` command, for example
+`aws eks get-token`. The CLI needs the keys of a cloud identity inside the environment.
+
+Warning: the cloud keys in the environment give every agent there the reach of that cloud
+identity. That is the whole reach of the identity in the cloud account, not only the cluster. No
+setting of Recinto makes it smaller. So create a cloud identity for the agents only, and give it
+the smallest permissions: the call that gets a cluster token, and nothing else. Map it to the
+read-only identity of the cluster. Never place the keys of a person or of an admin.
+
+1. Set `awscli: true` in `environment.toolchains`, next to `kubectl: true`.
+2. Name the two files of the cloud CLI in `credentials`, for example `aws-config` and
+   `aws-credentials`. Give a `renew` note to the file with the keys.
+3. Set the variables that the CLI needs in `environment.session_env`:
+
+   ```yaml
+   session_env:
+     AWS_PROFILE: agents-read-only
+     AWS_REGION: eu-west-1
+     AWS_CONFIG_FILE: "~/.config/recinto/credentials/aws-config"
+     AWS_SHARED_CREDENTIALS_FILE: "~/.config/recinto/credentials/aws-credentials"
+   ```
+
+   Every shell of the environment gets them, so `kubectl` works in every session. Never put a
+   key in `session_env`: the keys stay in the credential file.
+4. Place `kubeconfig-ro` and the two files in section 7, step 5. The `admin` step prints one
+   command for each file.
+
+The reserved write stays as above: a short-lived kubeconfig for one approved plan. When that
+kubeconfig also calls the cloud CLI, the write identity needs its own keys. Do not place them.
+
 ## 5. The definition
 
 Run these commands in a checkout of this repository:
@@ -96,15 +137,17 @@ cp recinto/examples/company.yaml ~/.config/recinto/companies/acme.yaml
 | `forge.kind`, `forge.host`, `forge.group` | The forge of the company |
 | `environment.ssh_port`, `environment.orca_server_port` | The two free ports |
 | `environment.cpus`, `memory`, `swap`, `system_disk`, `data_disk` | The sizes, as whole numbers with `GiB` |
-| `environment.toolchains` | The versions that the repositories need. Keep `glab` in `apt`: the ops login needs it. Set `kubectl: true` only with a cluster |
+| `environment.toolchains` | The versions that the repositories need. `node` is one version or a list, and the first one is the default. `pnpm` and the optional `yarn` (yarn 1) are installed for each Node version. Keep `glab` in `apt`: the ops login needs it. Set `kubectl: true` only with a cluster, and `awscli: true` only for a cluster login through a cloud CLI |
+| `environment.session_env` | Optional. Variables for every session, such as a profile name, a region or the path of a credential file. Never a secret |
 | `repositories` | One key for each application repository: its path below the group |
 | `stacks` | The containers that an agent starts on demand, or remove the key |
 | `mcp` | The MCP servers of the company: `name`, `url`, `credential` |
 | `credentials` | A name, a scope and a renewal note for each credential. Never a secret |
 | `agents` | The agents that you sign in |
-| `ops.repositories` | The path prefixes of the infrastructure repositories, for example `["infrastructure/"]` |
+| `ops.repositories` | The path prefixes of the infrastructure repositories, for example `["infrastructure/"]`. Use `[]` when the ops agent has no repository yet |
 
 For the full list of keys, see the comments of the example and the README:
+[Toolchains](../README.md#toolchains), [Session variables](../README.md#session-variables),
 [MCP servers](../README.md#mcp-servers) and [The ops folder](../README.md#the-ops-folder).
 
 ## 6. The optional layers
@@ -177,17 +220,26 @@ Each step is safe to run again. `<data disk>` is the path that the `provision` s
    - When it fails: the step hides the output of the start. Run `limactl start acme --tty=false`.
 3. `recinto-bootstrap acme provision`
    - You see: one line with the versions of the tools, then lines such as `claude settings:`,
-     `deny rules:` and `mcp servers:`. The last two lines say which layers of section 6 it found.
-   - When it fails: the message names the cause, for example `mcp entry 2: ...` or
-     `the company settings layer has the key hooks`. Correct the file and run the step again.
+     `deny rules:`, `mcp servers:` and `session env:`. The line of the versions starts with the
+     default Node version and the list of the installed ones. The last two lines say which
+     layers of section 6 it found.
+   - When it fails: the message names the cause, for example `mcp entry 2: ...`,
+     `the company settings layer has the key hooks` or
+     `environment.session_env: the name ... looks like a secret`. Correct the file and run the
+     step again.
+   - On a later run you can see a line that starts with `Restart needed`. See
+     [Restart the Orca server](#restart-the-orca-server) below.
 4. `recinto-bootstrap acme orca`
    - You see: `paired as environment acme`, then
      `orca server <version>, desktop <version>, reachable yes`.
    - When it fails: `the server did not print a pairing code` or `the Orca server does not answer`
      means that the server was not ready. Make sure that the Orca desktop runs, and run it again.
 5. `recinto-bootstrap acme admin`
-   - You see: six numbered points with the commands for your company. The step changes nothing.
+   - You see: six numbered points with the commands for your company, then the restart hint.
+     The step changes nothing.
    - Now you act by hand. See [Place the secrets](#place-the-secrets) below.
+   - Then run `recinto-bootstrap acme restart`. See
+     [Restart the Orca server](#restart-the-orca-server) below.
 6. `recinto-bootstrap acme repos`
    - You see: `cloned <repository>`, `Trusted main checkouts: <number>` and `added <repository>`.
    - When it fails: `the git token is not placed` sends you back to step 5. `FAILED <repository>`
@@ -209,7 +261,7 @@ The `admin` step prints the real commands. They have these forms:
 | What | Command |
 |---|---|
 | The coder token | `limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/git-token' < <path of the token file>` |
-| The read-only kubeconfig | The same command with `kubeconfig-ro` in place of `git-token`. The step prints the name only |
+| The read-only kubeconfig, and each other credential file | `limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/kubeconfig-ro && chmod 600 ~/.config/recinto/credentials/kubeconfig-ro' < <path of the file on the Mac>`. The step prints one command for each name in `credentials`, for example for the two files of a cloud CLI |
 | The token of an MCP server | `pbpaste \| limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/memory-token && chmod 600 ~/.config/recinto/credentials/memory-token' && pbcopy < /dev/null` |
 | The env files and the skills | `bash ~/.config/recinto/environments/acme/place-<name>.sh`, for each script that you wrote |
 | The agent sign-in | `limactl shell acme`, then `claude`, then `/login`. Sign in each other agent of `agents` with its own command |
@@ -223,6 +275,25 @@ command replaces the clipboard. So use this order:
 3. Go back to the terminal and press Enter. The command writes the file and clears the clipboard.
 
 Delete a token file on the Mac after you place it. To give a new token later, place it again.
+
+### Restart the Orca server
+
+The Orca server of the environment reads `~/.profile` of the VM once, when it starts. Each session
+that it starts gets its variables from the server. On a first build the server starts in step 4,
+before you place the git token in step 5. So the sessions get the git token only after a restart:
+
+```sh
+recinto-bootstrap acme restart
+```
+
+- You see: `orca server restarted, reachable yes`.
+- When it fails: `<number> terminals are open` means that a restart would close agent terminals.
+  Close them, or run `FORCE=1 recinto-bootstrap acme restart`.
+- Run it also after a new git token, after the first placement of `kubeconfig-ro`, and when the
+  `provision` step says `Restart needed`. That line comes when a run changed the session
+  variables or the default Node version while the server runs.
+- A new content of a file that a session variable only names, such as the keys of a cloud CLI,
+  needs no restart.
 
 ## 8. Prove it
 
@@ -241,6 +312,7 @@ Delete a token file on the Mac after you place it. To give a new token later, pl
    credentials  git-token placed, kubeconfig-ro placed
    repositories 2 of 2 cloned
    trusted      2 of 2
+   node         v22.<release> is the default, installed with nvm: v22.<release> (definition: 22)
    go           go1.25.<patch> (definition: 1.25)
    containers   <the containers that run, or nothing>
    orca projects <a number that is not 0>
@@ -276,6 +348,8 @@ Delete a token file on the Mac after you place it. To give a new token later, pl
 | Start of work | `recinto-bootstrap acme start`. It starts the VM and brings the Orca server to the desktop version |
 | After an update of the Orca desktop | `recinto-orca-sync`. It prints `NOT UPDATED` for an environment with open terminals. Close them and run it again, or run `FORCE=1 recinto-bootstrap acme orca` |
 | A short-lived cluster token expires | Place `kubeconfig-ro` again, with the command of section 7. `check` shows `placed` only: it does not test the token |
+| A new git token, a new session variable or a new default Node version | Place the token, or run `recinto-bootstrap acme provision`. Then run `recinto-bootstrap acme restart`, when `terminals` shows `none` |
+| A repository needs another Node version | Add the version to `environment.toolchains.node` and run `recinto-bootstrap acme provision`. In the repository, `nvm use` reads the `.nvmrc` |
 | Before you stop, or when a session is lost | `recinto-bootstrap acme check`. The line `terminals` shows the open terminals with their titles. Release a kept-open worker with `orca orchestration worker-release --dispatch <dispatch id> --environment acme` |
 | End of work | `limactl stop acme`, when `terminals` shows `none`. The data disk keeps the code |
 
@@ -295,3 +369,8 @@ The company folder on the Mac stays as a fallback until the environment has run 
   `repos` step on a new VM have not run as commands.
 - The `ops` step supports the forge kind `gitlab` only.
 - Not tested: whether a worker that is kept open shows a tab by itself.
+- New and not yet run in a VM: the Node versions with `nvm`, the AWS CLI, the session variables,
+  the `restart` step and an empty `ops.repositories`. The [State](../README.md#state) table of the
+  README says what ran with stand-ins and in a container.
+- With a cluster login through a cloud CLI, the cloud keys are in the environment. Every agent
+  there has the reach of that cloud identity.

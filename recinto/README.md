@@ -27,7 +27,10 @@ The scripts in `guest/`:
 
 | Script | What it does |
 |---|---|
-| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the user settings of Claude Code, the MCP servers, the credential wiring and the Orca service |
+| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the user settings of Claude Code, the MCP servers, the credential wiring, the session variables and the Orca service |
+| `node-versions.sh` | Installs `nvm`, the Node versions of the definition and their package managers. `provision.sh` runs it |
+| `nvm-env.sh` | Loads `nvm` and the default Node version in a shell. The shell start files of the VM read it. Nothing runs it |
+| `session-env.sh` | Writes the session variables of the definition as one block in `~/.profile`. `provision.sh` runs it |
 | `claude-settings.sh` | Builds `~/.claude/settings.json`: the optional settings layers, then the keys that Recinto owns. `provision.sh` runs it |
 | `ops-agent.sh` | Sets up and checks the folder of the ops agent, and logs `glab` in for it. The `ops` step and the `check` step run it |
 | `mcp-servers.sh` | Writes the MCP servers of the definition to `/etc/claude-code/managed-mcp.json`. `provision.sh` runs it. `mcp-servers.sh render` prints the JSON and changes nothing |
@@ -93,17 +96,144 @@ safe to run again. For a first build, run the steps in this order:
 
 | # | Step | What it does |
 |---|---|---|
-| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, the open terminals on the Orca server, the lines of the ops agent, and one line for each MCP server. It changes nothing. This is the default step |
+| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, the Node versions, the open terminals on the Orca server, the lines of the ops agent, and one line for each MCP server. It changes nothing. This is the default step |
 | 2 | `vm` | Creates the data disk and the VM, and starts the VM. The VM has no mount of the Mac and no SSH agent forwarding. On a VM that exists, it applies the CPU count and the memory size of the definition |
 | 3 | `provision` | Copies the values of the definition, the guest scripts, the instructions and the optional settings layers into the VM. Then it runs `provision.sh` there, which also writes the user settings of Claude Code and the MCP servers of the definition |
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
-| 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It changes nothing |
+| 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It prints the placement command of each credential, and it ends with the restart hint. It changes nothing |
 | 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5 |
 | 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins and the commands that a coordinator uses for the ops session. It needs a running VM and a paired Orca server |
 | 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
 
-The steps `vm` and `orca` stop when a change needs a restart and agent terminals are open in the
-environment. Close the terminals, or set `FORCE=1` to restart anyway.
+One more step is not part of a first build:
+
+| Step | What it does |
+|---|---|
+| `restart` | Restarts the Orca server of the environment, and waits for it. Use it after a change of `~/.profile` of the VM. See [When a change reaches the sessions](#when-a-change-reaches-the-sessions) |
+
+The steps `vm`, `orca` and `restart` stop when a change needs a restart and agent terminals are
+open in the environment. Close the terminals, or set `FORCE=1` to restart anyway.
+
+## Toolchains
+
+The `provision` step installs the tools that `environment.toolchains` names.
+
+| Key | Meaning |
+|---|---|
+| `node` | One Node version, or a list of versions. A version is a major version such as `"22"`, or a full version such as `"22.11.0"`. `nvm` installs each one. The first one is the default. Without the key, or with an empty value, the step installs no `nvm`, and the Node of apt is the only Node |
+| `pnpm` | One version of pnpm. The step installs it for all users, and for each Node version |
+| `yarn` | Optional. One version of yarn 1, such as `"1.22.22"`. The step installs it the same way as pnpm |
+| `go` | The minor version of Go. The step installs its newest patch release |
+| `bun` | One version of bun |
+| `apt`, `pipx`, `python_extra` | Lists of packages and of Python versions |
+| `kubectl` | `true` installs `kubectl` |
+| `awscli` | Optional. `true`, or a version of the AWS CLI 2 such as `"2.22.0"`. The step installs it from the installer of AWS for the architecture of the VM. With `true`, a version that is installed stays. With a version, the step installs that version |
+
+The step prints one line with the versions. The `check` step prints one `node` line:
+
+```
+node         v22.11.0 is the default, installed with nvm: v18.20.8 v22.11.0 (definition: 22 18)
+```
+
+### Node versions
+
+- `guest/node-versions.sh` pins the version of `nvm` in `NVM_VERSION`. It fetches the install
+  script of that tag, and it checks the SHA-256 of the script in `NVM_INSTALL_SHA256`. For another
+  version of `nvm`, change both values.
+- A Node version that is installed stays. The value `"22"` does not move to a newer release of 22
+  on a later run. For a newer release, write the full version in the definition.
+- A version that you remove from the definition stays installed. Run `nvm uninstall <version>` in
+  the VM to remove it.
+- Each Node version has its own global packages, so the step installs pnpm and yarn in each one.
+- A repository with a `.nvmrc` works with `nvm use`, when the version of the `.nvmrc` is in the
+  list of the definition.
+- The Node of apt stays, in `/usr/bin`. What the step installs for all users uses it: the Claude
+  Code CLI and the pnpm and yarn in `/usr/local/bin`. No Node version of `nvm` holds the Claude
+  Code CLI.
+
+`nvm` is a shell function, so each kind of shell must read a file that defines it. The step writes
+one line in two files of the VM user. Both lines read `guest/nvm-env.sh`.
+
+| Shell | File that it reads | What the step writes there |
+|---|---|---|
+| A login shell, and `bash -lc "<command>"` | `~/.profile` | One line. It reads `nvm-env.sh` and exports `BASH_ENV` with the path of that file |
+| An interactive shell that is not a login shell | `~/.bashrc` | One line at the end. It reads `nvm-env.sh` |
+| A shell that is not a login shell and not interactive, such as `bash -c "<command>"` or a script | The file that `BASH_ENV` names | Nothing. The shell gets `BASH_ENV` from the process that started it |
+
+- `nvm-env.sh` puts the default Node version on the `PATH`, unless a parent shell already chose a
+  version with `nvm use`. Then the version of the parent stays.
+- In a child shell, `nvm-env.sh` only defines a small `nvm` function. The first call of `nvm`
+  loads the real one. So a `bash -c` costs no time for `nvm`.
+- The Orca server starts with `bash -lc`, so it reads `~/.profile`. Each session that it starts
+  gets the `PATH` and `BASH_ENV` from it.
+- Limit: a bash that starts with an empty environment and no login shell reads none of the three
+  files. It gets the Node of apt and no `nvm`. A script of `sh` gets `node` from the `PATH`, and
+  no `nvm`.
+
+## Session variables
+
+The optional map `environment.session_env` gives variables to every session of the environment.
+It is for values that are not secrets, such as a profile name, a region or the path of a
+credential file.
+
+```yaml
+environment:
+  session_env:
+    AWS_PROFILE: agents-read-only
+    AWS_REGION: eu-west-1
+    AWS_CONFIG_FILE: "~/.config/recinto/credentials/aws-config"
+    AWS_SHARED_CREDENTIALS_FILE: "~/.config/recinto/credentials/aws-credentials"
+```
+
+The `provision` step writes the map as one block in `~/.profile` of the VM. Recinto owns the block:
+
+```
+# >>> recinto session env: the provision step replaces this block >>>
+export AWS_PROFILE="agents-read-only"
+export AWS_CONFIG_FILE="$HOME/.config/recinto/credentials/aws-config"
+# <<< recinto session env <<<
+```
+
+- A name has capital letters, digits and `_` only, and it starts with a letter.
+- A name that contains `TOKEN`, `SECRET` or `PASSWORD`, or that ends with `_KEY`, stops the step.
+  A secret is a credential file that the admin places. It is never a value of the definition.
+- A value takes the same characters as the other values of the definition: letters, digits,
+  spaces and `. _ / @ = : + -`.
+- A value that starts with `~/` is a path in the home folder of the VM user. The block holds it
+  as `$HOME/`.
+- Each run replaces the block in its place. A key that you remove from the definition leaves the
+  block. Without a key, the step removes the block. The other lines of `~/.profile` stay.
+- A wrong name or value stops the step before it writes anything.
+- A second run with the same definition changes nothing. The step prints one line:
+  `session env: AWS_PROFILE, AWS_REGION (same, /home/<user>/.profile)`.
+
+### When a change reaches the sessions
+
+The Orca server of the environment starts with `bash -lc`, so it reads `~/.profile` once, when it
+starts. Each session that it starts gets its variables from the server. So a change of
+`~/.profile` reaches those sessions only after a restart of the server. This is true for:
+
+- The session variables of this section.
+- The git token. `~/.profile` exports the content of the token file. On a first build the server
+  starts in the `orca` step, before the admin places the token.
+- `KUBECONFIG`. `~/.profile` exports it only when the kubeconfig file is there.
+- The default Node version.
+
+To restart the server, run:
+
+```sh
+~/.config/recinto/bin/recinto-bootstrap <company> restart
+```
+
+- The step stops when agent terminals are open, because a restart closes them. Close them, or
+  set `FORCE=1`.
+- The `provision` step says `Restart needed` and names this command, when a run changed
+  `~/.profile` or the default Node version while the server runs.
+- The `admin` step ends with the same hint.
+- A new content of a credential file that a variable only names, such as the file of
+  `AWS_SHARED_CREDENTIALS_FILE`, needs no restart. The tool reads the file at each call.
+- The `orca` step restarts the server only for a new version. `limactl shell` starts a login
+  shell, so it always reads the `~/.profile` of now.
 
 ## Coder and ops agents
 
@@ -155,6 +285,9 @@ The `ops` step builds this layout in `<data disk>/ops`. It prints one status lin
   `environments/<id>/ops.md` on the Mac. A comment line before each part names its source:
   `<!-- recinto: generic -->` and `<!-- recinto: company -->`. The step renders the placeholders
   of the template only. The layer goes in as you wrote it.
+- The template has two kinds of blocks for `ops.repositories`. The lines from
+  `{{#OPS_REPOSITORIES}}` to `{{/OPS_REPOSITORIES}}` stay only when the list has an entry. The
+  lines from `{{^OPS_REPOSITORIES}}` to `{{/OPS_REPOSITORIES}}` stay only when the list is empty.
 - The session in the ops folder also reads `~/.claude/CLAUDE.md` of the VM, as every session does.
   Its first section tells the session which role it has.
 - The settings file sets four variables for the session: `GLAB_CONFIG_DIR` is `login/glab`,
@@ -175,7 +308,7 @@ The keys of the `ops` section of a definition:
 
 | Key | Meaning |
 |---|---|
-| `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the role file. Without it, the role file says "none yet" |
+| `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the role file. Without it, or with an empty list, the role file says that the ops agent has no repository of its own yet and changes none. The ops agent then does reads and job retries only |
 
 The keys `ops.bot` and `ops.kubeconfig` are not used any more. The ops agent was an Orca bot on the
 Mac before. The `ops` step never creates, changes or deletes a bot or its folder. When a definition
@@ -333,6 +466,8 @@ No token is in the definition, in this repository or in a file that every user c
 - The admin places each token file with mode 600. The `admin` step prints one command for each
   server: copy the token to the clipboard, then run the command. It writes the clipboard into the
   token file inside the environment and clears the clipboard. The step reads and prints no token.
+- For each other name in `credentials`, such as a kubeconfig, the `admin` step prints a command
+  that copies one file of the Mac to `~/.config/recinto/credentials/<name>` with mode 600.
 - A new token needs no `provision` run: place the file again. The next connection uses it.
 
 On each run, the `provision` step makes the managed file equal to the list of the definition.
@@ -415,7 +550,8 @@ restart that server. It reports `NOT UPDATED` for that environment and exits wit
 ## State
 
 This is a first version. It has run on one environment only. The table gives the facts of
-2026-11-27. "Ran in a real VM" means the VM of that one environment.
+2026-11-27. "Ran in a real VM" means the VM of that one environment. "Stand-ins" means temporary
+folders on the Mac, with a stand-in for `limactl` and for `orca`.
 
 | Part | State |
 |---|---|
@@ -432,6 +568,13 @@ This is a first version. It has run on one environment only. The table gives the
 | `ops`: the ops agent as a session in the environment | The step ran in a real VM, and its five tests passed: the session starts with no trust question; the job retry probe gives 404 for the ops agent and 403 for a coder; a production read; one approved exec with a short-lived kubeconfig; a coder question that went through a coordinator to an ops session that was kept open |
 | `ops`: the variables of the ops identity | Ran in a real VM through the settings file of the ops session: the job retry probe gives 404 there, and 403 with the coder token |
 | Orca sessions: the ops agent as a worker that stays open | Ran in a real VM: a coder question went through a coordinator to an ops session that was kept open. Not tested: whether a worker that is kept open shows a tab by itself |
+| `provision`: several Node versions with `nvm`, with pnpm and yarn for each | New. Not yet run in a VM. The whole `provision.sh` ran in a container of Ubuntu 26.04 on arm64, with stand-ins for systemd and Docker, and with Node 22 and 18: a login shell, `bash -lc`, `bash -c` below it and `nvm use` with a `.nvmrc`. Not tested: a session that the Orca server starts |
+| `provision`: the AWS CLI | New. Not yet run in a VM. It ran in the same container, with `true` and with a version. No login to a real cluster |
+| `provision`: the session variables and the line `Restart needed` | New. Not yet run in a VM. The block is tested with stand-ins, and it ran in the same container. The line `Restart needed` ran there with a stand-in for `systemctl` |
+| `restart` | New. Tested with stand-ins only. No restart of a real server |
+| `admin`: the placement command of each credential, and the restart hint | New. Tested with stand-ins only |
+| `check`: the `node` line | New. Tested with stand-ins only |
+| `ops`: an empty `ops.repositories` | New. The role file is rendered with stand-ins only. No ops session has read it |
 | `vm`: the creation of a new VM | Written from the recipe. Not yet run as a command |
 | `orca`: the first pairing | Written from the recipe. Not yet run as a command |
 | `repos` on a new VM | Written from the recipe. Not yet run as a command |

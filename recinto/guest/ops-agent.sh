@@ -82,18 +82,22 @@ print_logins() {
 
 cmd_setup() {
   [ $# = 5 ] || die "setup needs the company, the forge kind, the host, the group and the repositories"
-  local co="$1" group="$4" repos="$5" v tmpl layer rendered role old new folder_state role_state git_state settings_file_state trust_state tmp
+  local co="$1" group="$4" repos="$5" v tmpl layer drop rendered role old new folder_state role_state git_state settings_file_state trust_state tmp
   KIND="$2"; HOST="$3"
   [ "$KIND" = gitlab ] || die "the ops agent supports the forge kind gitlab only"
   # sed renders the template, so a value must not hold a character that sed reads as a command.
-  for v in "$co" "$HOST" "$group" "$repos" "$OPS" "$CODE"; do
+  for v in "$co" "$HOST" "$group" "${repos:-none}" "$OPS" "$CODE"; do
     [[ "$v" =~ ^[A-Za-z0-9\ ,._/:-]+$ ]] || die "a value or a path has a character that is not allowed"
   done
   tmpl="$STAGE/ops-agent.md.tmpl"; layer="$STAGE/ops.md"
   [ -f "$tmpl" ] || die "no template at $tmpl. Run the ops step of recinto-bootstrap"
 
   # Everything is computed before the first write, so a wrong input changes nothing.
-  rendered=$(sed -e "s|{{COMPANY}}|$co|g" -e "s|{{FORGE_GROUP}}|$group|g" -e "s|{{OPS_REPOSITORIES}}|$repos|g" \
+  # A block that starts with {{#OPS_REPOSITORIES}} stays only with a repository, and one with {{^OPS_REPOSITORIES}} only without.
+  if [ -n "$repos" ]; then drop='\^'; else drop='#'; fi
+  rendered=$(sed -e "/^{{${drop}OPS_REPOSITORIES}}\$/,/^{{\/OPS_REPOSITORIES}}\$/d" \
+    -e '/^{{#OPS_REPOSITORIES}}$/d' -e '/^{{\^OPS_REPOSITORIES}}$/d' -e '/^{{\/OPS_REPOSITORIES}}$/d' \
+    -e "s|{{COMPANY}}|$co|g" -e "s|{{FORGE_GROUP}}|$group|g" -e "s|{{OPS_REPOSITORIES}}|$repos|g" \
     -e "s|{{OPS_FOLDER}}|$OPS|g" -e "s|{{CODE_ROOT}}|$CODE|g" "$tmpl")
   ! grep -q '{{' <<<"$rendered" || die "the template has a placeholder that this script does not know"
   role=$(printf '<!-- recinto: generic -->\n%s' "$rendered")

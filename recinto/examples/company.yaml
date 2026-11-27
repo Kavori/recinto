@@ -20,14 +20,26 @@ environment:
   orca_server_port: 6800
   docker: true
   toolchains:
+    # One version, or a list such as ["22", "18"]: a major version or a full version. nvm installs
+    # each one. The first one is the default.
     node: "22"
     go: "1.25"          # the minor version. The provision step installs its newest patch release
-    pnpm: "10.0.0"
+    pnpm: "10.0.0"      # installed for each Node version
+    # yarn: "1.22.22"   # optional. A version of yarn 1, installed for each Node version
     bun: "1.3.0"
     apt: [just, glab]
     pipx: ["ruff==0.14.0", uv]
     python_extra: ["3.12"]
     kubectl: true
+    # awscli: true      # optional. true, or a version of the AWS CLI 2 such as "2.22.0"
+  # Optional. Variables for every session of the environment. Never a secret: a name with TOKEN,
+  # SECRET or PASSWORD, or with _KEY at the end, stops the provision step. A value that starts
+  # with ~/ is a path in the home folder of the VM user.
+  # session_env:
+  #   AWS_PROFILE: agents-read-only
+  #   AWS_REGION: eu-west-1
+  #   AWS_CONFIG_FILE: "~/.config/recinto/credentials/aws-config"
+  #   AWS_SHARED_CREDENTIALS_FILE: "~/.config/recinto/credentials/aws-credentials"
   skills: [crisol-bootstrap, crisol-doctor, crisol-scaffold]
 
 agents: [claude, grok]
@@ -59,6 +71,9 @@ credentials:
   kubeconfig-ro: {scope: "read-only, example namespaces", renew: "daily"}
   memory-token:  {scope: "company memory, read and write"}
   board-token:   {scope: "task board, read and write"}
+  # The files of a cluster login through a cloud CLI. See session_env above.
+  # aws-config:      {scope: "cloud profile of the read-only identity, no key"}
+  # aws-credentials: {scope: "cloud keys of the read-only identity", renew: "every 90 days"}
 
 roles:
   coder: {credentials: [git-token, kubeconfig-ro, memory-token, board-token]}
@@ -67,6 +82,7 @@ roles:
 ops:
   # The ops agent is a session in the folder ops of the data disk. The ops step sets it up.
   # The path prefixes inside the forge group that the ops agent may change, with a merge request.
+  # An empty list is valid: the ops agent then reads CI and the cluster, and changes no repository.
   repositories: ["infrastructure/"]
 
 approvers: [developer]
