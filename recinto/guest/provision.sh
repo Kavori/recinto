@@ -65,6 +65,12 @@ if [ ! -f "$POLICY" ]; then
 fi
 mkdir -p ~/.claude
 [ -f ~/.claude/settings.json ] || echo '{"permissions":{"defaultMode":"auto"}}' > ~/.claude/settings.json
+# The code root is a working directory of every session, so a file tool needs no approval there.
+CS=~/.claude/settings.json
+if ! jq -e --arg d "$D/code" '.permissions.additionalDirectories // [] | any(. == $d)' "$CS" >/dev/null 2>&1; then
+  NEW=$(jq --arg d "$D/code" '.permissions.additionalDirectories += [$d]' "$CS" 2>/dev/null) || NEW=""
+  [ -z "$NEW" ] || printf '%s\n' "$NEW" > "$CS"
+fi
 # Coder instructions. Recinto owns this file in an environment, so each run replaces it.
 install -m 644 "$GUEST/coder-agent.md" ~/.claude/CLAUDE.md
 # MCP servers: only the servers in this file load. The admin owns it, so an existing file stays.
@@ -120,4 +126,5 @@ echo "data disk: $D"
 echo "memory: $(free -m | awk '/^Mem:/ { print $2 }') MiB, swap: $(free -m | awk '/^Swap:/ { print $2 }') MiB"
 echo "git token placed: $([ -s ~/.config/recinto/credentials/git-token ] && echo yes || echo no) | kubeconfig placed: $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo yes || echo no) | crisol templates placed: $([ -d ~/.claude/skills/crisol-bootstrap/templates/crisol-feat ] && echo yes || echo no)"
 echo "coder instructions: $(cmp -s "$GUEST/coder-agent.md" ~/.claude/CLAUDE.md && echo placed || echo missing)"
+echo "code root: $(jq -e --arg d "$D/code" '.permissions.additionalDirectories // [] | any(. == $d)' "$CS" >/dev/null 2>&1 && echo "$D/code is a working directory of every Claude Code session" || echo "NOT added. $CS is not a JSON object with a list of directories")"
 echo "policy: $(jq -c . "$POLICY")"

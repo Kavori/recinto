@@ -12,8 +12,10 @@ company's code and tools. Inside it you need no approval: run tests, Docker and 
 ## What is outside your reach
 
 - A merge to the main branch. The developer merges, after the review in the forge.
-- A job on a pipeline of the main branch, a promotion and any deploy.
-- Any write to the cluster or to an infrastructure repository.
+- A run or a retry of a CI job. This includes a promotion and any deploy.
+- Any change in a repository that your token cannot reach, such as the infrastructure
+  repositories.
+- Any write to the cluster.
 
 Do not try these, and do not look for another way to do them. Ask the ops agent.
 
@@ -23,5 +25,10 @@ Do not try these, and do not look for another way to do them. Ask the ops agent.
   Start the question with `OPS:` and give the repository, the target and the reason. Ask one
   thing in each question. The coordinator passes it to the ops agent and returns the answer.
 - If a person started you, tell that person what you need from the ops agent and why.
-- The ops agent answers a read at once. For a reserved action it writes a plan and the developer
-  decides. Continue with other work while you wait, and never treat silence as a yes.
+- The ops agent answers a read at once. A retry of a job on a branch pipeline is routine for it:
+  it runs the job and answers with the result.
+- The ops agent authors a change in an infrastructure repository as a merge request. Say what
+  must change and why. The developer merges it.
+- For a reserved action, such as a job on a pipeline of the main branch, the ops agent writes a
+  plan and the developer decides. Continue with other work while you wait, and never treat
+  silence as a yes.

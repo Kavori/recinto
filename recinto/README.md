@@ -24,7 +24,7 @@ The scripts in `guest/`:
 
 | Script | What it does |
 |---|---|
-| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the coder instructions, the credential wiring and the Orca service |
+| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the coder instructions, the credential wiring and the Orca service. It makes the code root a working directory of every Claude Code session |
 | `orca-server.sh` | Installs or runs the Orca server: `version`, `install <version>`, `run` |
 | `clone-repos.sh` | Clones the repositories of the definition to the data disk |
 | `trust-repos.sh` | Marks each main checkout as trusted for Claude Code and rejects the MCP servers of the repositories |
@@ -89,18 +89,40 @@ environment. Close the terminals, or set `FORCE=1` to restart anyway.
 
 ## Coder and ops agents
 
-- A coder agent works inside the VM. Its instructions say what is outside its reach: merges, jobs
-  on the main branch, deploys and writes to the cluster. It asks the ops agent with the prefix
-  `OPS:` to its coordinator, or it asks the person who started it.
-- The ops agent is an Orca bot on the Mac, one for each company. `ops.bot` in the definition names
-  it. Its instructions are the `SOUL.md` in `~/.orca/bots/<slug>/`.
-- The ops agent judges each request: read, routine or reserved. For a reserved action it writes a
-  plan, and only the developer approves, in the chat of the bot.
-- The hard limit of the bot is its credentials. The `ops` step sets `GLAB_CONFIG_DIR` and
-  `KUBECONFIG` in `.claude/settings.json` of the bot folder: a `glab` login of its own and a
-  read-only kubeconfig. The step writes no secret. The admin does the login with the command that
-  the step prints.
+An agent is a colleague like any other. A limit protects it where the limit is cheap. Only two acts
+are manual for the developer: the merge to a main branch and the deploy to production.
+
+- A coder agent works inside the VM, on the application repositories: code, tests, branches and
+  merge requests. Its token cannot run or retry a CI job, and it cannot reach the infrastructure
+  repositories. Its instructions say what is outside its reach.
+- A coder agent asks the ops agent for a retry of a job and for any change in an infrastructure
+  repository. It asks with the prefix `OPS:` to its coordinator, or it asks the person who started
+  it.
+- Inside the VM an agent needs no approval. The provision step adds the code root of the data disk
+  to `permissions.additionalDirectories` in `~/.claude/settings.json` of the VM. A file tool then
+  reads a checkout of another repository of the company without a prompt. The step keeps every
+  other key of that file.
+- The ops agent works on another layer: CI and infrastructure. It is an Orca bot on the Mac, one
+  for each company. Its instructions are the `SOUL.md` in `~/.orca/bots/<slug>/`.
+- Think of the ops agent as a junior developer next to a senior one. It judges each request: read,
+  routine or reserved. It does a routine thing by itself: it runs or retries a job of a pipeline
+  that is not on a main branch, and it authors a change in one of its repositories on a new branch
+  with a merge request. For a reserved action it writes a plan, and only the developer approves,
+  in the chat of the bot.
+- The hard limit of each agent is its credentials. The token of the ops agent can read everything
+  of the forge group, run and retry jobs, push branches and open merge requests. It cannot merge.
+  The `ops` step sets `GLAB_CONFIG_DIR` and `KUBECONFIG` in `.claude/settings.json` of the bot
+  folder: a `glab` login of its own and a read-only kubeconfig. The step writes no secret. The
+  admin does the login with the command that the step prints.
 - The `ops` step keeps a `SOUL.md` that Recinto did not write, unless you set `FORCE=1`.
+
+The keys of the `ops` section of a definition:
+
+| Key | Meaning |
+|---|---|
+| `ops.bot` | The name of the Orca bot that is the ops agent. Without it, the `ops` step stops |
+| `ops.kubeconfig` | The read-only kubeconfig on the Mac. Without it, `KUBECONFIG` points at `ops/<id>/kubeconfig` in the installed copy |
+| `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the `SOUL.md`. Without it, the `SOUL.md` says "none yet" |
 
 ## recinto-orca-sync
 
@@ -129,6 +151,7 @@ This is a first version. It is tested on one environment only.
 | `repos` | Written from the recipe. Not yet run |
 | `ops` | Tested with temporary folders only. Not yet run on a real bot folder |
 | `provision`: the coder instructions | Written. Not yet run in a VM |
+| `provision`: the code root as a working directory | Tested with a sample settings file only. Not yet run in a VM |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single
 `recinto` command with `up` and `down`.
