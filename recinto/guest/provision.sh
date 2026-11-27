@@ -1,7 +1,7 @@
 #!/bin/bash
-# Runs inside the environment. Installs the toolchains, the agent CLI, the credential wiring and the
-# services. It reads ~/.config/recinto/environment.env, which the bootstrap writes from the company
-# definition. No secrets. Safe to run again.
+# Runs inside the environment. Installs the toolchains, the agent CLI, the agent policy, the MCP
+# servers, the credential wiring and the services. It reads ~/.config/recinto/environment.env, which
+# the bootstrap writes from the company definition. No secrets. Safe to run again.
 set -euo pipefail
 . "$HOME/.config/recinto/environment.env"
 GUEST="$HOME/.local/share/recinto/guest"
@@ -71,10 +71,9 @@ if ! jq -e --arg d "$D/code" '.permissions.additionalDirectories // [] | any(. =
   NEW=$(jq --arg d "$D/code" '.permissions.additionalDirectories += [$d]' "$CS" 2>/dev/null) || NEW=""
   [ -z "$NEW" ] || printf '%s\n' "$NEW" > "$CS"
 fi
-# Coder instructions. Recinto owns this file in an environment, so each run replaces it.
-install -m 644 "$GUEST/coder-agent.md" ~/.claude/CLAUDE.md
-# MCP servers: only the servers in this file load. The admin owns it, so an existing file stays.
-[ -f /etc/claude-code/managed-mcp.json ] || echo '{"mcpServers":{}}' | sudo tee /etc/claude-code/managed-mcp.json >/dev/null
+# MCP servers: only the servers in the managed file load. The servers come from the definition.
+# Without a server in the definition, the admin owns the file, so an existing file stays.
+MCP_STATE=$("$GUEST/mcp-servers.sh")
 
 # Git and the forge CLI use the company token from one file. The admin places that file.
 mkdir -p ~/.config/recinto/credentials && chmod 700 ~/.config/recinto ~/.config/recinto/credentials
@@ -125,6 +124,6 @@ echo "node $(node --version) | go $(go version | cut -d' ' -f3) | python $(pytho
 echo "data disk: $D"
 echo "memory: $(free -m | awk '/^Mem:/ { print $2 }') MiB, swap: $(free -m | awk '/^Swap:/ { print $2 }') MiB"
 echo "git token placed: $([ -s ~/.config/recinto/credentials/git-token ] && echo yes || echo no) | kubeconfig placed: $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo yes || echo no) | crisol templates placed: $([ -d ~/.claude/skills/crisol-bootstrap/templates/crisol-feat ] && echo yes || echo no)"
-echo "coder instructions: $(cmp -s "$GUEST/coder-agent.md" ~/.claude/CLAUDE.md && echo placed || echo missing)"
 echo "code root: $(jq -e --arg d "$D/code" '.permissions.additionalDirectories // [] | any(. == $d)' "$CS" >/dev/null 2>&1 && echo "$D/code is a working directory of every Claude Code session" || echo "NOT added. $CS is not a JSON object with a list of directories")"
 echo "policy: $(jq -c . "$POLICY")"
+echo "$MCP_STATE"

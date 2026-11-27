@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copies bin/, guest/ and ops/ of this folder into the installed copy that the Mac runs. The folder
-# ops/ goes to ops-templates/, because ops/ in the installed copy holds credentials.
+# ops/ goes to ops-templates/, because ops/ in the installed copy holds credentials. It never
+# touches the files of the developer: companies/, environments/, ops/ and developer.md.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,4 +45,4 @@ for pair in bin:bin guest:guest ops:ops-templates; do
     [ -e "$SRC/$from/$name" ] || echo "extra    $dir/$name (not in the repository, left in place)"
   done
 done
-echo "Not touched: companies/, environments/ and ops/"
+echo "Not touched: companies/, environments/, ops/ and developer.md"

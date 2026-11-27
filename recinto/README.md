@@ -15,7 +15,7 @@ later phase replaces. The full plan is `docs/review/recinto.md` on the branch
 | `bin/recinto-bootstrap` | Builds and maintains the environment of one company. Runs on the Mac |
 | `bin/recinto-orca-sync` | Brings the Orca server of every running environment to the desktop version. Runs on the Mac |
 | `guest/*.sh` | Scripts that the provision step copies into the VM. They run inside the VM |
-| `guest/coder-agent.md` | The instructions of a coder agent. The provision step installs them in the VM as `~/.claude/CLAUDE.md` |
+| `guest/coder-agent.md` | The generic instructions of a coder agent. The provision step builds `~/.claude/CLAUDE.md` in the VM from them and from two optional layers |
 | `ops/SOUL.md.tmpl` | The template of the instructions of an ops agent. The `ops` step renders it for one company |
 | `examples/company.yaml` | A neutral example of a company definition |
 | `install.sh` | Copies `bin/`, `guest/` and `ops/` into the installed copy |
@@ -24,7 +24,10 @@ The scripts in `guest/`:
 
 | Script | What it does |
 |---|---|
-| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the coder instructions, the credential wiring and the Orca service. It makes the code root a working directory of every Claude Code session |
+| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the MCP servers, the credential wiring and the Orca service. It makes the code root a working directory of every Claude Code session |
+| `mcp-servers.sh` | Writes the MCP servers of the definition to `/etc/claude-code/managed-mcp.json`. `provision.sh` runs it. `mcp-servers.sh render` prints the JSON and changes nothing |
+| `mcp-headers.sh` | Prints the `Authorization` header for one credential. Claude Code runs it at each connection to an MCP server |
+| `mcp-check.sh` | Prints the state of each MCP server. The `check` step runs it |
 | `orca-server.sh` | Installs or runs the Orca server: `version`, `install <version>`, `run` |
 | `clone-repos.sh` | Clones the repositories of the definition to the data disk |
 | `trust-repos.sh` | Marks each main checkout as trusted for Claude Code and rejects the MCP servers of the repositories |
@@ -41,8 +44,9 @@ recinto/install.sh
 
 The script copies `bin/` and `guest/` into `${RECINTO_HOME:-$HOME/.config/recinto}`, and `ops/`
 into `ops-templates/` there. It prints one line for each file: `new`, `updated` or `same`. It does
-not touch `companies/`, `environments/` or `ops/` in that folder. It does not delete files. A file that is in the installed copy but not in this
-repository shows as `extra`. You can run the script again at any time.
+not touch `companies/`, `environments/`, `ops/` or `developer.md` in that folder. It does not
+delete files. A file that is in the installed copy but not in this repository shows as `extra`.
+You can run the script again at any time.
 
 The installed copy has this layout:
 
@@ -52,6 +56,8 @@ The installed copy has this layout:
 | `ops-templates/` | The template of the ops agent instructions | `install.sh` |
 | `companies/<id>.yaml` | One definition for each company | You |
 | `environments/<id>/` | Optional `place-*.sh` scripts of a company, which the admin step lists | You |
+| `environments/<id>/coder.md` | Optional. The company layer of the coder instructions | You |
+| `developer.md` | Optional. The personal layer of the coder instructions, for every company | You |
 | `ops/<id>/glab/` | The `glab` login of the ops agent of a company. Mode 700 | The `ops` step creates the folder. The admin does the login |
 
 The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`. The `ops` step needs
@@ -63,6 +69,7 @@ only `yq` and `jq`, and `glab` for the login check.
    match the `id` in the file.
 2. Set the values. Each environment on the Mac needs its own `ssh_port` and `orca_server_port`.
 3. Do not put secrets in the file. A credential entry is a name, a scope and a renewal note.
+4. List the MCP servers of the company in the `mcp` key. See [MCP servers](#mcp-servers).
 
 ## recinto-bootstrap
 
@@ -75,11 +82,11 @@ safe to run again. For a first build, run the steps in this order:
 
 | # | Step | What it does |
 |---|---|---|
-| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories. It changes nothing. This is the default step |
+| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, and one line for each MCP server. It changes nothing. This is the default step |
 | 2 | `vm` | Creates the data disk and the VM, and starts the VM. The VM has no mount of the Mac and no SSH agent forwarding. On a VM that exists, it applies the CPU count and the memory size of the definition |
-| 3 | `provision` | Copies the values of the definition and the guest scripts into the VM. Then it runs `provision.sh` there |
+| 3 | `provision` | Copies the values of the definition, the guest scripts and the coder instructions into the VM. Then it runs `provision.sh` there, which also writes the MCP servers of the definition |
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
-| 5 | `admin` | Prints the steps that the admin does by hand: place the credentials and the env files, sign in the agents. It changes nothing |
+| 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It changes nothing |
 | 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5 |
 | 7 | `ops` | Sets up the ops agent of the company, which is an Orca bot on the Mac. It writes the `SOUL.md` of the bot from the template and points the bot folder at the ops login and the read-only kubeconfig. It needs no VM |
 | 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
@@ -130,6 +137,76 @@ The keys of the `ops` section of a definition:
 | `ops.kubeconfig` | The read-only kubeconfig on the Mac. Without it, `KUBECONFIG` points at `ops/<id>/kubeconfig` in the installed copy |
 | `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the `SOUL.md`. Without it, the `SOUL.md` says "none yet" |
 
+## MCP servers
+
+The agents inside an environment get the MCP servers of the company, for example the company
+memory and the task board, from the `mcp` key of the definition:
+
+```yaml
+mcp:
+  - {name: company-memory, url: "https://memory.example.com/mcp", credential: memory-token}
+  - {name: task-board,     url: "https://board.example.com/mcp",  credential: board-token}
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | The name of the server in Claude Code. Letters, digits, `-` and `_`. Each name is in the list once |
+| `url` | The address of the server. It must start with `https://`. It takes a host, a port and a path, and no user and no query, because those parts can hold a secret |
+| `credential` | The name of the token file of the server, in `~/.config/recinto/credentials/` inside the environment. That folder also holds the git token. Letters, digits, `-`, `_` and `.` |
+
+No token is in the definition, in this repository or in a file that every user can read:
+
+- The `provision` step writes `/etc/claude-code/managed-mcp.json` in the VM, mode 644, owner root.
+  When this file exists, Claude Code loads only its servers. The servers of a project, of a user
+  and of a plugin do not load.
+- Each entry of the file is `{"type":"http","url":"<url>","headersHelper":"<path of mcp-headers.sh> <credential>"}`.
+  It holds a command, not a token.
+- Claude Code runs `mcp-headers.sh <credential>` at each connection. The helper reads the token
+  file, removes the whitespace around the token and a leading `Bearer `, and prints
+  `{"Authorization":"Bearer <token>"}`. When the file is missing or empty, it prints one line to
+  stderr and exits with status 1. It prints the token nowhere else.
+- The admin places each token file with mode 600. The `admin` step prints one command for each
+  server: copy the token to the clipboard, then run the command. It writes the clipboard into the
+  token file inside the environment and clears the clipboard. The step reads and prints no token.
+- A new token needs no `provision` run: place the file again. The next connection uses it.
+
+On each run, the `provision` step makes the managed file equal to the list of the definition.
+When the content changes, it keeps the old file as `managed-mcp.json.bak`. It sets the mode and
+the owner on each run. It prints one line with the names of the servers. When the
+definition has no `mcp` key, or an empty list, the step writes an empty file only when none
+exists, and never changes a file that exists. To remove the last server, remove the `mcp` key and
+then edit or delete the file in the VM. The step never changes a `managed-settings.json` that
+exists.
+
+The `check` step prints one line for each server of the definition:
+
+```
+mcp          company-memory: token present (memory-token), managed file yes, initialize HTTP 200
+```
+
+- `token` says whether the token file is present and not empty.
+- `managed file` says whether the managed file of the VM has the server with the same URL. When it
+  says no, run the `provision` step.
+- `initialize` is the HTTP status code that the server gives to an MCP `initialize` request. The
+  request goes from inside the VM, with the header of the helper and a timeout of 8 seconds.
+  `HTTP 000` means that no answer came. `not sent` means that the token is missing. The step
+  prints the status code only, never the header or the token.
+
+## Coder instructions in layers
+
+The `provision` step builds `~/.claude/CLAUDE.md` in the VM from up to three parts, in this order.
+It replaces the file on each run.
+
+| Part | Source on the Mac | Comment line before the part |
+|---|---|---|
+| Generic | `guest/coder-agent.md` in the installed copy | `<!-- recinto: generic -->` |
+| Company layer, optional | `environments/<id>/coder.md` | `<!-- recinto: company -->` |
+| Personal layer, optional | `developer.md` | `<!-- recinto: developer -->` |
+
+The step prints one line that says which layers it found. You write the two optional files.
+`install.sh` never touches them. A later part can add to an earlier part. Do not put a secret in a
+layer: the file is plain text inside the VM.
+
 ## recinto-orca-sync
 
 ```sh
@@ -152,12 +229,14 @@ This is a first version. It is tested on one environment only.
 | `start` | Tested on one environment |
 | `vm`: the size change of a VM that exists | Tested on one environment |
 | `orca`: the update of a paired server | Tested on one environment |
-| `vm`: the creation of a new VM | Written from the recipe. Not yet run |
-| `orca`: the first pairing | Written from the recipe. Not yet run |
-| `repos` | Written from the recipe. Not yet run |
-| `ops` | Tested with temporary folders only. Not yet run on a real bot folder |
-| `provision`: the coder instructions | Written. Not yet run in a VM |
+| `ops` | Ran on a real setup on 2026-11-27. The ops agent wrote an infrastructure merge request, refused a promotion request, and took a reserved read through a plan and an approval |
+| `provision`: the generic coder instructions | Ran on a real setup on 2026-11-27. A coder asked for a job retry and got it |
+| `vm`: the creation of a new VM | Written from the recipe. Not yet run as a command |
+| `orca`: the first pairing | Written from the recipe. Not yet run as a command |
+| `repos` on a new VM | Written from the recipe. Not yet run as a command |
 | `provision`: the code root as a working directory | Tested with a sample settings file only. Not yet run in a VM |
+| `provision`: the MCP servers and the layers of the coder instructions | Tested with temporary folders and a stand-in for the VM only. Not yet run in a VM |
+| `admin` and `check`: the lines of the MCP servers | Tested with a stand-in for the VM and a local test server only. Not yet run against a real MCP server |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single
 `recinto` command with `up` and `down`.
