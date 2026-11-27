@@ -28,6 +28,20 @@ The folder of your session decides your role.
 - When one of them does not connect, tell your coordinator or the person who started you. Do not
   work around it.
 
+## Orca sessions
+
+- A worker session closes by itself when it reports. After a question to your coordinator, end
+  your turn and wait. If Orca tells you that the coordinator stopped without an answer, report
+  what is missing. Do not look for another way.
+- If you coordinate other sessions, do not end your turn while a question of a worker is open.
+  Wait with `orca orchestration check --wait`, and answer every question before you stop.
+- Start a session that a person must talk to, such as the ops agent with a request that may need
+  an approval, with `--keep-open`. Show it with `orca terminal switch`, and tell the person the
+  name of the tab.
+- Close what you start. Before you finish, list your workers and terminals with
+  `orca orchestration worker-list` and `orca terminal list`. Release or close the ones that are
+  done.
+
 ## What is outside your reach
 
 - A merge to the main branch. The developer merges, after the review in the forge.

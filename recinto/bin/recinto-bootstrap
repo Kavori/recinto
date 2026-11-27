@@ -12,8 +12,9 @@ usage() {
 Usage: recinto-bootstrap <company> [step]
 
 Steps, in the order of a first build:
-  check      Show the state of the environment, with the lines of the ops agent and one line
-             for each MCP server of the definition. Changes nothing. This is the default.
+  check      Show the state of the environment, with the open terminals on its Orca server, the
+             lines of the ops agent and one line for each MCP server of the definition. Changes
+             nothing. This is the default.
   vm         Create the data disk and the VM, and start the VM.
              On an existing VM, apply the CPU count and the memory size of the definition.
   provision  Copy the definition, the guest scripts, the instructions and the optional settings
@@ -27,7 +28,8 @@ Steps, in the order of a first build:
   ops        Set up the ops agent of the company, which is a Claude Code session in the folder
              ops of the data disk. Write its role file from the template and the optional
              company layer, point the folder at the ops login and the read-only kubeconfig, and
-             add the folder to the Orca server. Print the commands for the logins.
+             add the folder to the Orca server. Print the commands for the logins, and the
+             commands that a coordinator uses for the ops session.
   start      Start the VM, bring the Orca server to the desktop version and wait for it.
 EOF
 }
@@ -57,6 +59,11 @@ desktop_version() {
 }
 environment_id() { orca environment list --json | jq -r --arg n "$CO" '.result | (.environments // .)[] | select(.name == $n) | .id'; }
 open_terminals() { orca terminal list --environment "$CO" --json 2>/dev/null | jq -r '.result.totalCount // 0' 2>/dev/null || echo 0; }
+# Print the titles of the open terminals on one line, without the control characters of a title.
+terminal_titles() {
+  orca terminal list --environment "$CO" --json 2>/dev/null \
+    | jq -r '[(.result.terminals // [])[] | (.title // .handle // "no title") | gsub("[[:cntrl:]]+"; " ")] | join(", ")' 2>/dev/null || true
+}
 wait_for_server() {
   for _ in $(seq 30); do orca worktree list --environment "$CO" >/dev/null 2>&1 && return 0; sleep 2; done
   return 1
@@ -152,7 +159,7 @@ check_settings_layers() {
 }
 
 step_check() {
-  local status mcp
+  local status mcp terminals
   status=$(vm_status)
   echo "definition   $DEF"
   echo "vm           ${status:-absent}"
@@ -176,6 +183,13 @@ step_check() {
     echo "containers   $(docker ps --format "{{.Names}}" 2>/dev/null | tr "\n" " ")"
   '
   echo "orca projects $(orca project list --environment "$CO" 2>/dev/null | grep -c . || true)"
+  # The open terminals on the Orca server. A worker that was kept open stays in this list.
+  terminals=$(open_terminals)
+  if [ "$terminals" = 0 ]; then
+    echo "terminals    none"
+  else
+    echo "terminals    $terminals open: $(terminal_titles)"
+  fi
   # The ops agent: its folder, its role file, its login and the reserved kubeconfig.
   guest "if [ -x $GUEST_DIR/ops-agent.sh ]; then $GUEST_DIR/ops-agent.sh status $(printf '%q ' "$(y .forge.kind)" "$(y .forge.host)"); else echo 'ops folder   no ops script in the environment. Run the ops step'; fi"
   # The check script gets the servers of the definition on stdin. It prints a status code only.
@@ -368,6 +382,7 @@ step_ops() {
     orca repo add --path "$ops" --kind folder --environment "$CO" >/dev/null
     echo "orca project added ($ops, kind folder)"
   fi
+  echo "orca selector path:$ops"
   echo "repositories ${repos:-none yet (the definition lists no ops.repositories)}"
   echo "company layer $([ -f "$OPS_COMPANY_LAYER" ] && echo found || echo absent) ($OPS_COMPANY_LAYER)"
   [ -z "$(y .ops.bot)" ] || echo "ops.bot      not used any more. The ops agent is a session in the ops folder. The owner of the bot can delete it in Orca. Remove the key from $DEF"
@@ -390,8 +405,27 @@ step_ops() {
   echo
   echo "Reserved cluster credential, for one approved plan only. To place a short-lived kubeconfig, run:"
   echo "  limactl shell --workdir / $CO bash -lc 'umask 077; cat > $ops/login/kubeconfig-exec && chmod 600 $ops/login/kubeconfig-exec' < <path of the kubeconfig file>"
-  echo "To remove it when the plan is done, run:"
+  echo "The ops agent cannot remove it. To remove it when the plan is done, run:"
   echo "  limactl shell --workdir / $CO rm -f $ops/login/kubeconfig-exec"
+
+  # A worker without --keep-open closes when it reports and has no tab, so nobody can approve there.
+  cat <<EOF
+
+The ops session, for a coordinator on the Mac. Start the ops agent in the ops folder, as a session
+that stays open after it reports:
+  orca orchestration worker-start --on $CO --keep-open --worktree path:$ops --agent claude --spec "<the request>"
+Show its terminal as a tab when a person is needed, and tell the person the name of the tab:
+  orca terminal switch --terminal <handle> --environment $CO
+Send a later request to the same session:
+  orca orchestration send --to dispatch:<dispatch id> --subject "<topic>" --body "<the request>"
+Release the session when it is done:
+  orca orchestration worker-release --dispatch <dispatch id> --environment $CO
+To find the dispatch id and the handle, run:
+  orca orchestration worker-list --on $CO
+  orca terminal list --environment $CO
+The developer can also open a terminal in the ops project in Orca and run claude there.
+To continue a closed session there, run: claude --resume <session id>
+EOF
 }
 
 step_start() {
