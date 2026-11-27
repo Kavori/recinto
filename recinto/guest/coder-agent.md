@@ -20,6 +20,7 @@ The folder of your session decides your role.
 - Code, tests, containers, branch pushes and merge requests.
 - Read CI: pipelines, jobs and job logs, with `glab`.
 - Read the cluster with the read-only identity.
+- Node versions come from `nvm`. In a repository with a `.nvmrc`, run `nvm use` first.
 
 ## MCP servers of the company
 

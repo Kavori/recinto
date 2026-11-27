@@ -19,11 +19,14 @@ Steps, in the order of a first build:
              On an existing VM, apply the CPU count and the memory size of the definition.
   provision  Copy the definition, the guest scripts, the instructions and the optional settings
              layers into the VM, then install the toolchains, the user settings of Claude
-             Code, the MCP servers of the definition and the services.
+             Code, the MCP servers of the definition, the session variables and the services.
   orca       Install the Orca server of the desktop version, start it and pair it.
              FORCE=1 restarts the server while agent terminals are open.
   admin      Print the steps that the admin does by hand: credentials, MCP tokens, env files,
              sign-in.
+  restart    Restart the Orca server of the environment, so that the sessions that it starts
+             read ~/.profile again: the git token and the session variables. It stops when
+             agent terminals are open. FORCE=1 restarts anyway.
   repos      Clone the repositories, mark them as trusted and add them to the Orca server.
   ops        Set up the ops agent of the company, which is a Claude Code session in the folder
              ops of the data disk. Write its role file from the template and the optional
@@ -69,24 +72,65 @@ wait_for_server() {
   return 1
 }
 
+# Print the Node versions of the definition on one line. The key is one version or a list.
+node_versions() {
+  local v out="" re='^[0-9]+(\.[0-9]+){0,2}$'
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    [[ "$v" =~ $re ]] || die "environment.toolchains.node: each version is a major version such as 22, or a full version such as 22.11.0"
+    out="${out:+$out }$v"
+  done < <(yq -r '[.environment.toolchains.node // []] | flatten | .[]' "$DEF")
+  printf '%s\n' "$out"
+}
+
+# Print the session variables of the definition, one NAME=value on each line.
+session_env() {
+  local out line name value n=0
+  local secret_re='TOKEN|SECRET|PASSWORD|_KEY$' value_re='^(~/)?[A-Za-z0-9 ._/@=:+-]*$'
+  [ "$(yq -r '(.environment.session_env // {}) | tag' "$DEF")" = '!!map' ] || die "environment.session_env must be a map of names to values"
+  [ "$(yq -r '[(.environment.session_env // {})[] | select(tag == "!!map" or tag == "!!seq" or tag == "!!null")] | length' "$DEF")" = 0 ] \
+    || die "environment.session_env: each value must be text or a number"
+  [ "$(yq -r '[(.environment.session_env // {}) | keys | .[] | select(tag != "!!str" or (test("^[A-Z][A-Z0-9_]*$") | not))] | length' "$DEF")" = 0 ] \
+    || die "environment.session_env: a name has capital letters, digits and _ only, and starts with a letter"
+  out=$(yq -r '(.environment.session_env // {}) | to_entries[] | [.key, .value] | join("=")' "$DEF")
+  [ -n "$out" ] || return 0
+  # A message gives the name and never the value: a value can be a secret that is there by mistake.
+  while IFS= read -r line; do
+    n=$((n+1))
+    name="${line%%=*}"; value="${line#*=}"
+    if [[ "$name" =~ $secret_re ]]; then die "environment.session_env: the name $name looks like a secret. A secret is a credential file that the admin places, never a value of the definition"; fi
+    [[ "$value" =~ $value_re ]] || die "environment.session_env: the value of $name has a character that is not allowed"
+  done <<<"$out"
+  # A value with a line break gives more lines than names.
+  [ "$n" = "$(yq -r '(.environment.session_env // {}) | length' "$DEF")" ] || die "environment.session_env: a value has a line break"
+  printf '%s\n' "$out"
+}
+
 # Print the environment file that the guest scripts read. Bash inside the VM sources the file, so
 # a value with a character outside the safe set stops the run.
 environment_file() {
-  local out
+  local out node yarn awscli
+  local yarn_re='^1\.[0-9]+\.[0-9]+$' awscli_re='^(true|2\.[0-9]+\.[0-9]+)$'
+  node=$(node_versions) || exit 1
+  yarn=$(y .environment.toolchains.yarn); awscli=$(y .environment.toolchains.awscli)
+  [ -z "$yarn" ] || [[ "$yarn" =~ $yarn_re ]] || die "environment.toolchains.yarn must be a version of yarn 1, such as 1.22.22"
+  [ -z "$awscli" ] || [[ "$awscli" =~ $awscli_re ]] || die "environment.toolchains.awscli must be true or a version of the AWS CLI 2, such as 2.22.0"
   out=$(cat <<EOF
 RECINTO_COMPANY="$(y .id)"
 RECINTO_FORGE_KIND="$(y .forge.kind)"
 RECINTO_FORGE_HOST="$(y .forge.host)"
 RECINTO_FORGE_GROUP="$(y .forge.group)"
 RECINTO_ORCA_PORT="$(y .environment.orca_server_port)"
-RECINTO_NODE="$(y .environment.toolchains.node)"
+RECINTO_NODE="$node"
 RECINTO_GO="$(y .environment.toolchains.go)"
 RECINTO_PNPM="$(y .environment.toolchains.pnpm)"
+RECINTO_YARN="$yarn"
 RECINTO_BUN="$(y .environment.toolchains.bun)"
 RECINTO_APT="$(ylist .environment.toolchains.apt)"
 RECINTO_PIPX="$(ylist .environment.toolchains.pipx)"
 RECINTO_PYTHON_EXTRA="$(ylist .environment.toolchains.python_extra)"
 RECINTO_KUBECTL="$(y .environment.toolchains.kubectl)"
+RECINTO_AWSCLI="$awscli"
 RECINTO_SWAP_GIB="$(y .environment.swap | sed 's/GiB$//')"
 RECINTO_REPOS="$(yq -r '(.repositories // {}) | keys | join(" ")' "$DEF")"
 EOF
@@ -179,6 +223,11 @@ step_check() {
     echo "repositories $c of $n cloned"
     t=0; for r in $RECINTO_REPOS; do [ "$(jq -r --arg p "$D/code/$r" ".projects[\$p].hasTrustDialogAccepted // false" ~/.claude.json 2>/dev/null)" = true ] && t=$((t+1)); done
     echo "trusted      $t of $n"
+    if [ -d ~/.nvm/versions/node ]; then
+      echo "node         $(node --version 2>/dev/null || echo none) is the default, installed with nvm: $(ls ~/.nvm/versions/node | sort -V | xargs) (definition: ${RECINTO_NODE:-none})"
+    else
+      echo "node         $(node --version 2>/dev/null || echo none) from apt, no nvm (definition: ${RECINTO_NODE:-none})"
+    fi
     echo "go           $(go version 2>/dev/null | cut -d" " -f3) (definition: ${RECINTO_GO:-none})"
     echo "containers   $(docker ps --format "{{.Names}}" 2>/dev/null | tr "\n" " ")"
   '
@@ -229,11 +278,15 @@ step_vm() {
 
 step_provision() {
   need_running
-  local mcp instructions part file
+  local mcp instructions envfile session part file
   mcp=$(mcp_entries)
   instructions=$(coder_instructions)
+  # Every value of the definition is checked before the first write, so a wrong value changes nothing.
+  envfile=$(environment_file)
+  session=$(session_env)
   check_settings_layers
-  environment_file | guest 'mkdir -p ~/.config/recinto && cat > ~/.config/recinto/environment.env'
+  printf '%s\n' "$envfile" | guest 'mkdir -p ~/.config/recinto && cat > ~/.config/recinto/environment.env'
+  printf '%s\n' "$session" | guest 'cat > ~/.config/recinto/session-env'
   yq -r '(.stacks // [])[] | [.repository, .start] | @tsv' "$DEF" | guest 'cat > ~/.config/recinto/stacks'
   printf '%s\n' "$mcp" | guest 'cat > ~/.config/recinto/mcp'
   COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$RECINTO_HOME/guest" . \
@@ -281,8 +334,20 @@ step_orca() {
   echo "orca server $(guest "$GUEST_DIR/orca-server.sh version"), desktop $want, reachable yes"
 }
 
+# The Orca server reads ~/.profile once, when it starts. A restart closes the terminals of its sessions.
+step_restart() {
+  need_running
+  local open
+  open=$(open_terminals)
+  [ "$open" = 0 ] || [ "${FORCE:-0}" = 1 ] || die "$open terminals are open: $(terminal_titles). A restart closes them. Close them, or run again with FORCE=1."
+  guest 'systemctl --user restart recinto-orca.service'
+  wait_for_server || die "the Orca server does not answer"
+  echo "orca server restarted, reachable yes. A new session gets the values that ~/.profile has now"
+}
+
 step_admin() {
-  local kind mcp mcp_lines name cred
+  local kind mcp mcp_lines name cred other other_lines label
+  local cred_re='^[A-Za-z0-9][A-Za-z0-9._-]*$'
   kind=$(y .forge.kind)
   mcp=$(mcp_entries)
   mcp_lines="   none (the definition names no MCP server)"
@@ -293,14 +358,26 @@ step_admin() {
     done <<<"$mcp"
     mcp_lines="${mcp_lines%$'\n'}"$'\n'"   Then run: recinto-bootstrap $CO check"
   fi
+  # The other credentials are files, such as a kubeconfig. The command copies a file of the Mac.
+  other=$(yq -r '[(.mcp // [])[].credential] as $m | (.credentials // {}) | to_entries[] | select(.key != "git-token" and ([.key] - $m | length > 0)) | .key + "\t(" + (.value.scope // "") + (if .value.renew then "; renew: " + .value.renew else "" end) + ")"' "$DEF")
+  other_lines="   none (the definition names no other credential)"
+  if [ -n "$other" ]; then
+    other_lines=""
+    while IFS=$'\t' read -r name label; do
+      [[ "$name" =~ $cred_re ]] || die "credentials: a name is empty or has a character that is not allowed"
+      other_lines="$other_lines   $name $label:"$'\n'"   limactl shell --workdir / $CO bash -lc 'umask 077; cat > ~/.config/recinto/credentials/$name && chmod 600 ~/.config/recinto/credentials/$name' < <path of the file on the Mac>"$'\n'
+    done <<<"$other"
+    other_lines="${other_lines%$'\n'}"
+  fi
   cat <<EOF
 Steps for the admin. Run them on the Mac. They print no secret.
 
 1. Place the forge token ($kind, scope: $(y '.credentials["git-token"].scope')):
    limactl shell --workdir / $CO bash -lc 'umask 077; cat > ~/.config/recinto/credentials/git-token' < <path of the token file>
 
-2. Place the other credentials that the definition names:
-$(yq -r '[(.mcp // [])[].credential] as $m | (.credentials // {}) | to_entries[] | select(.key != "git-token" and ([.key] - $m | length > 0)) | "   " + .key + " (" + (.value.scope // "") + ")" + (if .value.renew then ", renew: " + .value.renew else "" end)' "$DEF")
+2. Place the other credentials that the definition names. Each command copies one file of the
+   Mac into the environment, with mode 600:
+$other_lines
 
 3. Place the token of each MCP server. Copy the token to the clipboard first. Then run the
    command of the server. It writes the token file with mode 600 and clears the clipboard:
@@ -314,6 +391,11 @@ $(ls "$RECINTO_HOME/environments/$CO"/place-*.sh 2>/dev/null | sed 's/^/   bash 
    claude        (then /login)
 
 6. Then run: recinto-bootstrap $CO repos
+
+After you place or replace a credential: the Orca server of the environment reads ~/.profile once,
+when it starts. The sessions that it starts get a new git token, or a new session variable, only
+after a restart of that server. The restart stops when agent terminals are open. Run:
+   recinto-bootstrap $CO restart
 EOF
 }
 
@@ -370,7 +452,8 @@ step_ops() {
   else
     guest 'rm -f ~/.config/recinto/ops-agent/ops.md'
   fi
-  guest "$GUEST_DIR/ops-agent.sh setup $(printf '%q ' "$CO" "$kind" "$host" "$group" "${repos:-none yet}")"
+  # An empty value says that the ops agent has no repository of its own.
+  guest "$GUEST_DIR/ops-agent.sh setup $(printf '%q ' "$CO" "$kind" "$host" "$group" "$repos")"
   ops=$(guest "$GUEST_DIR/ops-agent.sh folder")
   [[ "$ops" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the environment gave no path for the ops folder"
 
@@ -441,6 +524,7 @@ case "$STEP" in
   provision) step_provision ;;
   orca) step_orca ;;
   admin) step_admin ;;
+  restart) step_restart ;;
   repos) step_repos ;;
   ops) step_ops ;;
   start) step_start ;;
