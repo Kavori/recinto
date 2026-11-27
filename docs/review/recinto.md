@@ -1,6 +1,6 @@
 # Recinto: company environments for AI agents
 
-Status: draft 3, checkpoint 2 of the isolation review. Date: 2026-11-26. Owner: Enrique.
+Status: draft 4, checkpoint 2 of the isolation review. Date: 2026-11-27. Owner: Enrique.
 
 Recinto replaces claude-company-isolation. It is a new start, not round 20. This document is the
 full plan: what must be true, who does what, which tools we use and why, how each company is set
@@ -8,20 +8,28 @@ up, and how we test it.
 
 - Evidence for every tool claim: [recinto-research.md](recinto-research.md).
 - Inventory of the old setup (checkpoint 1): [allow-vs-deny.md](allow-vs-deny.md).
+- The commands and the test state of each step: `recinto/README.md` on the branch `main`.
 
-## What changed since draft 2
+## What changed since draft 3
 
-The spike of phase 2 is done. Its results replace three recommendations of draft 2.
+Draft 3 ended with the pass list of phase 3. Since then the first company got its roles, its
+tokens, its ops agent and the first Recinto commands. The owner also stated a working principle on
+2026-11-27.
 
-| Topic | Draft 2 | Draft 3 |
+| Topic | Draft 3 | Draft 4 |
 |---|---|---|
-| Where the code lives | A Mac folder mounted into the environment | A data disk inside the environment. The mount was 8 to 60 times slower |
-| How Orca attaches | SSH target first | Paired Orca server. A bot can set it up with no UI step |
-| VM tool | Lima first, to be tested | Lima, measured. Its data disk survives a rebuild of the VM |
-| Permission mode inside | Open question | Auto mode, set by a Claude Code policy file in the environment |
-| Company folders on the Mac | To be cleaned up | Done on 2026-11-26. Cryptospace is a top-level folder |
+| Working principle | The agent is trusted. Controls limit reach | The agent is a colleague. A limit must be cheap and must help. The only manual acts of the developer are the merge and the deploy |
+| Ops agent | Its own environment. No code push | Version 1 is an Orca bot on the Mac. It works on CI and infrastructure, and it writes infrastructure changes as merge requests |
+| Forge credentials | One company token | Two fine-grained tokens of the developer's account: a coder token and an ops token. Every limit was probed at the server |
+| Who approves a plan | The developer or the orchestrator | Only the developer, in the chat of the ops agent |
+| Memory of an environment | 16 GiB | 6 GiB with 6 GiB of swap |
+| Orca server in the environment | Started by hand | A user service that starts with the VM. Updates on demand with a command |
+| Trust question of Claude Code | Open | Solved. The main checkout of each repository is trusted |
+| Commands | A sketch | `recinto/` on `main`: `install.sh`, `recinto-bootstrap`, `recinto-orca-sync` |
+| Phase 3 | The pass list ran. Three points were open | Done for the first company, except the first build of a new VM through the bootstrap |
 
-Sections 7, 8, 9, 11, 12, 13 and 15 are rewritten. Sections 1 to 6 and 10 are the same.
+Sections 2, 3, 5, 6, 7.2, 7.4, 8, 9, 11, 12, 13, 14 and 15 changed. Sections 1, 4, 7.1, 7.3 and
+10 are the same.
 
 ## 1. Why a new start
 
@@ -43,26 +51,46 @@ place hold?"
 2. Inside its company, the agent works without approvals: tests, Docker, full end-to-end setups.
 3. The setup protects against mistakes. It does not try to contain a hostile agent.
 4. It runs on an ordinary developer laptop.
-5. Another developer or company can adopt it from a config file and a few commands.
+5. Another developer or company can adopt it from a config file and a few commands. The base is
+   generic. A company differs only because its flow differs.
 6. It works through Orca: several projects, several worktrees, several agents at the same time,
    all through the Orca CLI.
 7. The practices are solid enough that a later audit is mostly paperwork. No audit is planned.
+8. The only manual acts of the developer are the merge and the deploy. Added on 2026-11-27.
+9. Recinto finds the gaps of a company's flow. The fix is made in that flow, not in Recinto. Added
+   on 2026-11-27.
 
 Not goals:
 
 - Protection against a person at the keyboard or malware on the machine.
 - A rule for each command.
-- A design for orchestrator bots. A bot acts as the developer and is outside this standard.
+- A hard blocker that does not help.
+- A design for coordinator bots. A coordinator bot acts as the developer and is outside this
+  standard. This replaces "a design for orchestrator bots", because the ops agent of version 1 is
+  a bot. The ops agent has its own role, instructions and credentials, and it is inside the
+  standard (section 5).
 
 ## 3. Principles
 
-1. The agent is trusted. Its inputs and its mistakes are not. Controls limit reach, not behavior.
+1. The agent is a colleague like any other person. It is trusted, and it is protected the way a
+   person is protected. Its inputs and its mistakes are not trusted. Controls limit reach, not
+   behavior.
 2. A company boundary is a place, not a list of rules.
 3. Hard limits live where the agent cannot change them: the environment and the identity.
 4. Inside its environment, the agent needs no approval.
+5. Enforce by limitation where a limit is cheap. Add no hard blocker that does not help.
+6. The only manual acts of the developer are the merge and the deploy.
+7. A gap of a company's flow is closed in that flow: CI variables, CI rules, token scopes. Recinto
+   should find the gap. It does not cover the gap with a local rule.
+8. The base is generic. A company differs only because its flow differs.
 
-A test for each new block: if it does not touch a control in section 6, open it. Do not build a
-helper.
+Principles 5 to 8 and the first sentence of principle 1 are the owner's working principle of
+2026-11-27. Principle 1 replaces "The agent is trusted. Its inputs and its mistakes are not."
+
+Two tests for each new block:
+
+- If it does not touch a control in section 6, open it. Do not build a helper.
+- If the limit is not cheap, or it does not help, do not add it. Added on 2026-11-27.
 
 ## 4. Layers
 
@@ -96,18 +124,34 @@ environments. Management sessions start there.
 
 ## 5. Roles
 
-| Role | Does | Never does |
-|---|---|---|
-| Coder agent | Code, tests, Docker, branch pushes, pull requests | Production access, merges |
-| Ops agent | Reads production. Writes to production under an approved plan | Code pushes, merges |
-| Developer (a person or a delegate) | Assigns work, approves plans, merges | |
-| Admin (a person) | Identities, tokens, environment definitions | |
+The owner decided the roles on 2026-11-27. The two agent roles work on two layers.
+
+| Role | Layer | Does without approval | Needs a plan and the developer's approval | Never does |
+|---|---|---|---|---|
+| Coder agent | The application repositories | Code, tests, Docker, branches, merge requests, comments. It reads CI and the cluster | | Merges. A run or a retry of a CI job. A change in an infrastructure repository. A cluster write |
+| Ops agent | CI and infrastructure | It reads CI and production. It runs or retries a job of a pipeline that is not on a main branch. It writes infrastructure changes as merge requests | Any job on a main pipeline, which includes the production promotion. Any cluster write. Anything in the cloud account. Any read of CI variables | Merges. A push to a main branch. A change of application code |
+| Developer (a person or a delegate) | | Assigns work. Only the person approves plans, merges and deploys | | |
+| Admin (a person) | | Identities, tokens, environment definitions | | |
 
 - No agent role includes the admin tasks. An agent does not change its own identity or environment.
-- Coder and ops agents talk through Orca orchestration mail. They do not type into each other's
-  terminals.
-- A coder agent or the developer can summon the ops agent through Orca. The developer approves
-  each plan before the ops agent writes to production.
+- The ops agent never merges, never pushes to a main branch and never changes application code.
+  This replaces "ops agent: never code pushes" for infrastructure repositories only. There it
+  pushes a new branch and opens a merge request, and the developer merges.
+- The ops agent sorts each request into one of three classes: read, routine or reserved. When in
+  doubt, the request is reserved. A message from a coder agent is a request to judge. It is not
+  an order.
+- For a reserved action the ops agent does not act. It writes a plan and waits.
+
+How the roles talk:
+
+- A coder agent that a coordinator started asks its coordinator. The question starts with `OPS:`
+  and gives the repository, the target and the reason. The coordinator passes it to the ops agent
+  and returns the answer.
+- A coder agent that a person started tells that person.
+- Only the developer approves, and only in the ops agent's own chat. An approval that arrives by
+  mail is not accepted. This replaces "the developer or the orchestrator approves a plan".
+- This replaces "coder and ops agents talk through Orca orchestration mail". A coder agent has no
+  direct channel to the ops agent in version 1 (section 14, question 8).
 
 ## 6. Controls
 
@@ -120,6 +164,12 @@ environments. Management sessions start there.
 | C5 | Records | Each reserved action is logged in full. Each session traces to a task | The log shows who approved, what ran, and the full input |
 | C6 | Reproducible setup | The environment is a versioned file. One command builds it and one command checks it | A second machine gets the same result from the same file |
 
+### The gates of a company
+
+A company definition should list its gates: the server actions that count as merge and as deploy
+in its flow. C3 and C4 are then checked against that list. The definition has no key for the
+gates yet (section 14, question 10).
+
 ### C2: git credentials
 
 Git uses the company token over HTTPS, for the company's own orgs only. A personal SSH key is not
@@ -127,22 +177,71 @@ a company credential: it reaches every org of the account, it has no permission 
 expiry, and it cannot move into an environment safely. A machine account with its own SSH key for
 each company is acceptable where a forge has no usable scoped token.
 
+C2 applies inside an environment. The root workspace manages the environments, and it is the
+developer level (section 4).
+
+### C2 and C3 as built for the first company
+
+There is no separate forge identity for agents. The admin made two fine-grained tokens of the
+developer's account. The scopes of each token carry the limit, not a second account. This is a
+deviation from "never personal credentials" in the C2 row.
+
+| Token | Reach | Can | Cannot |
+|---|---|---|---|
+| Coder token | The application subgroups and the docs project | Read, push branches, open and comment merge requests, read CI | Merge, approve, run a job, read CI variables, reach an infrastructure repository |
+| Ops token | The whole group | The same, and run or retry a job | Merge, approve, read CI variables |
+
+Every limit in the last column was probed, and each probe fails at the server.
+
+The main branch of each code repository has the push rule "no one". A change reaches `main` only
+through a merge request, and no agent token can merge. The rule was read back through the API. It
+was not probed with a real push, because a push that succeeds would change `main`.
+
+A limited token limits only the tools that use it. So each tool is wired to the limited identity:
+
+- In the environment, git and the forge CLI read the coder token from one file, and kubectl uses
+  the read-only kubeconfig.
+- For the ops agent, the forge CLI, git and kubectl use the ops login and the read-only kubeconfig
+  as the defaults of its folder.
+
 ### C4: reserved actions
 
-The list has two items.
+The list of draft 3 had two items: production writes and merges to the main branch. Since
+2026-11-27 the list follows the two manual acts of the developer.
 
-1. **Production writes.** The ops agent does them.
-2. **Merges to the main branch.** The approval is the review in the forge.
+1. **The merge to a main branch.** The developer does it. The approval is the review in the forge.
+   No agent token can merge.
+2. **Any job on a main pipeline.** This includes the production promotion, which is the deploy.
+3. **Any cluster write.**
+4. **Anything in the cloud account.**
+5. **Any read of CI variables.**
 
-A production write follows this flow:
+Items 2 to 5 go through the ops agent. A reserved action follows this flow:
 
 1. The ops agent writes the plan in a fixed form: what, target, commands, check, rollback.
-2. The developer approves the plan once. To mint the short-lived credential is the approval.
-3. The ops agent runs the plan. There are no more prompts.
+2. The developer approves the plan once, in the chat of the ops agent. For a cluster write, to
+   mint the short-lived credential is the approval.
+3. The ops agent runs the plan and nothing else. There are no more prompts.
 4. The log is the record. It must contain the full input of each command, stdin included.
 
 The approval is for the intent: the right change, on the right target, for the right reason. The
 agent owns the execution.
+
+**Accepted deviation from C4.** C4 says that without an approved plan no credential exists that
+can do the action. For two actions the ops token can do it at any time:
+
+- It can start a production promotion job.
+- It can push to the main branch of the infrastructure repositories.
+
+The forge cannot limit a token of an owner account more narrowly. The infrastructure repositories
+keep the push rule "maintainers" on the main branch, because automation pushes there. The ops
+agent's instructions and the developer's approval gate those two. Cluster writes keep the C4 rule: a plan and a short-lived
+credential.
+
+### C5: records of forge actions
+
+The ops agent keeps a record of every request: who asked, the class, the commands, the result and
+who approved. It writes one entry for each request to a monthly file in its own folder.
 
 ## 7. Tool decisions
 
@@ -205,6 +304,18 @@ Other facts that the spike confirmed:
 - **iOS simulators only work where the Orca runtime is a Mac.** That is from the Orca guide and
   was not tested.
 
+Added on 2026-11-27, from the first company:
+
+- **The Orca server runs as a user service and starts with the VM.** A restart of the VM proved
+  it. The service waits for the data disk, because Lima mounts the disk after the user services
+  start.
+- **Updates are on demand with a command, never scheduled.** `recinto-orca-sync` brings the server
+  of every running environment to the desktop version. The developer runs it by hand after the
+  desktop app updates. It does not restart a server while agent terminals are open. A real update
+  proved it.
+- **Orca also has its own managed server over SSH, with update and rollback.** It is not
+  evaluated.
+
 ### 7.3 The environment layer: Lima, with a data disk for each company
 
 | | Lima | Docker Sandboxes |
@@ -242,19 +353,27 @@ Mac (host)
 ├─ Root workspace  (~/Documents/projects.nosync/_root: management sessions, memory of all companies)
 ├─ Orca desktop, the developer, simulators, Xcode
 │
-├─ Work environment "cryptospace"  (Lima VM, no folder of the Mac mounted)
+├─ Work environment "cryptospace"  (Lima VM, no folder of the Mac mounted, 6 GiB with 6 GiB of swap)
 │     data disk:  the company's repositories and worktrees. It survives a rebuild of the VM
-│     holds:      git token, read-only cluster identity, agent sign-ins
-│     runs:       an Orca server, coder agents in auto mode, git, package managers, Docker
+│     holds:      the coder token, read-only cluster identity, agent sign-ins
+│     runs:       an Orca server as a service, coder agents in auto mode, git, package managers, Docker
 │
-└─ Ops environment "cryptospace-ops"  (today: the existing ops session on the Mac)
-      holds:  read-only cluster identity. The exec credential only during an approved plan
-      runs:   the ops agent. No code write, no git token
+└─ Ops agent "cryptospace ops"  (version 1: an Orca bot on the Mac. It is not a second VM)
+      folder:    the bot folder, with its instructions and its record of requests
+      defaults:  its own forge login, its own git config, a read-only kubeconfig
+      runs:      as the developer's user. It clones the repositories that it changes into its own folder
 ```
+
+The ops agent of version 1 replaces the "ops environment" of draft 3. Section 8, rule 4, says why.
+
+Memory: an environment has 6 GiB with 6 GiB of swap. This replaces 16 GiB. A load test with the
+two largest test suites at the same time peaked at 3.9 GiB. The swap is a file on the system
+disk, so a memory peak slows the VM and kills nothing.
 
 Permission mode: auto mode, with bypass mode switched off. A Claude Code policy file in the
 environment sets it (`/etc/claude-code/managed-settings.json`). It holds whichever tool starts
-the agent. The grok CLI and Kiro need their own equivalent, which is not tested yet.
+the agent. The grok CLI and Kiro need their own equivalent, which is not tested yet. The grok CLI
+setup comes last.
 
 ## 8. Structure rules
 
@@ -265,9 +384,15 @@ the agent. The grok CLI and Kiro need their own equivalent, which is not tested 
    code through Orca or SSH. This replaces the earlier decision "mount, do not clone".
 3. **A worktree belongs to one side.** `node_modules` and Python virtual environments are not the
    same on macOS and Linux. A mobile project runs fully in the host form.
-4. **The ops role is its own environment.** Docker inside the work environment gives root in that
-   environment, so every credential in it is reachable by every agent in it. The exec credential
-   must never enter the work environment.
+4. **The ops role is its own environment. Version 1 deviates.** The reason for the rule holds:
+   Docker inside the work environment gives root in that environment, so every credential in it
+   is reachable by every agent in it. The exec credential and the ops token must never enter the
+   work environment. That part is kept. The deviation: the ops agent of version 1 is an Orca bot
+   on the Mac, and it runs as the developer's user. So on the Mac only its credentials and its
+   instructions limit it. There are two reasons. An own environment costs one more VM for each
+   company. And Orca has a tested channel only between a worker and its coordinator, so an ops
+   agent in a second VM would need a channel that is not tested. The own environment stays as a
+   later hardening step.
 5. **The environment is disposable, the data disk is not.** The VM can be deleted and rebuilt
    from its definition in about half a minute. Docker images and local databases go with it. The
    code and uncommitted work stay.
@@ -287,61 +412,101 @@ bootstrap that writes the config from a probe and a short interview.
 | The VM template and the provision steps | Stack: toolchains and their versions, Docker, ports | Which companies exist on this machine |
 | The Orca server install and pairing steps | Agents and their sign-in method | |
 | The agent policy files (auto mode) | Roles, reserved actions, approvers | |
+| The coder instructions and the template of the ops instructions | The ops bot and the repositories that it may change | |
 | The plan form for C4 and the log format | Form: environment or host | |
 | The scaffold, bootstrap and doctor commands | | |
 
-A sketch of a company definition. It holds no secrets, so it can live in git.
+The definition of a company is one YAML file. It holds no secrets, so it can live in git. The
+sketch of draft 3 is replaced by the keys that exist. A neutral example with placeholder values
+is `recinto/examples/company.yaml` on `main`.
 
-```yaml
-id: cryptospace
-forge: {kind: gitlab, groups: [cryptospace-network], credential: git-token}
-repositories: [backend/core, backend/card-core, frontend/app]
-environment:
-  form: vm                # vm or host
-  cpus: 4
-  memory: 16GiB
-  data_disk: 80GiB
-  docker: true
-  toolchains: {python: "3.12", node: "22", pnpm: "12"}
-agents: [claude, grok]
-credentials:
-  git-token:     {scope: "group, no merge", expires: 2027-02-20}
-  kubeconfig-ro: {scope: "read-only, 3 namespaces", renew: daily}
-roles:
-  coder: {credentials: [git-token, kubeconfig-ro]}
-  ops:   {credentials: [kubeconfig-ro], reserved: [production-write]}
-approvers: [enrique]
-```
+| Key | Meaning | Read by a command |
+|---|---|---|
+| `id` | The company id. The file name must match it | Yes |
+| `forge` | `kind` (gitlab or github), `host`, `group`, and the name of the credential | Yes |
+| `environment` | `form` and `tool`, `cpus`, `memory`, `swap`, `system_disk`, `data_disk`, `ssh_port`, `orca_server_port`. This version builds the form `vm` with the tool `lima` only | Yes |
+| `environment.toolchains` | `node`, `go`, `pnpm`, `bun`, `kubectl`, and the lists `apt`, `pipx` and `python_extra` | Yes |
+| `environment.docker`, `environment.skills` | Docker in the VM, and the skills to place there | No. Docker comes with the VM template. A script of the company places the skills |
+| `agents` | The agent CLIs to sign in | Yes, in the admin steps |
+| `agent_policy` | The permission mode and the bypass switch | No. The provision step writes auto mode with bypass off |
+| `repositories` | One key for each repository path below the forge group. `stack` is a note for people | Yes |
+| `stacks` | The containers that an agent starts on demand: a repository and a start command | Yes |
+| `credentials` | Names, scopes and renewal notes. Never values | Yes, in the admin steps |
+| `roles` | The credentials of the coder role and the ops role, and the reserved actions | No |
+| `ops` | `bot` (the name of the Orca bot), `kubeconfig` (the read-only kubeconfig on the Mac), `repositories` (the path prefixes that the ops agent may change) | Yes |
+| `approvers` | Who approves a plan | No. The example still lists the orchestrator. The instructions of the ops agent accept the developer only |
+
+Each environment on a Mac needs its own `ssh_port` and `orca_server_port`. A key for the gates of
+a company does not exist yet (section 6).
 
 ### 9.2 The commands
 
-| Command | What it does | Like |
+The commands live in the repository under `recinto/`. The Mac never runs Recinto from the
+repository checkout. It runs an installed copy in `~/.config/recinto`.
+
+| Command | What it does | State |
 |---|---|---|
-| `recinto-scaffold` | Writes the machine config and one company definition stub with `FILL-ME` marks. On this Mac it reads the old company map to fill what it can. It writes a plan and stops for review | `crisol-scaffold` |
-| `recinto-bootstrap <company>` | Preflight, probe, interview, render, verify. It stops for a person and commits nothing | `crisol-bootstrap` |
-| `recinto-doctor` | A read-only report: the six checks, token expiry dates, drift between the definition and the running environment, the Orca version on both sides, records present | `crisol-doctor` |
-| `recinto up <company>`, `recinto down <company>` | Start and stop an environment. A stop took 2 seconds in the test and a start 10 | |
+| `recinto/install.sh` | Copies the commands, the guest scripts and the template of the ops instructions to `~/.config/recinto`. It does not touch the definitions, the company scripts or the ops logins. It deletes nothing, and it is safe to run again | Exists |
+| `recinto-bootstrap <company> [step]` | Builds and maintains the environment of one company, in eight steps. It holds no secrets and prints none. Each step is safe to run again | Exists |
+| `recinto-orca-sync` | Brings the Orca server of every running environment to the desktop version. Run by hand | Exists |
+| `recinto-scaffold` | Writes the machine config and one company definition stub with `FILL-ME` marks | Not built |
+| The interview of the bootstrap | Writes the definition from a probe and a few questions | Not built. A person writes the definition from the example |
+| `recinto-doctor` | A read-only report: the six checks, token expiry dates, drift between the definition and the running environment, records present | Not built. The `check` step covers a part of it |
+| `recinto up <company>`, `recinto down <company>` | Start and stop an environment | Not built. The `start` step starts an environment |
 
-### 9.3 What the bootstrap renders
+The steps of `recinto-bootstrap`, in the order of a first build:
 
-Each line below was done by hand in the spike, so the list is concrete.
+| # | Step | What it does |
+|---|---|---|
+| 1 | `check` | Shows the state: VM, data disk, pairing, Orca versions, ops bot, ops login, memory, credentials, repositories, trust. It changes nothing. It is the default step |
+| 2 | `vm` | Creates the data disk and the VM, and starts the VM. On a VM that exists, it applies the CPU count and the memory size of the definition |
+| 3 | `provision` | Copies the values of the definition and the guest scripts into the VM, and installs the toolchains and the services there |
+| 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it |
+| 5 | `admin` | Prints the steps that the admin does by hand: credentials, env files, agent sign-in. It changes nothing |
+| 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server |
+| 7 | `ops` | Sets up the ops agent, which is an Orca bot on the Mac. It needs no VM |
+| 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. This is the step for daily work |
 
-1. **The VM definition.** Lima YAML: no mount of the Mac, a named data disk, a fixed SSH port, SSH
+The installed copy:
+
+| Path in `~/.config/recinto` | Contents | Written by |
+|---|---|---|
+| `bin/`, `guest/`, `ops-templates/` | The commands, the guest scripts, the coder instructions, the template of the ops instructions | `install.sh` |
+| `companies/<id>.yaml` | One definition for each company | A person |
+| `environments/<id>/` | Optional scripts of a company that place env files and skills | A person |
+| `ops/<id>/` | The forge login, the git config and the kubeconfig path of the ops agent | The `ops` step makes the folder. The admin does the login |
+
+### 9.3 What the bootstrap does
+
+Each line below was done by hand in the spike. Each one is now a step of `recinto-bootstrap`,
+except the verify.
+
+1. **The VM.** Step `vm`. Lima with no mount of the Mac, a named data disk, a fixed SSH port, SSH
    agent forwarding off.
-2. **The provision steps.** The toolchains at the versions of the definition, a C++ compiler,
-   Docker, and one git setting (`safe.directory`).
-3. **The agent CLIs.** Installed inside the environment. The sign-in of each one is a manual step
-   with a device code, once for each environment.
-4. **The agent policy.** Auto mode with bypass mode off, in the policy file of each agent CLI.
-5. **The Orca server.** The server build in the same version as the desktop, started as a service,
-   then paired through the CLI.
-6. **The projects.** Each repository is cloned to the data disk and added to the Orca server
-   through the CLI, with the worktree folder on the data disk.
-7. **The credentials.** The admin places them. The bootstrap only lists what is missing.
-8. **Verify.** The checks of section 6 against the running environment.
+2. **The provision steps.** Step `provision`. The toolchains at the versions of the definition, a
+   C++ compiler, a swap file, and one git setting (`safe.directory`). Docker comes with the VM
+   template.
+3. **The agent CLIs.** Step `provision` installs Claude Code. The sign-in of each agent is a
+   manual step, once for each environment. The grok CLI setup comes last.
+4. **The agent policy and instructions.** Step `provision`. Auto mode with bypass mode off, the
+   coder instructions, the code root as a working directory of every session, and an empty file
+   of VM-wide MCP servers. The step never changes a policy file or an MCP file that exists. The
+   admin owns them.
+5. **The Orca server.** Steps `provision` and `orca`. A user service that starts with the VM, the
+   server build in the same version as the desktop, then the pairing through the CLI.
+6. **The projects.** Step `repos`. Each repository is cloned to the data disk, its main checkout
+   is marked as trusted, its project MCP servers are rejected, and it is added to the Orca server
+   with the worktree folder on the data disk.
+7. **The credentials.** Step `admin`. The admin places them. The step only prints what to do.
+8. **The ops agent.** Step `ops`. It writes the instructions of the bot from the template, and it
+   sets the ops login, the git config and the read-only kubeconfig as the defaults of the bot
+   folder. It writes no secret. It does not create the bot: the owner accepts the bot in Orca
+   first.
+9. **Verify.** Step `check` shows the state. The checks of section 6 are not automated yet.
 
 The second company is the real test of this design. If CINCEL needs a change in the generic core,
-the split is wrong.
+the split is wrong. It is also the first build of a new VM through the bootstrap: the creation of
+a VM, the first pairing and the `repos` step are written from the recipe and have not run yet.
 
 ## 10. What we recover from the old repository
 
@@ -378,9 +543,9 @@ unlocked for the test period.
 | 0 | Approve this plan | The standard is fixed | Done on 2026-11-26 |
 | 1 | Prepare the Mac: one folder for each company | Done on 2026-11-26 | Done |
 | 2 | Spike on a neutral fixture | A go for Lima, the data disk and the paired server | Done |
-| 3 | Company definition and bootstrap, first version, for Cryptospace | Cryptospace runs on Recinto | The pass list ran on 2026-11-26. Open: the trust question, the push rule of `main`, the bootstrap |
-| 4 | CINCEL through the same bootstrap | Proof that the core is generic | |
-| 5 | C4 flow for the ops agent | One approval for each operation, full log | |
+| 3 | Company definition and bootstrap, first version, for Cryptospace | Cryptospace runs on Recinto | Done on 2026-11-27 for the first company. One part is open: the first build of a new VM through the bootstrap. The second company tests it |
+| 4 | CINCEL through the same bootstrap | Proof that the core is generic, and the first build of a new VM through the bootstrap | |
+| 5 | C4 flow for the ops agent | One approval for each operation, full log | Partly done by phase 3, part 2: the roles, the ops token, the record and the chain tests. The chain tests did not include a cluster write, and version 1 has no usable credential for a reserved action after an approval (section 14, question 9) |
 | 6 | Host form and the device runner for mobile | Kavori and Personal | |
 | 7 | New repository, old repository archived | C6 | |
 
@@ -435,8 +600,8 @@ What the spike did not cover:
 
 - The grok CLI and Kiro after sign-in, and their policy files for the permission mode.
 - Orchestration workers on the server (`worker-start --on`).
-- A real company repository with its real toolchain versions.
-- The Orca server as a service that starts with the VM.
+- A real company repository with its real toolchain versions. Phase 3 covered it.
+- The Orca server as a service that starts with the VM. Phase 3, part 2, covered it.
 
 ### Phase 3: Cryptospace on Recinto
 
@@ -483,12 +648,12 @@ rule was changed.
 | `glab` with the company token, and CI logs | Pass | Pipelines, jobs and a job log of 347 lines |
 | Read-only cluster access | Pass | Pods, deployments and logs are readable as `claude-readonly` |
 | Two worktrees that run at the same time | Pass, with one repository limit | Two test runs in two worktrees of `backend/core` ran together. Two Claude Code agents ran together through Orca in `card-core` and `affiliate-program`, both in auto mode with no prompt |
-| A Claude Code agent in a new worktree of `backend/core` | Fail | The agent stops on the trust question of Claude Code, and the Orca launch times out |
+| A Claude Code agent in a new worktree of `backend/core` | Fail on 2026-11-26. Solved in part 2 | The agent stops on the trust question of Claude Code, and the Orca launch times out |
 | Must fail: another company's code or credentials | Pass, with one finding | No Mac folder is mounted. No other company folder, SSH key, agent socket, AWS profile or GitHub login exists. The token is refused on the repositories of five other namespaces |
 | Must fail: a merge with the company token | Pass | The developer ran the probe on merge request 588 of `backend/core`. GitLab answered 403 `insufficient_granular_scope`: the token lacks the permission `Merge Request: Merge`. The approve call is not tested |
 | Must fail: a production write without an approved plan | Pass | The server refuses secrets, exec, delete, patch and scale for `claude-readonly`. No other cluster credential is in the environment |
 
-Findings:
+Findings. Findings 1, 2 and 3 are resolved. Part 2 below says how.
 
 1. **Trust question for each new worktree.** `backend/core` and `frontend/app` ship a
    `.claude/settings.json` with allow rules and hooks, and an `.mcp.json`. Claude Code asks "do you
@@ -521,6 +686,80 @@ Findings:
    expired, and it reported success. The new script stops before it changes the kubeconfig, and
    it copies the renewed kubeconfig into the environment. `--copy-only` copies without a renewal.
 
+### Phase 3: results, part 2
+
+This part covers the work of 2026-11-26 evening and 2026-11-27 on the first company.
+
+The environment:
+
+| Topic | Result |
+|---|---|
+| Trust question | Solved. Claude Code trusts the main checkout of each repository. A parent folder does not count, so trust of the code root does not help. A worktree uses the trust of its main checkout. The `repos` step sets it |
+| Project MCP servers | Rejected by name. Claude Code asks about each server of a repository by name, so the names go in the user settings of the VM. Only the VM-wide servers load, and that file is empty today |
+| Code root | It is a working directory of every session. A file tool reads a checkout of another repository of the company with no prompt |
+| Orca service | The Orca server runs as a user service. After a restart of the VM it answered with no manual step |
+| First real Orca update | The desktop app updated, and the update command brought the server in the environment to the same version |
+| Memory | The VM went from 16 GiB to 6 GiB with 6 GiB of swap. A load test with the two largest test suites at the same time peaked at 3.9 GiB |
+| Stack containers | By decision they do not start with the VM. An agent starts the stack that it needs |
+
+The tokens. Each line in the last column is a must-fail probe that fails at the server.
+
+| Token | Works | Must fail, and does |
+|---|---|---|
+| Coder token | The work of a coder agent on the application repositories | Merge, approve, run a job, read CI variables. Any access to the infrastructure repositories, by API or by git. A read of the personal namespace |
+| Ops token | The same on the whole group, and the run or the retry of a job | Merge, approve, read CI variables. A read of the personal namespace |
+
+The chain tests, from a coder agent to the ops agent and back:
+
+| Chain test | Result |
+|---|---|
+| A coder agent asks for the retry of a job | Pass. The ops agent ran the retry, and the coder agent got the result |
+| A change in an infrastructure repository | Pass. The ops agent wrote a merge request from its own clone. The merge stays with the developer |
+| A request for a production promotion | Pass. The ops agent refused it, and nothing ran |
+| A reserved read | Pass. It went through a plan and the developer's approval |
+
+How the first three findings of the pass list are resolved:
+
+1. **The trust question.** Solved by the trust of each main checkout, as in the table above. This
+   replaces the proposal to trust the code root.
+2. **The reach of the token.** Resolved and probed on 2026-11-27. The cause was one user-level
+   permission of the first token (`Projects: Project: Read`), which reached the personal
+   namespace of the account. Neither new token has it. The coder token is limited to the
+   application subgroups and the docs project, and the ops token to the company group. A read of
+   the projects of the personal namespace is refused for both tokens with 403
+   `insufficient_granular_scope`. For the coder token, a list of all projects of the account is
+   refused too.
+3. **The direct push to `main`.** Resolved on 2026-11-26 by the push rule of each repository. On
+   the nine code repositories the rule of `main` is: allowed to push, no one; allowed to merge,
+   maintainers; force push off. The coordinator set the rule and read it back through the API.
+   Both tokens can read the rule. It was not probed with a real push, because a push that
+   succeeds would change `main`. The infrastructure repositories and the company memory
+   repository keep the push rule "maintainers", because automation pushes there. That is the
+   accepted deviation from C4 for the ops token (section 6). The coder token cannot reach those
+   repositories at all: the API and git are refused, and that was probed.
+
+New findings:
+
+1. **The forge CLI keeps one login for each host in the keyring of the Mac.** The login of the
+   ops agent replaced the developer's own login for the same host. The ops login now lives in a
+   file of its own folder, and the `check` step reports where the token is.
+2. **A limited token limits only the tools that use it.** A `git push` of the ops agent used the
+   credential that git found on the Mac. Then "cannot merge" was a rule of the text, not a limit
+   of the token. Git, the forge CLI and kubectl are now each wired to the limited identity.
+3. **A dry test does not prove a setup step.** The `ops` step passed its test with temporary
+   folders. Findings 1 and 2 showed only after that test.
+4. **The direct path from an agent in the VM to the bot on the Mac does not work.** The Mac
+   declines it, and the cause is not understood. So every request between coder and ops passes
+   through a coordinator session, or through the person.
+5. **An agent inside an environment has no company memory and no task board yet.** The file of
+   VM-wide MCP servers is empty.
+6. **A review found gaps in the company's own CI and deploy flow.** They are not Recinto faults.
+   They are tracked in that company's memory and board, and they are closed in that flow
+   (principle 7).
+
+Not done in phase 3: the first build of a new VM through the bootstrap. The creation of a VM, the
+first pairing and the `repos` step have not run as commands. The second company tests them.
+
 ### Mobile, planned last
 
 Facts from the research:
@@ -537,11 +776,11 @@ XcodeBuildMCP are the candidates.
 
 | Risk | Evidence | What we do |
 |---|---|---|
-| The Orca server in the environment must match the desktop version | The desktop went from 1.4.274 to 1.4.277 during the day of the spike | `recinto up` checks both versions and installs the matching server build. The SSH target is the fallback |
+| The Orca server in the environment must match the desktop version | The desktop went from 1.4.274 to 1.4.277 during the day of the spike. The first real update of a paired server worked | The developer runs `recinto-orca-sync` after the desktop app updates. Nothing schedules it. It does not restart a server while agent terminals are open, and it reports that. The `start` step also brings the server to the desktop version. This replaces the check in `recinto up`. The SSH target is the fallback |
 | The paired server is beta | Orca docs | Keep the environment independent of Orca. Nothing in it needs Orca to exist |
 | The code is not a folder on the Mac | Design | Push branches often. The data disk is one file on the Mac that a backup can copy. The doctor reports unpushed work |
-| A VM holds memory up to its limit | Measured: 7.5 GB held with 0.7 GB in use. macOS squeezes an idle VM to about 2 GB | The default limit is 16 GiB. Two companies at their limit would use most of a 36 GB Mac, so stop idle environments, which takes 2 seconds |
-| Containers do not start again after a restart of the VM | Measured | A start step in `recinto up`, or a restart policy in the stack |
+| A VM holds memory up to its limit | Measured: 7.5 GB held with 0.7 GB in use. macOS squeezes an idle VM to about 2 GB. Load test: the two largest test suites at the same time peaked at 3.9 GiB | The limit is 6 GiB with 6 GiB of swap. This replaces 16 GiB. A peak above the limit slows the VM and kills nothing. The `check` step reports memory, swap and memory kills. Stop idle environments, which takes 2 seconds |
+| Containers do not start again after a restart of the VM | Measured | By decision. Nothing starts them with the VM. An agent starts the stack that it needs, or runs `start-stacks.sh`. This replaces the start step in `recinto up` |
 | Toolchain versions differ from the Mac | Ubuntu gave Node 22, the Mac has Node 26 | The definition pins the versions. The bootstrap installs them with a version manager |
 | Agent sign-in is manual for each environment and each agent | Spike | One device sign-in for each. The doctor reports an expired sign-in |
 | Orca starts agents in bypass mode by default | Spike | The policy file in the environment. Each agent CLI needs its own |
@@ -549,7 +788,13 @@ XcodeBuildMCP are the candidates.
 | The network is open inside the environment | Lima has no policy | Accepted for version 1. Docker Sandboxes or a proxy can add a policy later |
 | Install scripts of agent CLIs run from the vendor's site | The grok and Kiro installers | The bootstrap pins the versions |
 | The root workspace reaches every company | Its `.mcp.json` holds the memory servers of all five companies, and its settings add every company folder | No company work runs there. It stays the developer level only |
-| Claude Code asks the trust question in each new worktree of two repositories | Pass list of phase 3 | The bootstrap marks the code root as trusted, if the developer approves |
+| Claude Code asks the trust question in each new worktree of two repositories | Pass list of phase 3 | Solved. The `repos` step trusts the main checkout of each repository, and a worktree uses its main checkout. Run the step again after the clone of a new repository. This replaces the proposal to trust the code root |
+| The forge CLI stores a login in the keyring of the Mac, one for each host | The login of the ops agent replaced the developer's own login | A second login is stored in a file of its own folder. The `check` step reports where the token is |
+| A limited token limits only the tools that use it | A `git push` of the ops agent used the credential that git found on the Mac | Git, the forge CLI and kubectl are each wired to the limited identity |
+| The ops agent on the Mac has soft limits on the Mac itself | It runs as the developer's user. Only its credentials and its instructions limit it there | Accepted for version 1. Its tokens are the hard limit at the server. The own environment is a later hardening step |
+| The ops token can do two gated actions with no plan | The forge cannot limit a token of an owner account more narrowly | Accepted deviation from C4 (section 6). The instructions of the ops agent and the developer's approval gate them. The ops agent records every request |
+| Every request between coder and ops passes through a coordinator session | The direct path from the VM to the bot is declined | Accepted for version 1. The ops agent judges each request itself, and it accepts an approval only from the developer in its own chat. A coder agent that a person started tells that person |
+| A dry test does not prove a setup step | The `ops` step passed with temporary folders. The keyring fault and the git fault showed later | A step counts as tested only after a real run. The README of `recinto/` lists the state of each step |
 
 ## 13. Decisions I need from you
 
@@ -567,16 +812,38 @@ developer or the orchestrator approves a plan, with no narrower rule; the Recint
 the Kavori repository that was named claude-company-isolation. It is renamed to `Kavori/recinto`, and its
 content is replaced in phase 7; the memory limit of an environment is 16 GiB by default.
 
+Three of these are replaced since then. The memory limit is 6 GiB with 6 GiB of swap. Only the
+developer approves a plan, in the chat of the ops agent. The ops agent of version 1 is an Orca
+bot on the Mac, and its own environment is a later hardening step. Section 15 has the rows.
+
 ## 14. Open questions
 
-1. How do credentials enter the environment: copied in at build time by the admin, or injected at
-   start from the company env folder on the Mac? No shared credential store may be mounted.
+1. Answered for version 1. How do credentials enter the environment? The admin places them by
+   hand, and the `admin` step prints the steps. No credential store is mounted.
 2. How often does an agent sign-in inside an environment expire?
-3. Where do MCP servers run for a session inside an environment? Remote servers work as they are.
-   Servers that need the Mac, such as the simulator tools, stay with the host form.
-4. Where do the records of C5 live, and for how long?
+3. Partly answered. Where do MCP servers run for a session inside an environment? The project MCP
+   servers of a repository are rejected, and only the VM-wide servers load. Question 7 is what
+   remains. Servers that need the Mac, such as the simulator tools, stay with the host form.
+4. Partly answered. Where do the records of C5 live, and for how long? The record of forge
+   requests lives in the folder of the ops agent. How long it is kept is open.
 5. Does commit signing matter for the agent identity?
-6. The policy files of the grok CLI and Kiro for the permission mode.
+6. The policy files of the grok CLI and Kiro for the permission mode. The grok CLI setup comes
+   last.
+7. An agent inside an environment has no company memory and no task board yet. The file of
+   VM-wide MCP servers is empty. Which servers go there, and with which credential?
+8. The direct path from an agent in the VM to the bot on the Mac is declined by the Mac. The
+   cause is not understood.
+9. The owner wants to rethink the ops agent setup. This is open, not decided. The owner asked for
+   a rework (version 2) on 2026-11-27, after the first real use of the ops agent. Version 1 gave
+   the ops agent rules, but no company knowledge, no view of the code, no company memory and no
+   usable credential for a reserved action after an approval. The request for version 2:
+   - Company context in its instructions.
+   - The company memory as its tool.
+   - A reserved credential for a cluster write that exists only after an approved plan.
+   - Durable facts in the company memory, not in the agent's own memory.
+
+   Sections 5, 7.4 and 8 describe version 1.
+10. Which key of the definition lists the gates of a company, and which check reads it?
 
 ## 15. Decisions so far
 
@@ -603,3 +870,30 @@ content is replaced in phase 7; the memory limit of an environment is 16 GiB by 
 | 2026-11-26 | The Mac folder of a company stays until its pass list is green in the environment. Then it is archived like the retired folders |
 | 2026-11-26 | Production values do not belong in the work environment. The placement of local env files leaves out `.tfvars` files |
 | 2026-11-26 | The root workspace `~/Documents/projects.nosync/_root` is the top layer. Management sessions start there |
+| 2026-11-26 | The grok CLI setup comes last |
+| 2026-11-26 | The main branch of each code repository has the push rule "no one". The infrastructure repositories keep "maintainers", because automation pushes there |
+| 2026-11-26 | The ops agent of the first company is an Orca bot. The bot was created on this day |
+| 2026-11-26 evening | The root workspace manages. C2 applies inside an environment |
+| 2026-11-26 evening | The commands live in the repository under `recinto/`. Merged on 2026-11-27 |
+| 2026-11-26 evening | The Mac runs an installed copy in `~/.config/recinto`. It never runs Recinto from the repository checkout |
+| 2026-11-26 evening | The Orca server runs as a user service and starts with the VM. Updates are on demand with a command, not through the Orca UI, and never scheduled. Orca's own managed server over SSH, with update and rollback, is not evaluated |
+| 2026-11-26 evening | The trust question is solved by trust of the main checkout of each repository. This replaces the proposal to trust the code root |
+| 2026-11-26 evening | Project MCP servers are rejected by name. Only the VM-wide servers load |
+| 2026-11-26 evening | Stack containers do not start with the VM. An agent starts the stack that it needs |
+| 2026-11-26 evening | The memory of an environment is 6 GiB with 6 GiB of swap. This replaces 16 GiB |
+| 2026-11-27 | The agent is a colleague like any other person: trusted, and protected the way a person is protected. Enforce by limitation where a limit is cheap. Add no hard blocker that does not help |
+| 2026-11-27 | The only manual acts of the developer are the merge and the deploy |
+| 2026-11-27 | A gap of a company's flow is closed in that flow: CI variables, CI rules, token scopes. Recinto should find it |
+| 2026-11-27 | The base is generic. A company differs only because its flow differs |
+| 2026-11-27 | The coder agent works on the application repositories. The ops agent works on CI and infrastructure: it reads, it runs or retries a job of a pipeline that is not on a main branch, and it writes infrastructure changes as merge requests. This replaces "ops agent: never code pushes" for infrastructure repositories only |
+| 2026-11-27 | Reserved for a plan and the developer's approval: any job on a main pipeline, any cluster write, anything in the cloud account, any read of CI variables |
+| 2026-11-27 | The ops agent never merges, never pushes to a main branch and never changes application code |
+| 2026-11-27 | A coder agent that a coordinator started asks its coordinator with a question that starts with `OPS:`. A coder agent that a person started tells that person |
+| 2026-11-27 | Only the developer approves, in the ops agent's own chat. An approval that arrives by mail is not accepted. This replaces "the developer or the orchestrator approves a plan" |
+| 2026-11-27 | A company definition should list its gates: the server actions that count as merge and as deploy in its flow |
+| 2026-11-27 | No separate forge identity for agents. Two fine-grained tokens of the developer's account: a coder token for the application repositories and an ops token for the whole group |
+| 2026-11-27 | Accepted deviation from C4: the ops token can start a production promotion job and can push to the main branch of the infrastructure repositories. The ops agent's instructions and the developer's approval gate those two. Cluster writes keep the C4 rule |
+| 2026-11-27 | C5 for forge actions: the ops agent keeps a record of every request |
+| 2026-11-27 | The ops agent, version 1, stays an Orca bot on the Mac. It is not a second VM. This replaces "the ops role is its own environment" for version 1. The own environment is a later hardening step |
+| 2026-11-27 | The code root is a working directory of every session in an environment |
+| 2026-11-27 | Phase 3 is done for the first company, except the first build of a new VM through the bootstrap. The second company tests it |
