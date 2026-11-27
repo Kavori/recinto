@@ -60,5 +60,7 @@ ops:
   bot: "Acme ops"
   # The read-only kubeconfig on the Mac that the ops agent uses by default.
   kubeconfig: "~/.company-env/acme/kubeconfig-readonly"
+  # The path prefixes inside the forge group that the ops agent may change, with a merge request.
+  repositories: ["infrastructure/"]
 
 approvers: [developer, orchestrator]
