@@ -55,4 +55,10 @@ roles:
   coder: {credentials: [git-token, kubeconfig-ro]}
   ops:   {environment: host-ops-session, credentials: [kubeconfig-ro], reserved: [production-write]}
 
+ops:
+  # The name of the Orca bot on the Mac that is the ops agent of this company.
+  bot: "Acme ops"
+  # The read-only kubeconfig on the Mac that the ops agent uses by default.
+  kubeconfig: "~/.company-env/acme/kubeconfig-readonly"
+
 approvers: [developer, orchestrator]
