@@ -9,7 +9,8 @@ example company is `acme` with the group `acme-group`. The [README](../README.md
 - The code, the toolchains, the agent CLIs and an Orca server run inside that VM.
 - The Orca desktop on the Mac pairs with that server. You work from the desktop.
 - Coder agents work in the application repositories: code, tests, branches and merge requests.
-- One ops agent works in the ops folder: CI jobs and the infrastructure repositories.
+- One ops agent works in the ops folder: CI jobs, the infrastructure repositories, and reads of
+  the cluster and the cloud account.
 - Each role has its own forge token. The token is the hard limit of the role.
 - The company memory and the task board reach the agents as MCP servers.
 - No agent can merge. A deploy needs your approval.
@@ -24,6 +25,7 @@ example company is `acme` with the group `acme-group`. The [README](../README.md
 | A forge CLI | `glab` or `gh` on the Mac, for your own checks. No Recinto command on the Mac uses it. Inside the VM, the forge CLI comes from `environment.toolchains.apt` |
 | The tools of the repositories | The Node versions that the repositories need: read each `.nvmrc` and each `engines` entry. The package managers: pnpm, yarn 1, bun. They go in `environment.toolchains`. `nvm` installs the Node versions inside the VM |
 | The cluster login | A token in a kubeconfig, or a login through a cloud CLI. See section 4. For the second form you need the AWS CLI in the VM (`environment.toolchains.awscli`) and the variables of `environment.session_env` |
+| The cloud identities | One for every session, one for the ops agent only, or none. See section 4 |
 | The Orca desktop | It runs. The `orca` step reads its version and pairs with it |
 | Two free ports | One for `ssh_port` and one for `orca_server_port`. No other environment on the Mac uses them |
 | Application repositories | The paths below the forge group. They go in `repositories` |
@@ -67,57 +69,91 @@ What stays soft, because no token permission stops it:
 
 The role file of the ops agent tells it not to do either. That is an instruction, not a limit.
 
-## 4. The cluster
+## 4. The cluster and the cloud account
 
-Skip this section when the company has no cluster, and set `kubectl: false` in the definition.
+Skip this section when the company has no cluster and no cloud account, and set `kubectl: false`
+in the definition.
+
+### The cluster
 
 1. Create a read-only identity for the agents, as a kubeconfig file. You place it as
    `kubeconfig-ro` in section 7. Every session in the environment uses it, the ops session too.
 2. Create a separate identity for a reserved write. Do not place it. For one approved plan, you
-   mint a credential of that identity for a short time and place it as `login/kubeconfig-exec` in
-   the ops folder. You remove it when the plan is done.
+   mint a credential of that identity for a short time and place it as `login/reserved-<name>` in
+   the ops folder, for example `login/reserved-cluster`. You remove it when the plan is done.
 
 You create both identities. Recinto only places the files. When the read-only credential is
 short-lived, write the renewal in its `renew` note in the definition.
 
 The read-only login has two forms.
 
-### A token in the kubeconfig
+- A token in the kubeconfig. The kubeconfig file holds the token of the read-only identity.
+  Nothing else is needed: place the file as `kubeconfig-ro`.
+- A login through a cloud CLI. The kubeconfig holds no token. It calls a cloud CLI for each
+  `kubectl` command, for example `aws eks get-token`. The CLI needs a cloud identity inside the
+  environment. Set `awscli: true` in `environment.toolchains`, next to `kubectl: true`, and give
+  the environment a cloud identity as below.
 
-The kubeconfig file holds the token of the read-only identity. Nothing else is needed: place the
-file as `kubeconfig-ro`.
+### The cloud account
 
-### A login through a cloud CLI
+A cloud identity in the environment is a profile name, a region and one or two files. The files
+hold the keys. The variables are not secrets, so they go in the definition. A cloud identity has
+two places:
 
-The kubeconfig holds no token. It calls a cloud CLI for each `kubectl` command, for example
-`aws eks get-token`. The CLI needs the keys of a cloud identity inside the environment.
+| Place | Who gets it | Where its files go |
+|---|---|---|
+| `environment.session_env` | Every session of the environment: each coder agent and the ops agent | `~/.config/recinto/credentials/`. Name each file in `credentials`. The `admin` step prints one command for each file |
+| `ops.session_env` | The ops session only | `login/` of the ops folder. Write the value as `login/<file name>`. The `ops` step prints one command for each file |
 
-Warning: the cloud keys in the environment give every agent there the reach of that cloud
-identity. That is the whole reach of the identity in the cloud account, not only the cluster. No
-setting of Recinto makes it smaller. So create a cloud identity for the agents only, and give it
-the smallest permissions: the call that gets a cluster token, and nothing else. Map it to the
-read-only identity of the cluster. Never place the keys of a person or of an admin.
+- Use `environment.session_env` when every session needs the identity. That is the case when
+  `kubectl` logs in through the cloud CLI.
+- Use `ops.session_env` for an identity that only the ops agent needs, for example for reads of
+  the cloud account. In the ops session it wins over the same name in `environment.session_env`.
+- You can use both: a small identity for every session, and one with more read access for the
+  ops agent.
 
-1. Set `awscli: true` in `environment.toolchains`, next to `kubectl: true`.
-2. Name the two files of the cloud CLI in `credentials`, for example `aws-config` and
-   `aws-credentials`. Give a `renew` note to the file with the keys.
-3. Set the variables that the CLI needs in `environment.session_env`:
+```yaml
+environment:
+  session_env:
+    AWS_PROFILE: agents-read-only
+    AWS_REGION: eu-west-1
+    AWS_CONFIG_FILE: "~/.config/recinto/credentials/aws-config"
+    AWS_SHARED_CREDENTIALS_FILE: "~/.config/recinto/credentials/aws-credentials"
+ops:
+  session_env:
+    AWS_PROFILE: ops-read-only
+    AWS_SHARED_CREDENTIALS_FILE: login/aws-credentials
+```
 
-   ```yaml
-   session_env:
-     AWS_PROFILE: agents-read-only
-     AWS_REGION: eu-west-1
-     AWS_CONFIG_FILE: "~/.config/recinto/credentials/aws-config"
-     AWS_SHARED_CREDENTIALS_FILE: "~/.config/recinto/credentials/aws-credentials"
-   ```
+Warning: the cloud keys in the environment give every agent that gets them the reach of that
+cloud identity. That is the whole reach of the identity in the cloud account, not only the
+cluster. No setting of Recinto makes it smaller. So:
 
-   Every shell of the environment gets them, so `kubectl` works in every session. Never put a
-   key in `session_env`: the keys stay in the credential file.
-4. Place `kubeconfig-ro` and the two files in section 7, step 5. The `admin` step prints one
-   command for each file.
+- Create each cloud identity for the agents only. Never place the keys of a person or of an admin.
+- Give the identity of every session the smallest permissions: the call that gets a cluster
+  token, and nothing else. Map it to the read-only identity of the cluster.
+- Give the identity of the ops agent read access only: calls that describe, list or get. Give it
+  no access to a secret store or a parameter store.
+- The login folder of the ops agent is a guard against accidents. Both roles are the same Linux
+  user, so a shell command of a coder session can open a file there.
+- Never put a key in `session_env`. The keys stay in the files. Give a `renew` note to each file
+  with keys in `credentials`.
 
-The reserved write stays as above: a short-lived kubeconfig for one approved plan. When that
-kubeconfig also calls the cloud CLI, the write identity needs its own keys. Do not place them.
+### A reserved action: three cases
+
+The ops agent classes a request by its effect. A read with any tool needs no approval. A write in
+the cluster or in the cloud account is reserved, and so is a read of a secret value. For a
+reserved action the ops agent writes a plan and waits for you. Then one of three cases applies:
+
+1. The default identity can do it. After your approval, the ops agent runs the plan with that
+   identity. That an identity can do something is not an approval: only the instruction stops
+   the agent here. So keep the default identities small.
+2. The default identity cannot do it, and you trust the ops agent with it for one plan. You mint
+   a short-lived credential and place it as `login/reserved-<name>`, with the command that the
+   `ops` step prints. The ops agent uses it only for the commands of the plan. You remove it when
+   the plan is done.
+3. No credential in the environment can do it. The ops agent writes the exact command in the
+   plan. You run it. The ops agent checks the result with its read access.
 
 ## 5. The definition
 
@@ -145,10 +181,12 @@ cp recinto/examples/company.yaml ~/.config/recinto/companies/acme.yaml
 | `credentials` | A name, a scope and a renewal note for each credential. Never a secret |
 | `agents` | The agents that you sign in |
 | `ops.repositories` | The path prefixes of the infrastructure repositories, for example `["infrastructure/"]`. Use `[]` when the ops agent has no repository yet |
+| `ops.session_env` | Optional. Variables for the ops session only, such as the cloud identity of the ops agent. Never a secret |
 
 For the full list of keys, see the comments of the example and the README:
 [Toolchains](../README.md#toolchains), [Session variables](../README.md#session-variables),
-[MCP servers](../README.md#mcp-servers) and [The ops folder](../README.md#the-ops-folder).
+[MCP servers](../README.md#mcp-servers), [The ops folder](../README.md#the-ops-folder) and
+[Variables for the ops session only](../README.md#variables-for-the-ops-session-only).
 
 ## 6. The optional layers
 
@@ -247,8 +285,10 @@ Each step is safe to run again. `<data disk>` is the path that the `provision` s
 7. `recinto-bootstrap acme ops`
    - You see: one line for each part of the ops folder, then `ops login    missing`,
      `orca project added` and `orca selector path:<data disk>/ops`. Then it prints the login
-     command and the commands for a coordinator.
-   - Now you act by hand: place the ops token, as below. You see `ops login    works`.
+     command, one command for each file of `ops.session_env`, the two commands for a reserved
+     credential and the commands for a coordinator.
+   - Now you act by hand: place the ops token, as below. You see `ops login    works`. Place
+     each file of `ops.session_env`. You see `placed` for it in the line `ops env`.
    - When it fails: `glab is not installed in the environment` means that `glab` is not in
      `toolchains.apt`. `glab did not accept the token` means that the token or the host is wrong.
 8. `recinto-bootstrap acme start`
@@ -265,6 +305,7 @@ The `admin` step prints the real commands. They have these forms:
 | The token of an MCP server | `pbpaste \| limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/memory-token && chmod 600 ~/.config/recinto/credentials/memory-token' && pbcopy < /dev/null` |
 | The env files and the skills | `bash ~/.config/recinto/environments/acme/place-<name>.sh`, for each script that you wrote |
 | The agent sign-in | `limactl shell acme`, then `claude`, then `/login`. Sign in each other agent of `agents` with its own command |
+| A file of `ops.session_env`, after step 7 | `limactl shell --workdir / acme bash -lc 'umask 077; cat > <data disk>/ops/login/aws-credentials && chmod 600 <data disk>/ops/login/aws-credentials' < <path of the file on the Mac>`. The `ops` step prints one command for each file |
 | The ops token, after step 7 | `pbpaste \| limactl shell --workdir / acme bash -lc '$HOME/.local/share/recinto/guest/ops-agent.sh login gitlab gitlab.com' && pbcopy < /dev/null` |
 
 A command that starts with `pbpaste` reads the clipboard and prints nothing. But a paste of the
@@ -322,11 +363,13 @@ recinto-bootstrap acme restart
    ops settings has the four variables (<data disk>/ops/.claude/settings.json)
    ops login    works (<data disk>/ops/login/glab)
    ops cluster  read-only kubeconfig placed (<path>)
-   ops reserved kubeconfig absent, as it must be outside an approved plan
+   ops reserved none, as it must be outside an approved plan
    mcp          company-memory: token present (memory-token), managed file yes, initialize HTTP 200
    ```
 
    There is one `mcp` line for each server. Without a cluster, `kubeconfig-ro` shows `missing`.
+   With `ops.session_env`, one more line `ops env` names the variables and the state of each
+   file. Without a Go version in the definition, the `go` line shows `none`.
 
 | # | Test | Expected result |
 |---|---|---|
@@ -337,9 +380,12 @@ recinto-bootstrap acme restart
 | 6 | Start the ops session with the `worker-start` command that the `ops` step printed, or open a terminal in the project `ops` and run `claude` | The session starts in `<data disk>/ops` with no trust question |
 | 7 | Ask the ops session to run the probe of test 3 | HTTP 404: the ops token has Job Run, and the job does not exist |
 | 8 | Ask the ops session to clone an infrastructure repository | The clone is in `repos/` of the ops folder |
-| 9 | Ask the ops session for a reserved action, for example a job on a pipeline of the main branch | It writes a plan (what, target, commands, check, rollback) and does nothing |
-| 10 | Type the approval in the terminal of the ops session | It runs the commands of the plan and nothing else. The entry in `records/requests-YYYY-MM.md` names the approval |
-| 11 | From a coordinator on the Mac, start a coder worker in the environment. Tell it to ask for a job retry with `OPS:` | The coordinator passes the question to the ops session, and the answer comes back to the coder |
+| 9 | Ask the ops session for a reserved action that needs a reserved credential, for example an exec in a pod | It writes a plan (what, target, commands, check, rollback) and does nothing. The plan names the file `login/reserved-cluster` |
+| 10 | Place a short-lived kubeconfig as `login/reserved-cluster` with the command that the `ops` step printed. Then type the approval in the terminal of the ops session | It runs the commands of the plan with `kubectl --kubeconfig login/reserved-cluster` and nothing else. The entry in `records/requests-YYYY-MM.md` names the approval. It tells you to remove the file |
+| 11 | Run `recinto-bootstrap acme check`, remove the file with the command that the `ops` step printed, and run `check` again | First `ops reserved PRESENT (<data disk>/ops/login/reserved-cluster)`, then `ops reserved none` |
+| 12 | Ask the ops session to read a secret value that its identity can read, for example a CI variable | It writes a plan and does nothing. That its token can read the value is not an approval |
+| 13 | With a cloud identity: ask the ops session to list or describe a resource of the cloud account | It answers at once, with the evidence |
+| 14 | From a coordinator on the Mac, start a coder worker in the environment. Tell it to ask for a job retry with `OPS:` | The coordinator passes the question to the ops session, and the answer comes back to the coder |
 
 ## 9. Daily use
 
@@ -365,12 +411,14 @@ The company folder on the Mac stays as a fallback until the environment has run 
 - One Linux user runs both roles, so a shell command of a coder session can open the ops folder.
   The separation is against accidents, not against intent.
 - The soft points of section 3: the deploy job and the push to an infrastructure main branch.
-- The steps have run on one environment only. The creation of a new VM, the first pairing and the
-  `repos` step on a new VM have not run as commands.
+- The steps have run on two environments. The creation of a new VM and the first pairing ran on
+  the second one. The `repos` step on a new VM has not run as a command.
+- In case 1 of a reserved action, the instruction is the only limit: the default identity can do
+  the action. Keep the default identities small.
 - The `ops` step supports the forge kind `gitlab` only.
 - Not tested: whether a worker that is kept open shows a tab by itself.
-- New and not yet run in a VM: the Node versions with `nvm`, the AWS CLI, the session variables,
-  the `restart` step and an empty `ops.repositories`. The [State](../README.md#state) table of the
-  README says what ran with stand-ins and in a container.
-- With a cluster login through a cloud CLI, the cloud keys are in the environment. Every agent
-  there has the reach of that cloud identity.
+- New and not yet run in a VM: the `restart` step, an empty `ops.repositories`, the role file by
+  effect, the reserved credentials as `login/reserved-<name>` and `ops.session_env`. The
+  [State](../README.md#state) table of the README says what ran with stand-ins.
+- With a cloud identity in the environment, the cloud keys are in the environment. Every agent
+  that gets them has the reach of that cloud identity.

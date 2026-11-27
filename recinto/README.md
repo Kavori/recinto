@@ -123,7 +123,7 @@ The `provision` step installs the tools that `environment.toolchains` names.
 | `node` | One Node version, or a list of versions. A version is a major version such as `"22"`, or a full version such as `"22.11.0"`. `nvm` installs each one. The first one is the default. Without the key, or with an empty value, the step installs no `nvm`, and the Node of apt is the only Node |
 | `pnpm` | One version of pnpm. The step installs it for all users, and for each Node version |
 | `yarn` | Optional. One version of yarn 1, such as `"1.22.22"`. The step installs it the same way as pnpm |
-| `go` | The minor version of Go. The step installs its newest patch release |
+| `go` | The minor version of Go. The step installs its newest patch release. Without the key, the step installs no Go, and the lines of the versions show `go none` |
 | `bun` | One version of bun |
 | `apt`, `pipx`, `python_extra` | Lists of packages and of Python versions |
 | `kubectl` | `true` installs `kubectl` |
@@ -256,10 +256,15 @@ in any other folder is a coder agent. Both roles run as the same Linux user.
 - The ops agent works on another layer: CI and infrastructure. It is a plain Claude Code session
   in the ops folder, `<data disk>/ops`, next to the code root. It reads the code root, and it
   never changes a file there. It clones the repositories that it changes into its own folder.
+- The tools of the ops agent are the forge CLI, `kubectl`, the cloud CLI when the company has
+  one, and the other ops tools that the company layer of its role file names. It reads with all
+  of them, and under approval it acts with them.
 - Think of the ops agent as a junior developer next to a senior one. It judges each request: read,
   routine or reserved. It does a routine thing by itself: it runs or retries a job of a pipeline
   that is not on a main branch, and it authors a change in one of its repositories on a new branch
   with a merge request. For a reserved action it writes a plan, and only the developer approves.
+  The effect of a request decides its class, not the tool. See
+  [Reserved actions and reserved credentials](#reserved-actions-and-reserved-credentials).
 - The hard limit of each agent is its credentials. The token of the ops agent can read everything
   of the forge group, run and retry jobs, push branches and open merge requests. It cannot merge.
 - The separation between the two roles is against accidents, not against intent. Both roles are
@@ -276,8 +281,9 @@ The `ops` step builds this layout in `<data disk>/ops`. It prints one status lin
 | Path in the ops folder | Content | Written by |
 |---|---|---|
 | `CLAUDE.md` | The role file: the generic template, then the company layer when it exists | The `ops` step. Each run replaces it |
-| `.claude/settings.json` | The `env` keys that switch the tools to the ops identity | The `ops` step. It merges its keys and keeps every other key |
-| `login/` (mode 700) | `glab/` with the ops login, `gitconfig`, and for one approved plan `kubeconfig-exec` | The step makes the folder and the git config. The admin places the logins |
+| `.claude/settings.json` | The `env` keys that switch the tools to the ops identity, and the variables of `ops.session_env` | The `ops` step. It merges its keys and keeps every other key |
+| `.claude/recinto-env-keys` | The names of the variables that the step wrote from `ops.session_env`. Absent without that key | The `ops` step |
+| `login/` (mode 700) | `glab/` with the ops login, `gitconfig`, the files that `ops.session_env` names, and for one approved plan `reserved-<name>` | The step makes the folder and the git config. The admin places the logins and the files |
 | `repos/` | The clones that the ops agent makes of the repositories that it changes | The ops agent |
 | `records/` | `requests-YYYY-MM.md`, the record of every request | The ops agent |
 
@@ -308,6 +314,7 @@ The keys of the `ops` section of a definition:
 
 | Key | Meaning |
 |---|---|
+| `ops.session_env` | Optional. A map of variables for the ops session only. See [Variables for the ops session only](#variables-for-the-ops-session-only) |
 | `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the role file. Without it, or with an empty list, the role file says that the ops agent has no repository of its own yet and changes none. The ops agent then does reads and job retries only |
 
 The keys `ops.bot` and `ops.kubeconfig` are not used any more. The ops agent was an Orca bot on the
@@ -389,27 +396,72 @@ copy. The step then prints one more command, which copies that file into the env
 600. Use it in place of a new login. After the step says that the ops login works, you can delete
 the Mac copy.
 
-### Reserved credentials
+### Variables for the ops session only
 
-- Cluster write. The ops agent has the read-only kubeconfig by default. For one approved plan,
-  place a short-lived kubeconfig in the ops folder:
+The optional map `ops.session_env` gives variables to the ops session, and to no other session.
+Use it for a cloud identity that only the ops agent gets.
 
-  ```sh
-  limactl shell --workdir / <id> bash -lc 'umask 077; cat > <data disk>/ops/login/kubeconfig-exec && chmod 600 <data disk>/ops/login/kubeconfig-exec' < <path of the kubeconfig file>
-  ```
+```yaml
+ops:
+  session_env:
+    AWS_PROFILE: ops-read-only
+    AWS_SHARED_CREDENTIALS_FILE: login/aws-credentials
+```
 
-  The ops agent uses it only for the commands of the plan, with `kubectl --kubeconfig`. It
-  cannot remove the file, because its tools cannot change a file in `login/`. When the plan is
-  done, it tells you to remove the file:
+- The rules for a name and a value are those of [Session variables](#session-variables). A name
+  that looks like a secret stops the step.
+- The `ops` step merges the map into `env` of `.claude/settings.json` of the ops folder. The four
+  variables of the ops identity stay with the step: `ops.session_env` cannot name
+  `GLAB_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` or `KUBECONFIG`, and the rule for secrets refuses the
+  token variable.
+- A value that starts with `login/` names one file in the login folder of the ops agent. The
+  settings file holds its full path. The admin places the file, and the step prints the command
+  for each one. The names `glab`, `gitconfig`, `kubeconfig-exec` and `reserved-<name>` are taken.
+- A value that starts with `~/` is a path in the home folder of the VM user.
+- The step keeps the names that it wrote in `.claude/recinto-env-keys`. When you remove a key
+  from the definition, the next run removes it from the settings file. A key that is not in that
+  list belongs to a person, and the step keeps it.
+- In the ops session, a variable of `ops.session_env` wins over the same name in
+  `environment.session_env`, because Claude Code applies the `env` of the settings file last.
+- The step and the `check` step print one line, with the state of each file:
+  `ops env      AWS_PROFILE, AWS_SHARED_CREDENTIALS_FILE, file login/aws-credentials missing`.
+- A session reads the settings file when it starts. A session that runs keeps its variables.
 
-  ```sh
-  limactl shell --workdir / <id> rm -f <data disk>/ops/login/kubeconfig-exec
-  ```
+### Reserved actions and reserved credentials
 
-  The `ops` step prints both commands with the real paths. The `check` step says when the file is
-  present. It must be absent outside an approved plan.
-- Cloud account. The ops agent has no cloud credential. It writes the exact command in the plan,
-  you run it, and the ops agent checks the result with its read access.
+The ops agent classes a request by its effect, not by its tool. A call that describes, lists or
+gets state is a read, with the forge CLI, `kubectl`, the cloud CLI or another ops tool. A write
+in the cluster or in the cloud account is reserved. A read of a secret value is reserved too,
+wherever the value lives. That an identity can do something is not an approval. A reserved
+action has three cases:
+
+1. The default identity can do it. The ops agent still writes a plan and waits. After your
+   approval it runs the plan with that identity. So give the default identity a small reach: the
+   instruction is the only limit here.
+2. You place a reserved credential for one approved plan, as `login/reserved-<name>` in the ops
+   folder. It is a short-lived file for any tool, such as a kubeconfig or the keys of a cloud CLI:
+
+   ```sh
+   limactl shell --workdir / <id> bash -lc 'umask 077; cat > <data disk>/ops/login/reserved-<name> && chmod 600 <data disk>/ops/login/reserved-<name>' < <path of the file on the Mac>
+   ```
+
+   The ops agent uses it only for the commands of the plan, for example with
+   `kubectl --kubeconfig login/reserved-<name>`, or with the credentials file variable of the
+   cloud CLI for one command. It cannot remove the file, because its tools cannot change a file
+   in `login/`. When the plan is done, it tells you to remove the file:
+
+   ```sh
+   limactl shell --workdir / <id> rm -f <data disk>/ops/login/reserved-<name>
+   ```
+
+3. No credential in the environment can do it. The ops agent writes the exact command in the
+   plan, you run it, and the ops agent checks the result with its read access.
+
+- The `ops` step prints both commands with the real paths.
+- The `check` step prints one line for each file that matches `login/reserved-*`:
+  `ops reserved PRESENT (<path>). It must be there only while an approved plan runs`. It prints
+  the same line for `login/kubeconfig-exec`, the name of an older version. With no such file it
+  prints `ops reserved none, as it must be outside an approved plan`.
 
 ### The deny rule on the login folder
 
@@ -429,7 +481,7 @@ settings file.
   Claude Code reads the deny rules first, so an allow rule cannot open the folder again.
 - The rules stop the ops session too. It does not need the file tools there: `glab`, `git` and
   `kubectl` read their files themselves. It cannot create, change or delete a file there, so you
-  place and remove the reserved kubeconfig.
+  place and remove each reserved credential.
 - What the rules do not do: they do not stop a shell command. A program that a shell command
   starts opens a file itself, and no rule sees that. Claude Code also applies the rules to a few
   file commands that it recognizes in a shell command, such as `cat`. Do not count on that.
@@ -549,9 +601,10 @@ restart that server. It reports `NOT UPDATED` for that environment and exits wit
 
 ## State
 
-This is a first version. It has run on one environment only. The table gives the facts of
-2026-11-27. "Ran in a real VM" means the VM of that one environment. "Stand-ins" means temporary
-folders on the Mac, with a stand-in for `limactl` and for `orca`.
+This is a first version. It has run on two environments. The table gives the facts of
+2026-11-27. "Ran in a real VM" means the VM of the first environment. "The second environment" is
+a new environment that was built on that day. "Stand-ins" means temporary folders on the Mac, with
+a stand-in for `limactl` and for `orca`.
 
 | Part | State |
 |---|---|
@@ -568,15 +621,21 @@ folders on the Mac, with a stand-in for `limactl` and for `orca`.
 | `ops`: the ops agent as a session in the environment | The step ran in a real VM, and its five tests passed: the session starts with no trust question; the job retry probe gives 404 for the ops agent and 403 for a coder; a production read; one approved exec with a short-lived kubeconfig; a coder question that went through a coordinator to an ops session that was kept open |
 | `ops`: the variables of the ops identity | Ran in a real VM through the settings file of the ops session: the job retry probe gives 404 there, and 403 with the coder token |
 | Orca sessions: the ops agent as a worker that stays open | Ran in a real VM: a coder question went through a coordinator to an ops session that was kept open. Not tested: whether a worker that is kept open shows a tab by itself |
-| `provision`: several Node versions with `nvm`, with pnpm and yarn for each | New. Not yet run in a VM. The whole `provision.sh` ran in a container of Ubuntu 26.04 on arm64, with stand-ins for systemd and Docker, and with Node 22 and 18: a login shell, `bash -lc`, `bash -c` below it and `nvm use` with a `.nvmrc`. Not tested: a session that the Orca server starts |
-| `provision`: the AWS CLI | New. Not yet run in a VM. It ran in the same container, with `true` and with a version. No login to a real cluster |
-| `provision`: the session variables and the line `Restart needed` | New. Not yet run in a VM. The block is tested with stand-ins, and it ran in the same container. The line `Restart needed` ran there with a stand-in for `systemctl` |
+| `provision`: several Node versions with `nvm`, with pnpm and yarn for each | Ran on the second environment, with two Node versions and yarn, and worked. Before that, the whole `provision.sh` ran in a container of Ubuntu 26.04 on arm64, with stand-ins for systemd and Docker. Not tested: `nvm use` in a session that the Orca server starts |
+| `provision`: the AWS CLI | Ran on the second environment and worked. No report yet of a login to a real cluster |
+| `provision`: the session variables | Ran on the second environment and worked. The line `Restart needed` ran only in the container, with a stand-in for `systemctl` |
+| `provision`: the settings layers and the MCP file on a new VM | Ran on the second environment and worked |
+| `provision` and `check`: a definition with no Go version prints `go none` | New. The fault showed on the second environment: an error line and an empty version. The fix is tested with stand-ins, and the whole `provision.sh` ran in a container with no optional tool: no line on stderr |
+| `provision`: `python_extra` on a new VM | New. In a container, the first run for a new user stopped with exit status 127: `pipx` had installed `uv`, but `~/.local/bin` was not on the `PATH` yet. The step now adds that folder to its `PATH`. The fix ran in the container only |
 | `restart` | New. Tested with stand-ins only. No restart of a real server |
 | `admin`: the placement command of each credential, and the restart hint | New. Tested with stand-ins only |
 | `check`: the `node` line | New. Tested with stand-ins only |
 | `ops`: an empty `ops.repositories` | New. The role file is rendered with stand-ins only. No ops session has read it |
-| `vm`: the creation of a new VM | Written from the recipe. Not yet run as a command |
-| `orca`: the first pairing | Written from the recipe. Not yet run as a command |
+| `ops`: the role file by effect, with cloud reads and the three cases of a reserved action | New. Rendered with stand-ins only. No ops session has read it |
+| `ops` and `check`: reserved credentials as `login/reserved-<name>` | New. Tested with stand-ins only |
+| `ops`: the variables of `ops.session_env` | New. Tested with stand-ins only. Not tested: a cloud CLI in a real ops session |
+| `vm`: the creation of a new VM and its data disk | Ran on the second environment and worked |
+| `orca`: the first pairing | Ran on the second environment and worked |
 | `repos` on a new VM | Written from the recipe. Not yet run as a command |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single

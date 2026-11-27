@@ -30,9 +30,10 @@ Steps, in the order of a first build:
   repos      Clone the repositories, mark them as trusted and add them to the Orca server.
   ops        Set up the ops agent of the company, which is a Claude Code session in the folder
              ops of the data disk. Write its role file from the template and the optional
-             company layer, point the folder at the ops login and the read-only kubeconfig, and
-             add the folder to the Orca server. Print the commands for the logins, and the
-             commands that a coordinator uses for the ops session.
+             company layer, point the folder at the ops login and the read-only kubeconfig, set
+             the variables of ops.session_env there, and add the folder to the Orca server. Print
+             the commands for the logins and the reserved credentials, and the commands that a
+             coordinator uses for the ops session.
   start      Start the VM, bring the Orca server to the desktop version and wait for it.
 EOF
 }
@@ -83,26 +84,27 @@ node_versions() {
   printf '%s\n' "$out"
 }
 
-# Print the session variables of the definition, one NAME=value on each line.
+# Print the variables of one session_env map of the definition, one NAME=value on each line.
 session_env() {
-  local out line name value n=0
+  local map="$1" out line name value n=0
+  # yq reads the path of the map from the variable MAP.
   local secret_re='TOKEN|SECRET|PASSWORD|_KEY$' value_re='^(~/)?[A-Za-z0-9 ._/@=:+-]*$'
-  [ "$(yq -r '(.environment.session_env // {}) | tag' "$DEF")" = '!!map' ] || die "environment.session_env must be a map of names to values"
-  [ "$(yq -r '[(.environment.session_env // {})[] | select(tag == "!!map" or tag == "!!seq" or tag == "!!null")] | length' "$DEF")" = 0 ] \
-    || die "environment.session_env: each value must be text or a number"
-  [ "$(yq -r '[(.environment.session_env // {}) | keys | .[] | select(tag != "!!str" or (test("^[A-Z][A-Z0-9_]*$") | not))] | length' "$DEF")" = 0 ] \
-    || die "environment.session_env: a name has capital letters, digits and _ only, and starts with a letter"
-  out=$(yq -r '(.environment.session_env // {}) | to_entries[] | [.key, .value] | join("=")' "$DEF")
+  [ "$(MAP="$map" yq -r '(eval(strenv(MAP)) // {}) | tag' "$DEF")" = '!!map' ] || die "${map#.} must be a map of names to values"
+  [ "$(MAP="$map" yq -r '[(eval(strenv(MAP)) // {})[] | select(tag == "!!map" or tag == "!!seq" or tag == "!!null")] | length' "$DEF")" = 0 ] \
+    || die "${map#.}: each value must be text or a number"
+  [ "$(MAP="$map" yq -r '[(eval(strenv(MAP)) // {}) | keys | .[] | select(tag != "!!str" or (test("^[A-Z][A-Z0-9_]*$") | not))] | length' "$DEF")" = 0 ] \
+    || die "${map#.}: a name has capital letters, digits and _ only, and starts with a letter"
+  out=$(MAP="$map" yq -r '(eval(strenv(MAP)) // {}) | to_entries[] | [.key, .value] | join("=")' "$DEF")
   [ -n "$out" ] || return 0
   # A message gives the name and never the value: a value can be a secret that is there by mistake.
   while IFS= read -r line; do
     n=$((n+1))
     name="${line%%=*}"; value="${line#*=}"
-    if [[ "$name" =~ $secret_re ]]; then die "environment.session_env: the name $name looks like a secret. A secret is a credential file that the admin places, never a value of the definition"; fi
-    [[ "$value" =~ $value_re ]] || die "environment.session_env: the value of $name has a character that is not allowed"
+    if [[ "$name" =~ $secret_re ]]; then die "${map#.}: the name $name looks like a secret. A secret is a credential file that the admin places, never a value of the definition"; fi
+    [[ "$value" =~ $value_re ]] || die "${map#.}: the value of $name has a character that is not allowed"
   done <<<"$out"
   # A value with a line break gives more lines than names.
-  [ "$n" = "$(yq -r '(.environment.session_env // {}) | length' "$DEF")" ] || die "environment.session_env: a value has a line break"
+  [ "$n" = "$(MAP="$map" yq -r '(eval(strenv(MAP)) // {}) | length' "$DEF")" ] || die "${map#.}: a value has a line break"
   printf '%s\n' "$out"
 }
 
@@ -228,7 +230,7 @@ step_check() {
     else
       echo "node         $(node --version 2>/dev/null || echo none) from apt, no nvm (definition: ${RECINTO_NODE:-none})"
     fi
-    echo "go           $(go version 2>/dev/null | cut -d" " -f3) (definition: ${RECINTO_GO:-none})"
+    echo "go           $(go version 2>/dev/null | cut -d" " -f3 | grep . || echo none) (definition: ${RECINTO_GO:-none})"
     echo "containers   $(docker ps --format "{{.Names}}" 2>/dev/null | tr "\n" " ")"
   '
   echo "orca projects $(orca project list --environment "$CO" 2>/dev/null | grep -c . || true)"
@@ -239,7 +241,7 @@ step_check() {
   else
     echo "terminals    $terminals open: $(terminal_titles)"
   fi
-  # The ops agent: its folder, its role file, its login and the reserved kubeconfig.
+  # The ops agent: its folder, its role file, its variables, its login and the reserved credentials.
   guest "if [ -x $GUEST_DIR/ops-agent.sh ]; then $GUEST_DIR/ops-agent.sh status $(printf '%q ' "$(y .forge.kind)" "$(y .forge.host)"); else echo 'ops folder   no ops script in the environment. Run the ops step'; fi"
   # The check script gets the servers of the definition on stdin. It prints a status code only.
   mcp=$(mcp_entries)
@@ -283,7 +285,7 @@ step_provision() {
   instructions=$(coder_instructions)
   # Every value of the definition is checked before the first write, so a wrong value changes nothing.
   envfile=$(environment_file)
-  session=$(session_env)
+  session=$(session_env .environment.session_env)
   check_settings_layers
   printf '%s\n' "$envfile" | guest 'mkdir -p ~/.config/recinto && cat > ~/.config/recinto/environment.env'
   printf '%s\n' "$session" | guest 'cat > ~/.config/recinto/session-env'
@@ -425,7 +427,8 @@ step_repos() {
 
 step_ops() {
   need_running
-  local kind host group repos r tmpl ops old_login
+  local kind host group repos r tmpl ops old_login ops_env line name value ops_files=""
+  local file_re='^login/[A-Za-z0-9][A-Za-z0-9._-]*$' own_re='^login/(glab|gitconfig|kubeconfig-exec|reserved-.*)$'
   kind=$(y .forge.kind); host=$(y .forge.host); group=$(y .forge.group)
   [ "$kind" = gitlab ] || die "the ops step supports the forge kind gitlab only"
   [[ "$CO" =~ ^[A-Za-z0-9._-]+$ ]] && [[ "$group" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the id or the forge group has a character that is not allowed"
@@ -437,6 +440,17 @@ step_ops() {
     [[ "$r" =~ ^[A-Za-z0-9._/-]+$ ]] || die "ops.repositories has an entry with a character that is not allowed"
     repos="${repos:+$repos, }$r"
   done < <(yq -r '(.ops.repositories // [])[]' "$DEF")
+  # The variables of the ops session only. The four variables of the ops identity stay with the step.
+  ops_env=$(session_env .ops.session_env)
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    name="${line%%=*}"; value="${line#*=}"
+    case "$name" in GLAB_CONFIG_DIR|GIT_CONFIG_GLOBAL|KUBECONFIG) die "ops.session_env: the ops step owns the name $name" ;; esac
+    case "$value" in login/*) ;; *) continue ;; esac
+    [[ "$value" =~ $file_re ]] || die "ops.session_env: the value of $name must be login/ and one file name"
+    if [[ "$value" =~ $own_re ]]; then die "ops.session_env: the value of $name names a file that the ops step or a reserved credential uses"; fi
+    ops_files="$ops_files $name=$value"
+  done <<<"$ops_env"
   tmpl="$RECINTO_HOME/ops-templates/ops-agent.md.tmpl"
   [ -f "$tmpl" ] && [ -f "$RECINTO_HOME/guest/ops-agent.sh" ] || die "no template at $tmpl, or no guest/ops-agent.sh. Run install.sh of the Recinto folder"
   [ -n "$(environment_id)" ] || die "the environment is not paired. Run: recinto-bootstrap $CO orca"
@@ -447,6 +461,7 @@ step_ops() {
   COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$RECINTO_HOME/guest" ops-agent.sh \
     | guest "mkdir -p $GUEST_DIR && tar xf - -C $GUEST_DIR"
   guest 'mkdir -p ~/.config/recinto/ops-agent && cat > ~/.config/recinto/ops-agent/ops-agent.md.tmpl' < "$tmpl"
+  printf '%s\n' "$ops_env" | guest 'cat > ~/.config/recinto/ops-agent/session-env'
   if [ -f "$OPS_COMPANY_LAYER" ]; then
     guest 'cat > ~/.config/recinto/ops-agent/ops.md' < "$OPS_COMPANY_LAYER"
   else
@@ -485,11 +500,17 @@ step_ops() {
       echo "Then run this step again. When it says that the ops login works, you can delete the Mac copy."
     fi
   fi
+  for line in $ops_files; do
+    echo
+    echo "The file of ${line%%=*} in ops.session_env. Only the ops agent uses it. To place it, run:"
+    echo "  limactl shell --workdir / $CO bash -lc 'umask 077; cat > $ops/${line#*=} && chmod 600 $ops/${line#*=}' < <path of the file on the Mac>"
+  done
   echo
-  echo "Reserved cluster credential, for one approved plan only. To place a short-lived kubeconfig, run:"
-  echo "  limactl shell --workdir / $CO bash -lc 'umask 077; cat > $ops/login/kubeconfig-exec && chmod 600 $ops/login/kubeconfig-exec' < <path of the kubeconfig file>"
+  echo "Reserved credential, for one approved plan only: a short-lived file for any tool, such as a kubeconfig"
+  echo "or the keys of a cloud CLI. Choose a <name>. To place the file, run:"
+  echo "  limactl shell --workdir / $CO bash -lc 'umask 077; cat > $ops/login/reserved-<name> && chmod 600 $ops/login/reserved-<name>' < <path of the file on the Mac>"
   echo "The ops agent cannot remove it. To remove it when the plan is done, run:"
-  echo "  limactl shell --workdir / $CO rm -f $ops/login/kubeconfig-exec"
+  echo "  limactl shell --workdir / $CO rm -f $ops/login/reserved-<name>"
 
   # A worker without --keep-open closes when it reports and has no tab, so nobody can approve there.
   cat <<EOF

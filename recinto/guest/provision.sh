@@ -17,6 +17,8 @@ sudo apt-get update -qq
 # shellcheck disable=SC2086
 sudo apt-get install -y -qq build-essential git curl unzip jq tmux nodejs npm python3 python3-venv pipx $RECINTO_APT >/dev/null 2>&1
 mkdir -p ~/.local/bin
+# On a new VM the login shell started before this folder was there, so it is not on the PATH yet.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
 
 # Go: the newest patch release of the minor version that the definition names, from go.dev.
 if [ -n "${RECINTO_GO:-}" ]; then
@@ -144,7 +146,7 @@ systemctl --user enable -q recinto-orca.service
 EXTRA=""
 [ -z "${RECINTO_YARN:-}" ] || EXTRA="$EXTRA | yarn $(PATH="$SYSTEM_PATH" yarn --version 2>/dev/null || echo none)"
 [ -z "${RECINTO_AWSCLI:-}" ] || EXTRA="$EXTRA | aws $(aws --version 2>/dev/null | sed -n 's|^aws-cli/\([0-9.]*\) .*|\1|p' || true)"
-echo "node ${NODE_STATE:-$(node --version)} | go $(go version | cut -d' ' -f3) | python $(python3 --version | cut -d' ' -f2) | pnpm $(PATH="$SYSTEM_PATH" pnpm --version 2>/dev/null || echo none) | bun $(~/.local/bin/bun --version 2>/dev/null || echo none) | docker $(docker --version | cut -d' ' -f3 | tr -d ,) | claude $(claude --version | cut -d' ' -f1)$EXTRA"
+echo "node ${NODE_STATE:-$(node --version)} | go $(go version 2>/dev/null | cut -d' ' -f3 | grep . || echo none) | python $(python3 --version | cut -d' ' -f2) | pnpm $(PATH="$SYSTEM_PATH" pnpm --version 2>/dev/null || echo none) | bun $(~/.local/bin/bun --version 2>/dev/null || echo none) | docker $(docker --version | cut -d' ' -f3 | tr -d ,) | claude $(claude --version | cut -d' ' -f1)$EXTRA"
 echo "data disk: $D"
 echo "memory: $(free -m | awk '/^Mem:/ { print $2 }') MiB, swap: $(free -m | awk '/^Swap:/ { print $2 }') MiB"
 echo "git token placed: $([ -s ~/.config/recinto/credentials/git-token ] && echo yes || echo no) | kubeconfig placed: $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo yes || echo no) | crisol templates placed: $([ -d ~/.claude/skills/crisol-bootstrap/templates/crisol-feat ] && echo yes || echo no)"

@@ -26,6 +26,8 @@ LOGIN="$OPS/login"
 GITCONFIG="$LOGIN/gitconfig"
 KUBE_RO="$HOME/.config/recinto/credentials/kubeconfig-ro"
 KUBE_EXEC="$LOGIN/kubeconfig-exec"
+ENV_LIST="$STAGE/session-env"
+ENV_KEYS="$OPS/.claude/recinto-env-keys"
 STATE="$HOME/.claude.json"
 KIND=""
 HOST=""
@@ -73,16 +75,31 @@ print_logins() {
   [ "$KIND" = gitlab ] || login="not checked, the ops agent supports the forge kind gitlab only"
   echo "ops login    $login ($LOGIN/glab)"
   echo "ops cluster  read-only kubeconfig $([ -s "$KUBE_RO" ] && echo placed || echo missing) ($KUBE_RO)"
-  if [ -e "$KUBE_EXEC" ]; then
-    echo "ops reserved kubeconfig PRESENT ($KUBE_EXEC). It must be there only while an approved plan runs. Remove it when no plan runs"
-  else
-    echo "ops reserved kubeconfig absent, as it must be outside an approved plan"
-  fi
+  # A reserved credential is login/reserved-<name>. kubeconfig-exec is the name of an older version.
+  local f reserved=none
+  for f in "$LOGIN"/reserved-* "$KUBE_EXEC"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    reserved=present
+    echo "ops reserved PRESENT ($f). It must be there only while an approved plan runs. Remove it when no plan runs"
+  done
+  [ "$reserved" = present ] || echo "ops reserved none, as it must be outside an approved plan"
+}
+# Print the variables that the ops step wrote from ops.session_env, and the state of each file in login/.
+print_env() {
+  local k v names="" files=""
+  [ -s "$ENV_KEYS" ] || return 0
+  while IFS= read -r k; do
+    names="${names:+$names, }$k"
+    v=$(jq -r --arg k "$k" '.env[$k] // ""' "$SETTINGS" 2>/dev/null || true)
+    case "$v" in "$LOGIN"/*) files="$files, file login/${v#"$LOGIN"/} $([ -s "$v" ] && echo placed || echo missing)" ;; esac
+  done < "$ENV_KEYS"
+  echo "ops env      $names$files"
 }
 
 cmd_setup() {
   [ $# = 5 ] || die "setup needs the company, the forge kind, the host, the group and the repositories"
   local co="$1" group="$4" repos="$5" v tmpl layer drop rendered role old new folder_state role_state git_state settings_file_state trust_state tmp
+  local line name value want='{}' prev='[]' removed
   KIND="$2"; HOST="$3"
   [ "$KIND" = gitlab ] || die "the ops agent supports the forge kind gitlab only"
   # sed renders the template, so a value must not hold a character that sed reads as a command.
@@ -102,9 +119,32 @@ cmd_setup() {
   ! grep -q '{{' <<<"$rendered" || die "the template has a placeholder that this script does not know"
   role=$(printf '<!-- recinto: generic -->\n%s' "$rendered")
   [ ! -f "$layer" ] || role=$(printf '%s\n\n<!-- recinto: company -->\n%s' "$role" "$(cat "$layer")")
+  # The variables of ops.session_env. The bootstrap applies the same rules on the Mac.
+  [ -f "$ENV_LIST" ] || ENV_LIST=/dev/null
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    name="${line%%=*}"; value="${line#*=}"
+    [[ "$line" == *=* ]] && [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "a line of $ENV_LIST has no valid name. The step changed nothing"
+    if [[ "$name" =~ TOKEN|SECRET|PASSWORD|_KEY$ ]]; then die "the name $name looks like a secret. The step changed nothing"; fi
+    case "$name" in GLAB_CONFIG_DIR|GIT_CONFIG_GLOBAL|KUBECONFIG) die "the ops step owns the variable $name. The step changed nothing" ;; esac
+    # A value that starts with login/ is a file in the login folder. One with ~/ is a path in the home folder.
+    case "$value" in
+      login/*) value="${value#login/}"; [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "the value of $name must be one file name in login/. The step changed nothing"; v="$LOGIN/" ;;
+      \~/*) value="${value#\~/}"; v="$HOME/" ;;
+      *) v="" ;;
+    esac
+    [[ "$value" =~ ^[A-Za-z0-9\ ._/@=:+-]*$ ]] || die "the value of $name has a character that is not allowed. The step changed nothing"
+    want=$(jq -c --arg k "$name" --arg v "$v$value" '. + {($k): $v}' <<<"$want")
+  done < "$ENV_LIST"
+  # The keys that an earlier run wrote. A key that is not in this list belongs to a person and stays.
+  [ ! -s "$ENV_KEYS" ] || prev=$(jq -Rnc '[inputs | select(length > 0)]' "$ENV_KEYS")
+  removed=$(jq -rn --argjson want "$want" --argjson prev "$prev" '$prev - ($want | keys) | join(", ")')
   if [ -s "$SETTINGS" ]; then old=$(cat "$SETTINGS"); else old='{}'; fi
-  new=$(jq --arg g "$LOGIN/glab" --arg c "$GITCONFIG" --arg k "$KUBE_RO" --arg v "$(token_var "$KIND")" \
+  # The four variables of the ops identity come last, so a definition cannot override them.
+  new=$(jq --arg g "$LOGIN/glab" --arg c "$GITCONFIG" --arg k "$KUBE_RO" --arg v "$(token_var "$KIND")" --argjson want "$want" --argjson prev "$prev" \
     'if type != "object" then error("not an object") else . end
+     | reduce ($prev - ($want | keys))[] as $r (.; del(.env[$r]))
+     | .env = ((.env // {}) + $want)
      | .env.GLAB_CONFIG_DIR = $g | .env.GIT_CONFIG_GLOBAL = $c | .env.KUBECONFIG = $k | .env[$v] = ""' <<<"$old" 2>/dev/null) && [ -n "$new" ] \
     || die "$SETTINGS is not a JSON object. The step changed nothing"
   [ ! -f "$STATE" ] || jq -e 'type == "object"' "$STATE" >/dev/null 2>&1 || die "$STATE is not a JSON object. The step changed nothing"
@@ -137,6 +177,7 @@ EOF
   chmod 600 "$GITCONFIG"
 
   settings_file_state=$(printf '%s\n' "$new" | put "$SETTINGS")
+  if [ "$want" = '{}' ]; then rm -f "$ENV_KEYS"; else jq -r 'keys[]' <<<"$want" | put "$ENV_KEYS" >/dev/null; fi
 
   # Claude Code asks no trust question in a folder that has this entry. The folder is not a git
   # repository, so the key is the path of the folder.
@@ -157,6 +198,8 @@ EOF
   echo "ops folders  login (mode $(stat -c %a "$LOGIN" 2>/dev/null || stat -f %Lp "$LOGIN")), repos, records"
   echo "ops git      $git_state ($GITCONFIG)"
   echo "ops settings $settings_file_state ($SETTINGS)"
+  print_env
+  [ -z "$removed" ] || echo "ops env      removed from the settings: $removed"
   echo "ops trust    $trust_state ($STATE)"
   print_logins
 }
@@ -171,6 +214,7 @@ cmd_status() {
   echo "ops folder   present ($OPS)"
   echo "ops role     $([ -s "$ROLE" ] && echo present || echo "absent. Run the ops step") ($ROLE)"
   echo "ops settings $(settings_state) ($SETTINGS)"
+  print_env
   print_logins
 }
 
