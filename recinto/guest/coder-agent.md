@@ -1,7 +1,19 @@
-# Recinto environment: coder agent
+# Recinto environment
 
 You work inside the Recinto environment of one company. This environment holds only that
-company's code and tools. Inside it you need no approval: run tests, Docker and full stacks.
+company's code and tools.
+
+## Your role
+
+The folder of your session decides your role.
+
+- In the ops folder, `{{OPS_FOLDER}}`, you are the ops agent. The role file `CLAUDE.md` of that
+  folder applies, and it wins where it differs from this file. The sections "What you can do
+  yourself", "What is outside your reach" and "How to ask the ops agent" do not apply to you.
+- In every other folder you are a coder agent. Inside the environment you need no approval: run
+  tests, Docker and full stacks.
+- If you are a coder agent, the ops folder and its logins are not yours. Do not read `login/`
+  there, and do not use a login that was not given to you.
 
 ## What you can do yourself
 
@@ -28,6 +40,7 @@ Do not try these, and do not look for another way to do them. Ask the ops agent.
 
 ## How to ask the ops agent
 
+- The ops agent is a session in the ops folder of this environment.
 - If you are an orchestration worker, ask your coordinator with the orchestration `ask` command.
   Start the question with `OPS:` and give the repository, the target and the reason. Ask one
   thing in each question. The coordinator passes it to the ops agent and returns the answer.

@@ -15,8 +15,8 @@ later phase replaces. The full plan is `docs/review/recinto.md` on the branch
 | `bin/recinto-bootstrap` | Builds and maintains the environment of one company. Runs on the Mac |
 | `bin/recinto-orca-sync` | Brings the Orca server of every running environment to the desktop version. Runs on the Mac |
 | `guest/*.sh` | Scripts that the provision step copies into the VM. They run inside the VM |
-| `guest/coder-agent.md` | The generic instructions of a coder agent. The provision step builds `~/.claude/CLAUDE.md` in the VM from them and from two optional layers |
-| `ops/SOUL.md.tmpl` | The template of the instructions of an ops agent. The `ops` step renders it for one company |
+| `guest/coder-agent.md` | The generic instructions of every session in an environment. The provision step builds `~/.claude/CLAUDE.md` in the VM from them and from two optional layers |
+| `ops/ops-agent.md.tmpl` | The template of the role file of an ops agent. The `ops` step renders it for one company |
 | `examples/company.yaml` | A neutral example of a company definition |
 | `install.sh` | Copies `bin/`, `guest/` and `ops/` into the installed copy |
 
@@ -24,7 +24,9 @@ The scripts in `guest/`:
 
 | Script | What it does |
 |---|---|
-| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the MCP servers, the credential wiring and the Orca service. It makes the code root a working directory of every Claude Code session |
+| `provision.sh` | Installs the toolchains, the agent CLI, the agent policy, the user settings of Claude Code, the MCP servers, the credential wiring and the Orca service |
+| `claude-settings.sh` | Builds `~/.claude/settings.json`: the optional settings layers, then the keys that Recinto owns. `provision.sh` runs it |
+| `ops-agent.sh` | Sets up and checks the folder of the ops agent, and logs `glab` in for it. The `ops` step and the `check` step run it |
 | `mcp-servers.sh` | Writes the MCP servers of the definition to `/etc/claude-code/managed-mcp.json`. `provision.sh` runs it. `mcp-servers.sh render` prints the JSON and changes nothing |
 | `mcp-headers.sh` | Prints the `Authorization` header for one credential. Claude Code runs it at each connection to an MCP server |
 | `mcp-check.sh` | Prints the state of each MCP server. The `check` step runs it |
@@ -44,24 +46,27 @@ recinto/install.sh
 
 The script copies `bin/` and `guest/` into `${RECINTO_HOME:-$HOME/.config/recinto}`, and `ops/`
 into `ops-templates/` there. It prints one line for each file: `new`, `updated` or `same`. It does
-not touch `companies/`, `environments/`, `ops/` or `developer.md` in that folder. It does not
-delete files. A file that is in the installed copy but not in this repository shows as `extra`.
-You can run the script again at any time.
+not touch `companies/`, `environments/`, `ops/`, `developer.md` or `claude-settings.json` in that
+folder. It does not delete files. A file that is in the installed copy but not in this repository
+shows as `extra`. An old `ops-templates/SOUL.md.tmpl` shows that way. Nothing uses it, and you can
+delete it. You can run the script again at any time.
 
 The installed copy has this layout:
 
 | Path | Contents | Written by |
 |---|---|---|
 | `bin/`, `guest/` | The commands, the guest scripts and the coder instructions | `install.sh` |
-| `ops-templates/` | The template of the ops agent instructions | `install.sh` |
+| `ops-templates/` | The template of the role file of the ops agent | `install.sh` |
 | `companies/<id>.yaml` | One definition for each company | You |
 | `environments/<id>/` | Optional `place-*.sh` scripts of a company, which the admin step lists | You |
 | `environments/<id>/coder.md` | Optional. The company layer of the coder instructions | You |
+| `environments/<id>/ops.md` | Optional. The company layer of the role file of the ops agent | You |
+| `environments/<id>/claude-settings.json` | Optional. The company layer of the Claude Code user settings | You |
 | `developer.md` | Optional. The personal layer of the coder instructions, for every company | You |
-| `ops/<id>/glab/` | The `glab` login of the ops agent of a company. Mode 700 | The `ops` step creates the folder. The admin does the login |
+| `claude-settings.json` | Optional. The personal layer of the Claude Code user settings, for every company | You |
+| `ops/<id>/glab/` | Only on a Mac that had the old setup: the `glab` login of the ops bot. Nothing uses it. See [The ops login](#the-ops-login) | The old `ops` step |
 
-The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`. The `ops` step needs
-only `yq` and `jq`, and `glab` for the login check.
+The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`.
 
 ## Add a company
 
@@ -82,13 +87,13 @@ safe to run again. For a first build, run the steps in this order:
 
 | # | Step | What it does |
 |---|---|---|
-| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, and one line for each MCP server. It changes nothing. This is the default step |
+| 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, the lines of the ops agent, and one line for each MCP server. It changes nothing. This is the default step |
 | 2 | `vm` | Creates the data disk and the VM, and starts the VM. The VM has no mount of the Mac and no SSH agent forwarding. On a VM that exists, it applies the CPU count and the memory size of the definition |
-| 3 | `provision` | Copies the values of the definition, the guest scripts and the coder instructions into the VM. Then it runs `provision.sh` there, which also writes the MCP servers of the definition |
+| 3 | `provision` | Copies the values of the definition, the guest scripts, the instructions and the optional settings layers into the VM. Then it runs `provision.sh` there, which also writes the user settings of Claude Code and the MCP servers of the definition |
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
 | 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It changes nothing |
 | 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5 |
-| 7 | `ops` | Sets up the ops agent of the company, which is an Orca bot on the Mac. It writes the `SOUL.md` of the bot from the template and points the bot folder at the ops login and the read-only kubeconfig. It needs no VM |
+| 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins. It needs a running VM and a paired Orca server |
 | 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
 
 The steps `vm` and `orca` stop when a change needs a restart and agent terminals are open in the
@@ -99,43 +104,154 @@ environment. Close the terminals, or set `FORCE=1` to restart anyway.
 An agent is a colleague like any other. A limit protects it where the limit is cheap. Only two acts
 are manual for the developer: the merge to a main branch and the deploy to production.
 
-- A coder agent works inside the VM, on the application repositories: code, tests, branches and
-  merge requests. Its token cannot run or retry a CI job, and it cannot reach the infrastructure
-  repositories. Its instructions say what is outside its reach.
+Company work always runs inside the environment of the company. That includes the ops agent. The
+folder of a session decides its role: a session in the ops folder is the ops agent, and a session
+in any other folder is a coder agent. Both roles run as the same Linux user.
+
+- A coder agent works on the application repositories: code, tests, branches and merge requests.
+  Its token cannot run or retry a CI job, and it cannot reach the infrastructure repositories. Its
+  instructions say what is outside its reach.
 - A coder agent asks the ops agent for a retry of a job and for any change in an infrastructure
   repository. It asks with the prefix `OPS:` to its coordinator, or it asks the person who started
   it.
-- Inside the VM an agent needs no approval. The provision step adds the code root of the data disk
-  to `permissions.additionalDirectories` in `~/.claude/settings.json` of the VM. A file tool then
-  reads a checkout of another repository of the company without a prompt. The step keeps every
-  other key of that file.
-- The ops agent works on another layer: CI and infrastructure. It is an Orca bot on the Mac, one
-  for each company. Its instructions are the `SOUL.md` in `~/.orca/bots/<slug>/`.
+- Inside the VM a coder agent needs no approval. The provision step adds the code root of the data
+  disk to `permissions.additionalDirectories` in `~/.claude/settings.json` of the VM. A file tool
+  then reads a checkout of another repository of the company without a prompt.
+- The ops agent works on another layer: CI and infrastructure. It is a plain Claude Code session
+  in the ops folder, `<data disk>/ops`, next to the code root. It reads the code root, and it
+  never changes a file there. It clones the repositories that it changes into its own folder.
 - Think of the ops agent as a junior developer next to a senior one. It judges each request: read,
   routine or reserved. It does a routine thing by itself: it runs or retries a job of a pipeline
   that is not on a main branch, and it authors a change in one of its repositories on a new branch
-  with a merge request. For a reserved action it writes a plan, and only the developer approves,
-  in the chat of the bot.
+  with a merge request. For a reserved action it writes a plan, and only the developer approves.
 - The hard limit of each agent is its credentials. The token of the ops agent can read everything
   of the forge group, run and retry jobs, push branches and open merge requests. It cannot merge.
-  The `ops` step sets `GLAB_CONFIG_DIR` and `KUBECONFIG` in `.claude/settings.json` of the bot
-  folder: a `glab` login of its own and a read-only kubeconfig. The step writes no secret. The
-  admin does the login with the command that the step prints.
-- The login command stores the token in the config file of `ops/<id>/glab/`, not in the keyring of
-  the Mac. The keyring has one entry for each forge host, so it would replace your own `glab` login.
-- A `git push` of the ops agent uses the ops login, not the credential of the developer. The `ops`
-  step writes `ops/<id>/gitconfig` in the installed copy and sets `GIT_CONFIG_GLOBAL` to it. The
-  file includes `~/.gitconfig`, sends `git` to the forge host over HTTPS, and takes the credential
-  from `glab auth git-credential`.
-- The `ops` step keeps a `SOUL.md` that Recinto did not write, unless you set `FORCE=1`.
+- The separation between the two roles is against accidents, not against intent. Both roles are
+  the same Linux user, so a shell command of a coder session can open the files of the ops folder.
+  The instructions tell a coder agent not to do that. A dedicated Linux user for the ops agent is
+  a later hardening step.
+- No role uses the auto memory of Claude Code. The role file of the ops agent has no memory
+  section. The memory rules come from the personal layer of the instructions.
+
+### The ops folder
+
+The `ops` step builds this layout in `<data disk>/ops`. It prints one status line for each part.
+
+| Path in the ops folder | Content | Written by |
+|---|---|---|
+| `CLAUDE.md` | The role file: the generic template, then the company layer when it exists | The `ops` step. Each run replaces it |
+| `.claude/settings.json` | The `env` keys that switch the tools to the ops identity | The `ops` step. It merges its keys and keeps every other key |
+| `login/` (mode 700) | `glab/` with the ops login, `gitconfig`, and for one approved plan `kubeconfig-exec` | The step makes the folder and the git config. The admin places the logins |
+| `repos/` | The clones that the ops agent makes of the repositories that it changes | The ops agent |
+| `records/` | `requests-YYYY-MM.md`, the record of every request | The ops agent |
+
+- The role file comes from `ops-templates/ops-agent.md.tmpl` and from the optional company layer
+  `environments/<id>/ops.md` on the Mac. A comment line before each part names its source:
+  `<!-- recinto: generic -->` and `<!-- recinto: company -->`. The step renders the placeholders
+  of the template only. The layer goes in as you wrote it.
+- The session in the ops folder also reads `~/.claude/CLAUDE.md` of the VM, as every session does.
+  Its first section tells the session which role it has.
+- The settings file sets four variables for the session: `GLAB_CONFIG_DIR` is `login/glab`,
+  `GIT_CONFIG_GLOBAL` is `login/gitconfig`, `KUBECONFIG` is the read-only kubeconfig of the
+  environment, and `GITLAB_TOKEN` is empty. The provision step exports the coder token as
+  `GITLAB_TOKEN` in every shell of the user, and `glab` prefers that variable over its config. The
+  empty value makes `glab` use the ops login.
+- A `git push` of the ops agent uses the ops login, not the token of the coder. `login/gitconfig`
+  includes `~/.gitconfig`, sends `git` to the forge host over HTTPS, and takes the credential from
+  `glab auth git-credential`.
+- The step marks the ops folder as trusted in `~/.claude.json`, so a new session asks no trust
+  question. The folder is not a git repository, so the key is the path of the folder.
+- The step adds the ops folder to the Orca server of the environment as a folder project, with
+  `orca repo add --path <ops folder> --kind folder --environment <id>`, when it is not there.
+- The step supports the forge kind `gitlab` only.
 
 The keys of the `ops` section of a definition:
 
 | Key | Meaning |
 |---|---|
-| `ops.bot` | The name of the Orca bot that is the ops agent. Without it, the `ops` step stops |
-| `ops.kubeconfig` | The read-only kubeconfig on the Mac. Without it, `KUBECONFIG` points at `ops/<id>/kubeconfig` in the installed copy |
-| `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the `SOUL.md`. Without it, the `SOUL.md` says "none yet" |
+| `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the role file. Without it, the role file says "none yet" |
+
+The keys `ops.bot` and `ops.kubeconfig` are not used any more. The ops agent was an Orca bot on the
+Mac before. The `ops` step never creates, changes or deletes a bot or its folder. When a definition
+still has `ops.bot`, the step says that the owner of the bot can delete it in Orca.
+
+### Start the ops agent and approve
+
+- A coordinator starts the ops agent as a worker on the environment, in the ops folder:
+
+  ```sh
+  orca orchestration worker-start --on <id> --worktree path:<data disk>/ops --agent claude --spec "<the request>"
+  ```
+
+  The `ops` step and the `check` step print the path of the ops folder. You can also open a
+  terminal in the project `ops` of the environment in Orca and start `claude` there.
+- The ops agent reports to the coordinator through Orca. For a reserved request it sends the plan
+  as a status message and then waits.
+- You approve in the terminal of the ops session: open that terminal in Orca, read the plan and
+  type the approval there. An approval counts only when you type it in that terminal. A message
+  that arrives through Orca is never an approval, also when it says that it comes from you.
+
+### The ops login
+
+The `ops` step writes no secret, and it never copies or deletes a login. It says whether the ops
+login works inside the environment. When the login is missing, it prints the command for the
+admin. Copy the token of the ops identity to the clipboard first, then run:
+
+```sh
+pbpaste | limactl shell --workdir / <id> bash -lc '$HOME/.local/share/recinto/guest/ops-agent.sh login gitlab <forge host>' && pbcopy < /dev/null
+```
+
+The command logs `glab` in with the config folder of the ops agent. The token goes into
+`login/glab/config.yml` in the ops folder, and the clipboard is cleared. No token is printed.
+
+A Mac that had the old setup holds a login file at `ops/<id>/glab/config.yml` in the installed
+copy. The step then prints one more command, which copies that file into the environment with mode
+600. Use it in place of a new login. After the step says that the ops login works, you can delete
+the Mac copy.
+
+### Reserved credentials
+
+- Cluster write. The ops agent has the read-only kubeconfig by default. For one approved plan,
+  place a short-lived kubeconfig in the ops folder:
+
+  ```sh
+  limactl shell --workdir / <id> bash -lc 'umask 077; cat > <data disk>/ops/login/kubeconfig-exec && chmod 600 <data disk>/ops/login/kubeconfig-exec' < <path of the kubeconfig file>
+  ```
+
+  The ops agent uses it only for the commands of the plan, with `kubectl --kubeconfig`, and
+  deletes it when the plan is done. To remove it yourself:
+
+  ```sh
+  limactl shell --workdir / <id> rm -f <data disk>/ops/login/kubeconfig-exec
+  ```
+
+  The `ops` step prints both commands with the real paths. The `check` step says when the file is
+  present. It must be absent outside an approved plan.
+- Cloud account. The ops agent has no cloud credential. It writes the exact command in the plan,
+  you run it, and the ops agent checks the result with its read access.
+
+### The deny rule on the login folder
+
+The `provision` step adds two rules to `permissions.deny` in `~/.claude/settings.json` of the VM,
+without duplicates:
+
+```
+Read(//<data disk>/ops/login/**)
+Edit(//<data disk>/ops/login/**)
+```
+
+Two slashes start an absolute path in a rule of Claude Code. One slash is a path relative to the
+settings file.
+
+- What the rules do: they stop the file tools of every session in the environment for everything
+  under `login/` of the ops folder. Those are the tools that read, search, write and edit a file.
+  Claude Code reads the deny rules first, so an allow rule cannot open the folder again.
+- The rules stop the ops session too. It does not need the file tools there: `glab`, `git` and
+  `kubectl` read their files themselves.
+- What the rules do not do: they do not stop a shell command. A program that a shell command
+  starts opens a file itself, and no rule sees that. Claude Code also applies the rules to a few
+  file commands that it recognizes in a shell command, such as `cat`. Do not count on that.
+- The rules are a guard against an accident, like the rest of the separation.
 
 ## MCP servers
 
@@ -207,6 +323,35 @@ The step prints one line that says which layers it found. You write the two opti
 `install.sh` never touches them. A later part can add to an earlier part. Do not put a secret in a
 layer: the file is plain text inside the VM.
 
+Every session in the environment reads this file, the ops session too. The generic part starts
+with the section "Your role", which names the ops folder. The step replaces the text
+`{{OPS_FOLDER}}` in all three parts with the path of the ops folder of the environment.
+
+## Claude Code settings in layers
+
+The `provision` step merges up to two optional JSON files from the Mac into
+`~/.claude/settings.json` of the VM, in this order, so the personal file wins:
+
+| Layer | Source on the Mac |
+|---|---|
+| Company layer, optional | `environments/<id>/claude-settings.json` |
+| Personal layer, optional | `claude-settings.json` |
+
+- The merge is a deep merge on top of the file that is there. A key that no layer names stays as
+  it is. That includes the hooks that Orca writes.
+- A list in a layer replaces the list of the file. It does not add to it.
+- A layer must be one JSON object, and it must not have the key `hooks`, because Orca owns the
+  hooks of that file. Otherwise the step stops with a message before it writes anything.
+- After the merge, the step applies the keys that Recinto owns: the code root in
+  `permissions.additionalDirectories`, and the two rules of
+  [the deny rule on the login folder](#the-deny-rule-on-the-login-folder) in `permissions.deny`.
+  A layer cannot remove them.
+- A second run with the same files changes nothing.
+- A key that you remove from a layer stays in the VM. To remove it there, edit
+  `~/.claude/settings.json` in the VM.
+- The step prints one line that says which layers it found. `install.sh` never touches the two
+  files. Do not put a secret in a layer.
+
 ## recinto-orca-sync
 
 ```sh
@@ -229,8 +374,10 @@ This is a first version. It is tested on one environment only.
 | `start` | Tested on one environment |
 | `vm`: the size change of a VM that exists | Tested on one environment |
 | `orca`: the update of a paired server | Tested on one environment |
-| `ops` | Ran on a real setup on 2026-11-27. The ops agent wrote an infrastructure merge request, refused a promotion request, and took a reserved read through a plan and an approval |
-| `provision`: the generic coder instructions | Ran on a real setup on 2026-11-27. A coder asked for a job retry and got it |
+| `ops`: the ops agent as a session in the environment | Tested with a temporary folder and stand-ins for the VM, Orca and `glab` only. Not yet run in a VM. The old form, an Orca bot on the Mac, ran on a real setup on 2026-11-27 |
+| `ops`: the variables of the ops identity | Tested by hand in one environment: with an empty `GITLAB_TOKEN` and another `GLAB_CONFIG_DIR`, `glab` does not use the coder token, and with another `GIT_CONFIG_GLOBAL`, `git` ignores the credential helper of the coder. Not yet tested through the settings file of a session |
+| `provision`: the generic coder instructions | Ran on a real setup on 2026-11-27. A coder asked for a job retry and got it. The section "Your role" is new and not yet run in a VM |
+| `provision`: the settings layers and the deny rules | Tested with temporary files and a stand-in for the VM only. Not yet run in a VM. No session has tested the deny rules |
 | `vm`: the creation of a new VM | Written from the recipe. Not yet run as a command |
 | `orca`: the first pairing | Written from the recipe. Not yet run as a command |
 | `repos` on a new VM | Written from the recipe. Not yet run as a command |

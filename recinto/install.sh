@@ -1,7 +1,9 @@
 #!/bin/bash
 # Copies bin/, guest/ and ops/ of this folder into the installed copy that the Mac runs. The folder
-# ops/ goes to ops-templates/, because ops/ in the installed copy holds credentials. It never
-# touches the files of the developer: companies/, environments/, ops/ and developer.md.
+# ops/ goes to ops-templates/, because ops/ in the installed copy can hold a login of the old
+# setup. It never touches the files of the developer: companies/, environments/, ops/,
+# developer.md and the settings layers, which are claude-settings.json and
+# environments/<id>/claude-settings.json.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,4 +47,4 @@ for pair in bin:bin guest:guest ops:ops-templates; do
     [ -e "$SRC/$from/$name" ] || echo "extra    $dir/$name (not in the repository, left in place)"
   done
 done
-echo "Not touched: companies/, environments/, ops/ and developer.md"
+echo "Not touched: companies/, environments/ (with each claude-settings.json), ops/, developer.md and claude-settings.json"

@@ -1,7 +1,8 @@
 #!/bin/bash
-# Runs inside the environment. Installs the toolchains, the agent CLI, the agent policy, the MCP
-# servers, the credential wiring and the services. It reads ~/.config/recinto/environment.env, which
-# the bootstrap writes from the company definition. No secrets. Safe to run again.
+# Runs inside the environment. Installs the toolchains, the agent CLI, the agent policy, the user
+# settings of Claude Code, the MCP servers, the credential wiring and the services. It reads
+# ~/.config/recinto/environment.env, which the bootstrap writes from the company definition.
+# No secrets. Safe to run again.
 set -euo pipefail
 . "$HOME/.config/recinto/environment.env"
 GUEST="$HOME/.local/share/recinto/guest"
@@ -63,14 +64,9 @@ if [ ! -f "$POLICY" ]; then
   sudo mkdir -p /etc/claude-code
   echo '{"permissions":{"defaultMode":"auto","disableBypassPermissionsMode":"disable"}}' | sudo tee "$POLICY" >/dev/null
 fi
-mkdir -p ~/.claude
-[ -f ~/.claude/settings.json ] || echo '{"permissions":{"defaultMode":"auto"}}' > ~/.claude/settings.json
-# The code root is a working directory of every session, so a file tool needs no approval there.
-CS=~/.claude/settings.json
-if ! jq -e --arg d "$D/code" '.permissions.additionalDirectories // [] | any(. == $d)' "$CS" >/dev/null 2>&1; then
-  NEW=$(jq --arg d "$D/code" '.permissions.additionalDirectories += [$d]' "$CS" 2>/dev/null) || NEW=""
-  [ -z "$NEW" ] || printf '%s\n' "$NEW" > "$CS"
-fi
+# User settings of Claude Code: the layers of the developer, then the keys that Recinto owns. The
+# code root is a working directory of every session, so a file tool needs no approval there.
+SETTINGS_STATE=$("$GUEST/claude-settings.sh")
 # MCP servers: only the servers in the managed file load. The servers come from the definition.
 # Without a server in the definition, the admin owns the file, so an existing file stays.
 MCP_STATE=$("$GUEST/mcp-servers.sh")
@@ -124,6 +120,6 @@ echo "node $(node --version) | go $(go version | cut -d' ' -f3) | python $(pytho
 echo "data disk: $D"
 echo "memory: $(free -m | awk '/^Mem:/ { print $2 }') MiB, swap: $(free -m | awk '/^Swap:/ { print $2 }') MiB"
 echo "git token placed: $([ -s ~/.config/recinto/credentials/git-token ] && echo yes || echo no) | kubeconfig placed: $([ -s ~/.config/recinto/credentials/kubeconfig-ro ] && echo yes || echo no) | crisol templates placed: $([ -d ~/.claude/skills/crisol-bootstrap/templates/crisol-feat ] && echo yes || echo no)"
-echo "code root: $(jq -e --arg d "$D/code" '.permissions.additionalDirectories // [] | any(. == $d)' "$CS" >/dev/null 2>&1 && echo "$D/code is a working directory of every Claude Code session" || echo "NOT added. $CS is not a JSON object with a list of directories")"
+echo "$SETTINGS_STATE"
 echo "policy: $(jq -c . "$POLICY")"
 echo "$MCP_STATE"
