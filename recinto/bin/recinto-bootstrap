@@ -66,11 +66,29 @@ ops_bot_dir() {
   echo "${ORCA_BOTS_DIR:-$HOME/.orca/bots}/$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g')"
 }
 ops_glab_dir() { echo "$RECINTO_HOME/ops/$CO/glab"; }
-# Only the exit status counts. A token in a variable of this shell is not the login of the folder.
+# Run glab on the ops folder. A glab variable of this shell is not a setting of the folder.
+ops_glab() {
+  env -u GITLAB_TOKEN -u GITLAB_ACCESS_TOKEN -u OAUTH_TOKEN -u GLAB_USE_KEYRING -u USE_KEYRING \
+    GLAB_CONFIG_DIR="$(ops_glab_dir)" glab "$@"
+}
+# Only the exit status counts.
 ops_login() {
   command -v glab >/dev/null || return 1
-  env -u GITLAB_TOKEN -u GITLAB_ACCESS_TOKEN -u OAUTH_TOKEN GLAB_CONFIG_DIR="$(ops_glab_dir)" \
-    glab auth status --hostname "$(y .forge.host)" >/dev/null 2>&1
+  ops_glab auth status --hostname "$(y .forge.host)" >/dev/null 2>&1
+}
+# Print where the ops folder keeps its token: file, keyring or missing. $1 is the login state.
+ops_token_store() {
+  local host; host=$(y .forge.host)
+  command -v glab >/dev/null || { echo missing; return 0; }
+  # A folder that is set to the keyring ignores a token in its file.
+  case "$(ops_glab config get use_keyring --host "$host" 2>/dev/null)" in
+    1|t|T|true|TRUE|True) echo keyring; return 0 ;;
+  esac
+  # Only the length of the output counts. The token is never printed.
+  if [ -n "$(ops_glab config get token --host "$host" 2>/dev/null)" ]; then echo file
+  elif [ "${1:-}" = works ]; then echo keyring
+  else echo missing
+  fi
 }
 
 # Print the environment file that the guest scripts read. Bash inside the VM sources the file, so
@@ -103,8 +121,9 @@ EOF
 }
 
 step_check() {
-  local status bot
+  local status bot login
   status=$(vm_status); bot=$(y .ops.bot)
+  login=missing; ! ops_login || login=works
   echo "definition   $DEF"
   echo "vm           ${status:-absent}"
   echo "data disk    $(limactl disk list 2>/dev/null | awk -v n="$CO-data" '$1 == n { f = 1 } END { print (f ? "present" : "absent") }')"
@@ -114,7 +133,7 @@ step_check() {
   else
     echo "ops bot      absent (the definition names no ops bot)"
   fi
-  echo "ops login    $(ops_login && echo works || echo missing) ($(ops_glab_dir))"
+  echo "ops login    $login, token store $(ops_token_store "$login") ($(ops_glab_dir))"
   [ "$status" = Running ] || return 0
   echo "orca server  inside $(guest "$GUEST_DIR/orca-server.sh version 2>/dev/null || echo none"), desktop $(desktop_version), reachable $(orca worktree list --environment "$CO" >/dev/null 2>&1 && echo yes || echo no)"
   guest '
@@ -242,7 +261,7 @@ step_repos() {
 }
 
 step_ops() {
-  local bot kc host group repos r bot_dir ops_dir glab_dir gitconfig tmpl soul settings rendered soul_state old new settings_state login
+  local bot kc host group repos r bot_dir ops_dir glab_dir gitconfig tmpl soul settings rendered soul_state old new settings_state login store
   bot=$(y .ops.bot); kc=$(y .ops.kubeconfig); host=$(y .forge.host); group=$(y .forge.group)
   [ -n "$bot" ] || die "the definition names no ops bot. Add an ops section with a bot to $DEF"
   [ "$(y .forge.kind)" = gitlab ] || die "the ops step supports the forge kind gitlab only"
@@ -331,17 +350,30 @@ EOF
   fi
 
   login=missing; ! ops_login || login=works
+  store=$(ops_token_store "$login")
   echo "bot folder   $bot_dir"
   echo "SOUL.md      $soul_state"
   echo "repositories ${repos:-none yet (the definition lists no ops.repositories)}"
   echo "settings     $settings_state ($settings)"
   echo "glab login   $login ($glab_dir)"
+  case "$store" in
+    file) echo "token store  file" ;;
+    *) echo "token store  keyring or missing: run the command below again" ;;
+  esac
   echo "git config   written ($gitconfig)"
   echo "kubeconfig   $([ -f "$kc" ] && echo present || echo absent) ($kc)"
+  [ "$login" = missing ] || [ "$store" != file ] || return 0
+  echo
   if [ "$login" = missing ]; then
-    echo
     echo "The ops login is missing. Copy the token of the ops identity to the clipboard first. Then run:"
-    printf '  pbpaste | GLAB_CONFIG_DIR=%q glab auth login --hostname %q --stdin && pbcopy < /dev/null\n' "$glab_dir" "$host"
+  else
+    echo "The ops login works, but the ops folder does not hold its token. Copy the token of the ops identity to the clipboard first. Then run:"
+  fi
+  # The login writes the token to the config file of the ops folder, not to the keyring of the Mac.
+  printf '  pbpaste | GLAB_CONFIG_DIR=%q glab auth login --hostname %q --stdin --insecure-storage && pbcopy < /dev/null\n' "$glab_dir" "$host"
+  if [ "$store" = keyring ]; then
+    echo "The earlier login went to the keyring of the Mac and replaced your own glab login for $host. After the command above, log in again with your own glab:"
+    echo "  glab auth login --hostname $host"
   fi
 }
 
