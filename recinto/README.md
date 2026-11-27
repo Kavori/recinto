@@ -4,6 +4,9 @@ Recinto builds one isolated environment for each company: a Lima VM with its own
 The code, the toolchains, the agent CLIs and an Orca server run inside that VM, and the Orca desktop on the Mac pairs with it.
 A company definition in YAML, with no secrets, tells the commands what to build.
 
+To set up a new company from nothing, follow the guide [Set up a Recinto environment for a new
+company](docs/setup-a-company.md).
+
 This folder holds the first Recinto commands. The rest of this repository is the old setup, which a
 later phase replaces. The full plan is `docs/review/recinto.md` on the branch
 `review/isolation-allow-vs-deny`.
@@ -69,6 +72,9 @@ The installed copy has this layout:
 The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`.
 
 ## Add a company
+
+The guide [Set up a Recinto environment for a new company](docs/setup-a-company.md) has every
+step in order: the tokens, the definition, the build and the tests. In short:
 
 1. Copy `examples/company.yaml` to `~/.config/recinto/companies/<id>.yaml`. The file name must
    match the `id` in the file.
@@ -408,26 +414,27 @@ restart that server. It reports `NOT UPDATED` for that environment and exits wit
 
 ## State
 
-This is a first version. It is tested on one environment only.
+This is a first version. It has run on one environment only. The table gives the facts of
+2026-11-27. "Ran in a real VM" means the VM of that one environment.
 
 | Part | State |
 |---|---|
-| `check` | Tested on one environment. The line of the open terminals is tested with stand-ins for Orca and the VM only |
+| `check` | Tested on one environment. The lines of the MCP servers ran in a real VM. The line of the open terminals is tested with stand-ins for Orca and the VM only |
 | `provision` | Tested on one environment |
 | `start` | Tested on one environment |
 | `vm`: the size change of a VM that exists | Tested on one environment |
 | `orca`: the update of a paired server | Tested on one environment |
-| `ops`: the ops agent as a session in the environment | The step is tested with a temporary folder and stand-ins for the VM, Orca and `glab`. The ops agent first ran as a session in one environment on 2026-11-27. The old form, an Orca bot on the Mac, ran on a real setup on 2026-11-27 |
-| Orca sessions: the ops agent as a worker that stays open | In the run of 2026-11-27 the ops agent was a worker that was not kept open. Its session closed and had no tab, so the developer could not approve the plan there. A coordinator fixed it by hand with a visible terminal that resumed the session. The flow of [Start the ops agent and approve](#start-the-ops-agent-and-approve) comes from that run. The flow as a whole, from the start with `--keep-open` to the release, is not yet run |
-| `ops`: the variables of the ops identity | Tested by hand in one environment: with an empty `GITLAB_TOKEN` and another `GLAB_CONFIG_DIR`, `glab` does not use the coder token, and with another `GIT_CONFIG_GLOBAL`, `git` ignores the credential helper of the coder. Not yet tested through the settings file of a session |
-| `provision`: the generic coder instructions | Ran on a real setup on 2026-11-27. A coder asked for a job retry and got it. The section "Your role" is new and not yet run in a VM |
-| `provision`: the settings layers and the deny rules | Tested with temporary files and a stand-in for the VM. In the run of 2026-11-27 the deny rules stopped the ops session: it could not create, change or delete a file in `login/`. No test with a coder session yet |
+| `provision`: the settings layers and the deny rules | Ran in a real VM. The deny rules stopped the ops session: it could not create, change or delete a file in `login/`. No test of the deny rules with a coder session yet |
+| `provision`: the MCP servers and their helper | Ran in a real VM |
+| `provision`: the coder instructions, with their layers and the section "Your role" | Ran in a real VM |
+| `provision`: the code root as a working directory | Ran in a real VM |
+| `admin` and `check`: the lines of the MCP servers | Ran in a real VM |
+| `ops`: the ops agent as a session in the environment | The step ran in a real VM, and its five tests passed: the session starts with no trust question; the job retry probe gives 404 for the ops agent and 403 for a coder; a production read; one approved exec with a short-lived kubeconfig; a coder question that went through a coordinator to an ops session that was kept open |
+| `ops`: the variables of the ops identity | Ran in a real VM through the settings file of the ops session: the job retry probe gives 404 there, and 403 with the coder token |
+| Orca sessions: the ops agent as a worker that stays open | Ran in a real VM: a coder question went through a coordinator to an ops session that was kept open. Not tested: whether a worker that is kept open shows a tab by itself |
 | `vm`: the creation of a new VM | Written from the recipe. Not yet run as a command |
 | `orca`: the first pairing | Written from the recipe. Not yet run as a command |
 | `repos` on a new VM | Written from the recipe. Not yet run as a command |
-| `provision`: the code root as a working directory | Tested with a sample settings file only. Not yet run in a VM |
-| `provision`: the MCP servers and the layers of the coder instructions | Tested with temporary folders and a stand-in for the VM only. Not yet run in a VM |
-| `admin` and `check`: the lines of the MCP servers | Tested with a stand-in for the VM and a local test server only. Not yet run against a real MCP server |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single
 `recinto` command with `up` and `down`.
