@@ -27,7 +27,9 @@ Steps, in the order of a first build:
   restart    Restart the Orca server of the environment, so that the sessions that it starts
              read ~/.profile again: the git token and the session variables. It stops when
              agent terminals are open. FORCE=1 restarts anyway.
-  repos      Clone the repositories, mark them as trusted and add them to the Orca server.
+  repos      Clone the repositories, mark them as trusted and add them to the Orca server. A
+             failed clone prints its reason and does not stop the others. The step then ends
+             with the names of the repositories that have no checkout, and a status that is not 0.
   ops        Set up the ops agent of the company, which is a Claude Code session in the folder
              ops of the data disk. Write its role file from the template and the optional
              company layer, point the folder at the ops login and the read-only kubeconfig, set
@@ -403,15 +405,27 @@ EOF
 
 step_repos() {
   need_running
-  local env_id host group base pid setup
+  local env_id host group base pid setup r repos have failed=""
   guest '[ -s ~/.config/recinto/credentials/git-token ]' || die "the git token is not placed. Run: recinto-bootstrap $CO admin"
-  guest "$GUEST_DIR/clone-repos.sh"
-  guest "$GUEST_DIR/trust-repos.sh"
+  # A failed clone does not stop the step. The end of the step names the repositories with no checkout.
+  guest "$GUEST_DIR/clone-repos.sh" || echo "A clone failed. The step continues with the repositories that have a checkout."
+  repos=$(yq -r '(.repositories // {}) | keys | .[]' "$DEF")
+  have=$(printf '%s\n' "$repos" | guest 'D=$(ls -d /mnt/lima-*-data | head -1); while IFS= read -r r; do if [ -n "$r" ] && [ -d "$D/code/$r/.git" ]; then echo "$r"; fi; done')
+  if [ -n "$have" ]; then
+    guest "$GUEST_DIR/trust-repos.sh"
+  else
+    echo "No repository of the definition has a checkout. Nothing is trusted or added."
+  fi
   env_id=$(environment_id)
   [ -n "$env_id" ] || die "the environment is not paired. Run: recinto-bootstrap $CO orca"
   host=$(y .forge.host); group=$(y .forge.group)
   base=$(guest 'ls -d /mnt/lima-*-data | head -1')/code
-  for r in $(yq -r '(.repositories // {}) | keys | .[]' "$DEF"); do
+  for r in $repos; do
+    if ! grep -qxF -- "$r" <<<"$have"; then
+      echo "skipped $r (no checkout: not trusted, not added)"
+      failed="${failed:+$failed }$r"
+      continue
+    fi
     pid=$(tr '[:upper:]' '[:lower:]' <<<"git:$host/$group/$r")
     setup=$(orca project setups --environment "$CO" --json | jq -r --arg p "$base/$r" '.result | (.setups // .)[] | select(.path == $p) | .id')
     if [ -z "$setup" ]; then
@@ -423,6 +437,7 @@ step_repos() {
     fi
     orca project setup-update --environment "$CO" --setup "$setup" --worktree-base-path "$base/worktrees" >/dev/null
   done
+  [ -z "$failed" ] || die "no checkout for: $failed. Read the reason below each FAILED line, correct it, then run this step again"
 }
 
 step_ops() {
