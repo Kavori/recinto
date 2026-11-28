@@ -242,7 +242,9 @@ of the memory and the board, and what is not in the environment.
 ```
 
 A settings layer is one JSON object with no key `hooks`. A list in a layer replaces the list in
-the VM. The role file of the ops agent takes one more optional layer, `environments/acme/ops.md`.
+the VM. The `provision` step sets `"tui": "fullscreen"` when no layer and no file in the VM has
+the key. For the classic renderer of Claude Code, set `"tui": "default"` in your personal layer.
+The role file of the ops agent takes one more optional layer, `environments/acme/ops.md`.
 
 ## 7. Build
 
@@ -258,9 +260,9 @@ Each step is safe to run again. `<data disk>` is the path that the `provision` s
    - When it fails: the step hides the output of the start. Run `limactl start acme --tty=false`.
 3. `recinto-bootstrap acme provision`
    - You see: one line with the versions of the tools, then lines such as `claude settings:`,
-     `deny rules:`, `mcp servers:` and `session env:`. The line of the versions starts with the
-     default Node version and the list of the installed ones. The last two lines say which
-     layers of section 6 it found.
+     `deny rules:`, `tui:`, `mcp servers:` and `session env:`. The line of the versions starts
+     with the default Node version and the list of the installed ones. The last two lines say
+     which layers of section 6 it found.
    - When it fails: the message names the cause, for example `mcp entry 2: ...`,
      `the company settings layer has the key hooks` or
      `environment.session_env: the name ... looks like a secret`. Correct the file and run the
@@ -281,7 +283,11 @@ Each step is safe to run again. `<data disk>` is the path that the `provision` s
 6. `recinto-bootstrap acme repos`
    - You see: `cloned <repository>`, `Trusted main checkouts: <number>` and `added <repository>`.
    - When it fails: `the git token is not placed` sends you back to step 5. `FAILED <repository>`
-     means that the path is wrong or that the scope of the coder token does not cover it.
+     has the reason of git below it. With HTTP 403 or the name of a missing permission, the coder
+     token does not cover the project or lacks the permission. Otherwise the path can be wrong.
+   - One failed clone does not stop the others. The step trusts and adds each repository that has
+     a checkout, prints `skipped <repository>` for the rest, and ends with status 1. Correct the
+     token, place it again as in step 5, and run the step again. It completes the rest.
 7. `recinto-bootstrap acme ops`
    - You see: one line for each part of the ops folder, then `ops login    missing`,
      `orca project added` and `orca selector path:<data disk>/ops`. Then it prints the login
@@ -399,6 +405,33 @@ recinto-bootstrap acme restart
 | Before you stop, or when a session is lost | `recinto-bootstrap acme check`. The line `terminals` shows the open terminals with their titles. Release a kept-open worker with `orca orchestration worker-release --dispatch <dispatch id> --environment acme` |
 | End of work | `limactl stop acme`, when `terminals` shows `none`. The data disk keeps the code |
 
+### A worker that waits on a prompt
+
+A worker can stop at a prompt of its agent CLI, for example a notice of a new version.
+
+- Orca reports it to the coordinator as an escalation: `Worker is waiting on a prompt`, with
+  `stopReason=needs-input`.
+- A message does not answer the prompt. You answer it in the terminal of the worker. The
+  coordinator shows the terminal and tells you the name of the tab:
+
+  ```sh
+  orca terminal switch --terminal <handle> --environment acme
+  ```
+
+- The coordinator does not type the answer. A coordinator in auto mode cannot type into the
+  terminal of another agent: the classifier refuses it, and that is right.
+- After your answer, the task that Orca typed is lost. The coordinator stops the worker and starts
+  a new one with the same spec:
+
+  ```sh
+  orca orchestration worker-stop --dispatch <dispatch id> --environment acme
+  orca orchestration worker-start --on acme --worktree <the same worktree> --agent <agent> --spec "<the same spec>"
+  ```
+
+- Orca refuses the other ways. `worker-start` with `--retry-of` and `--terminal` is refused,
+  because `--terminal` cannot go with `--on`. `worker-release` is refused for a worker that has
+  not settled.
+
 ## 10. When the environment is not available
 
 The company folder on the Mac stays as a fallback until the environment has run for a while.
@@ -411,14 +444,17 @@ The company folder on the Mac stays as a fallback until the environment has run 
 - One Linux user runs both roles, so a shell command of a coder session can open the ops folder.
   The separation is against accidents, not against intent.
 - The soft points of section 3: the deploy job and the push to an infrastructure main branch.
-- The steps have run on two environments. The creation of a new VM and the first pairing ran on
-  the second one. The `repos` step on a new VM has not run as a command.
+- The steps have run on two environments. The creation of a new VM, the first pairing and the
+  `repos` step on a new VM ran on the second one.
 - In case 1 of a reserved action, the instruction is the only limit: the default identity can do
   the action. Keep the default identities small.
 - The `ops` step supports the forge kind `gitlab` only.
 - Not tested: whether a worker that is kept open shows a tab by itself.
-- New and not yet run in a VM: the `restart` step, an empty `ops.repositories`, the role file by
-  effect, the reserved credentials as `login/reserved-<name>` and `ops.session_env`. The
-  [State](../README.md#state) table of the README says what ran with stand-ins.
+- New and not yet run in a VM: the reserved credentials as `login/reserved-<name>`,
+  `ops.session_env`, the reason of a failed clone, the `repos` step that continues after a failed
+  clone, and the default of the key `tui`. The [State](../README.md#state) table of the README
+  says what ran with stand-ins.
+- Another notice of an agent CLI can still stop a first session. See
+  [A worker that waits on a prompt](#a-worker-that-waits-on-a-prompt).
 - With a cloud identity in the environment, the cloud keys are in the environment. Every agent
   that gets them has the reach of that cloud identity.

@@ -39,6 +39,11 @@ The folder of your session decides your role.
 - Start a session that a person must talk to, such as the ops agent with a request that may need
   an approval, with `--keep-open`. Show it with `orca terminal switch`, and tell the person the
   name of the tab.
+- A worker that stops at a prompt of its agent CLI shows as an escalation: `Worker is waiting on
+  a prompt`, with `stopReason=needs-input`. A message does not answer it, and you do not type into
+  its terminal. Show the terminal with `orca terminal switch` and ask the person to answer there.
+  The task of the worker is then lost: stop the worker with `orca orchestration worker-stop`, and
+  start a new worker with the same spec.
 - Close what you start. Before you finish, list your workers and terminals with
   `orca orchestration worker-list` and `orca terminal list`. Release or close the ones that are
   done.

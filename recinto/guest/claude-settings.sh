@@ -4,7 +4,8 @@
 # personal layer, so the personal layer wins. The provision step copies the layers from the Mac to
 # ~/.config/recinto/claude-settings. Then it applies the keys that Recinto owns: the code root as
 # a working directory, and two deny rules that keep the file tools of every session out of the
-# login folder of the ops agent. A layer cannot remove them. No secrets. Safe to run again.
+# login folder of the ops agent. A layer cannot remove them. It also sets a default for the key
+# tui, only when the file and the layers do not have it. No secrets. Safe to run again.
 set -euo pipefail
 
 die() { echo "claude-settings.sh: $*" >&2; exit 1; }
@@ -34,10 +35,18 @@ for name in company personal; do
 done
 
 NEW="$OLD"
+TUI_FROM=""
+if jq -e 'has("tui")' <<<"$OLD" >/dev/null; then TUI_FROM="kept, the settings file has the key"; fi
 for name in company personal; do
   [ -f "$LAYERS/$name.json" ] || continue
   NEW=$(jq -s '.[0] * .[1]' <(printf '%s\n' "$NEW") "$LAYERS/$name.json")
+  if jq -e 'has("tui")' "$LAYERS/$name.json" >/dev/null; then TUI_FROM="from the $name layer"; fi
 done
+# With no key tui, a first session can stop at a notice about the renderer. A worker cannot answer it.
+if [ -z "$TUI_FROM" ]; then
+  NEW=$(jq '.tui = "fullscreen"' <<<"$NEW")
+  TUI_FROM="default of Recinto, set now"
+fi
 NEW=$(jq --arg d "$D/code" --arg r "$DENY_READ" --arg e "$DENY_EDIT" '
   def with($v): if type != "array" then error("not a list") elif any(. == $v) then . else . + [$v] end;
   .permissions.additionalDirectories = ((.permissions.additionalDirectories // []) | with($d))
@@ -58,3 +67,4 @@ fi
 echo "claude settings: $STATE ($CS) | layers merged: ${FOUND:-none}"
 echo "code root: $D/code is a working directory of every Claude Code session"
 echo "deny rules: $DENY_READ and $DENY_EDIT"
+echo "tui: $(jq -r '.tui | tostring' <<<"$NEW") ($TUI_FROM)"

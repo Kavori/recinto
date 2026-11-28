@@ -3,9 +3,11 @@
 # session starts with no question. It marks each main checkout as trusted, which covers all its
 # worktrees. It also rejects the MCP servers that the repositories declare in .mcp.json: the
 # environment uses only the servers in /etc/claude-code/managed-mcp.json. No secrets.
+# A repository of the definition that has no checkout is not in the list, and it stops nothing.
 # Safe to run again. Run it after each clone of a new repository.
 set -euo pipefail
-D=$(ls -d /mnt/lima-*-data | head -1)
+# RECINTO_DATA_DISK names another folder, for a test without a VM.
+D="${RECINTO_DATA_DISK:-$(ls -d /mnt/lima-*-data | head -1)}"
 STATE="$HOME/.claude.json"
 [ -f "$STATE" ] || { echo '{}' > "$STATE"; chmod 600 "$STATE"; }
 # A main checkout has a .git directory. A worktree has a .git file, so it is not listed.

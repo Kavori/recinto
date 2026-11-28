@@ -31,13 +31,13 @@ The scripts in `guest/`:
 | `node-versions.sh` | Installs `nvm`, the Node versions of the definition and their package managers. `provision.sh` runs it |
 | `nvm-env.sh` | Loads `nvm` and the default Node version in a shell. The shell start files of the VM read it. Nothing runs it |
 | `session-env.sh` | Writes the session variables of the definition as one block in `~/.profile`. `provision.sh` runs it |
-| `claude-settings.sh` | Builds `~/.claude/settings.json`: the optional settings layers, then the keys that Recinto owns. `provision.sh` runs it |
+| `claude-settings.sh` | Builds `~/.claude/settings.json`: the optional settings layers, then the keys that Recinto owns, and a default for the key `tui`. `provision.sh` runs it |
 | `ops-agent.sh` | Sets up and checks the folder of the ops agent, and logs `glab` in for it. The `ops` step and the `check` step run it |
 | `mcp-servers.sh` | Writes the MCP servers of the definition to `/etc/claude-code/managed-mcp.json`. `provision.sh` runs it. `mcp-servers.sh render` prints the JSON and changes nothing |
 | `mcp-headers.sh` | Prints the `Authorization` header for one credential. Claude Code runs it at each connection to an MCP server |
 | `mcp-check.sh` | Prints the state of each MCP server. The `check` step runs it |
 | `orca-server.sh` | Installs or runs the Orca server: `version`, `install <version>`, `run` |
-| `clone-repos.sh` | Clones the repositories of the definition to the data disk |
+| `clone-repos.sh` | Clones the repositories of the definition to the data disk. A failed clone prints its reason and does not stop the others |
 | `trust-repos.sh` | Marks each main checkout as trusted for Claude Code and rejects the MCP servers of the repositories |
 | `start-stacks.sh` | Starts the stack containers of the definition, on demand |
 
@@ -101,7 +101,7 @@ safe to run again. For a first build, run the steps in this order:
 | 3 | `provision` | Copies the values of the definition, the guest scripts, the instructions and the optional settings layers into the VM. Then it runs `provision.sh` there, which also writes the user settings of Claude Code and the MCP servers of the definition |
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
 | 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It prints the placement command of each credential, and it ends with the restart hint. It changes nothing |
-| 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5 |
+| 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5. A failed clone does not stop the step. See [A failed clone](#a-failed-clone) |
 | 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins and the commands that a coordinator uses for the ops session. It needs a running VM and a paired Orca server |
 | 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
 
@@ -113,6 +113,26 @@ One more step is not part of a first build:
 
 The steps `vm`, `orca` and `restart` stop when a change needs a restart and agent terminals are
 open in the environment. Close the terminals, or set `FORCE=1` to restart anyway.
+
+### A failed clone
+
+When a clone fails, the `repos` step prints `FAILED <repository>` and, below it, the reason: the
+lines of git that start with `remote:` or `fatal:`. It removes the `user:password@` part of a URL
+from those lines. A missing credential fails at once and does not wait for input.
+
+```
+FAILED backend/api
+       remote: Access denied: This operation requires a fine-grained personal access token with the following project permissions: [Code: Download]
+       fatal: unable to access 'https://<forge host>/<group>/backend/api.git/': The requested URL returned error: 403
+       Hint: the token of the coder does not cover this project, or it lacks this permission. Correct the token, place it again, then run the repos step again.
+```
+
+- The hint line comes when the reason names a missing permission or says 403.
+- The step continues. It trusts and adds every repository that has a checkout. For a repository
+  with no checkout it prints `skipped <repository> (no checkout: not trusted, not added)`.
+- At the end the step names the repositories with no checkout, and its exit status is 1.
+- Correct the cause and run the step again. It clones what is missing, and it trusts and adds the
+  rest.
 
 ## Toolchains
 
@@ -371,6 +391,9 @@ flow:
 - You can also work without a coordinator: open a terminal in the project `ops` of the
   environment in Orca and run `claude` there. `claude --resume <session id>` continues a closed
   session.
+- A worker that stops at a prompt of its agent CLI shows as an escalation, and a message does
+  not answer it. You answer in its terminal, and the coordinator starts the task again. See
+  [A worker that waits on a prompt](docs/setup-a-company.md#a-worker-that-waits-on-a-prompt).
 - The `check` step prints one line with the number of open terminals on the Orca server of the
   environment and their titles, or `none`. Use it to find a session that nobody released:
 
@@ -582,6 +605,13 @@ The `provision` step merges up to two optional JSON files from the Mac into
   `permissions.additionalDirectories`, and the two rules of
   [the deny rule on the login folder](#the-deny-rule-on-the-login-folder) in `permissions.deny`.
   A layer cannot remove them.
+- The key `tui` names the terminal renderer of Claude Code: `fullscreen` or `default`, which is
+  the classic renderer. When the file and the layers have no `tui` key, the step sets
+  `"tui": "fullscreen"`. Without the key, the first session on a new environment can stop at the
+  notice "Try the new fullscreen renderer?". A worker that Orca starts cannot answer it, and its
+  task is lost. A value in the file or in a layer always wins. For the other renderer, set
+  `"tui": "default"` in your personal layer. The step prints one line, such as
+  `tui: fullscreen (default of Recinto, set now)`.
 - A second run with the same files changes nothing.
 - A key that you remove from a layer stays in the VM. To remove it there, edit
   `~/.claude/settings.json` in the VM.
@@ -602,18 +632,19 @@ restart that server. It reports `NOT UPDATED` for that environment and exits wit
 ## State
 
 This is a first version. It has run on two environments. The table gives the facts of
-2026-11-27. "Ran in a real VM" means the VM of the first environment. "The second environment" is
-a new environment that was built on that day. "Stand-ins" means temporary folders on the Mac, with
-a stand-in for `limactl` and for `orca`.
+2026-11-28. "Ran in a real VM" means the VM of the first environment. "The second environment" is
+a new environment. Its build started on 2026-11-27. A row that names 2026-11-28 gives a run of
+that day on the second environment, as the session of its owner reported it. "Stand-ins" means
+temporary folders on the Mac, with a stand-in for `limactl` and for `orca`.
 
 | Part | State |
 |---|---|
-| `check` | Tested on one environment. The lines of the MCP servers ran in a real VM. The line of the open terminals is tested with stand-ins for Orca and the VM only |
+| `check` | Tested on one environment. The lines of the MCP servers ran in a real VM. The line of the open terminals is tested with stand-ins for Orca and the VM only. On 2026-11-28 the step ran on the second environment and showed no missing item |
 | `provision` | Tested on one environment |
 | `start` | Tested on one environment |
 | `vm`: the size change of a VM that exists | Tested on one environment |
 | `orca`: the update of a paired server | Tested on one environment |
-| `provision`: the settings layers and the deny rules | Ran in a real VM. The deny rules stopped the ops session: it could not create, change or delete a file in `login/`. No test of the deny rules with a coder session yet |
+| `provision`: the settings layers and the deny rules | Ran in a real VM. The deny rules stopped the ops session: it could not create, change or delete a file in `login/`. No test of the deny rules with a coder session yet. Not tested on the second environment on 2026-11-28: both agents refused to try a read in `login/`, as their instructions say |
 | `provision`: the MCP servers and their helper | Ran in a real VM |
 | `provision`: the coder instructions, with their layers and the section "Your role" | Ran in a real VM |
 | `provision`: the code root as a working directory | Ran in a real VM |
@@ -621,22 +652,25 @@ a stand-in for `limactl` and for `orca`.
 | `ops`: the ops agent as a session in the environment | The step ran in a real VM, and its five tests passed: the session starts with no trust question; the job retry probe gives 404 for the ops agent and 403 for a coder; a production read; one approved exec with a short-lived kubeconfig; a coder question that went through a coordinator to an ops session that was kept open |
 | `ops`: the variables of the ops identity | Ran in a real VM through the settings file of the ops session: the job retry probe gives 404 there, and 403 with the coder token |
 | Orca sessions: the ops agent as a worker that stays open | Ran in a real VM: a coder question went through a coordinator to an ops session that was kept open. Not tested: whether a worker that is kept open shows a tab by itself |
-| `provision`: several Node versions with `nvm`, with pnpm and yarn for each | Ran on the second environment, with two Node versions and yarn, and worked. Before that, the whole `provision.sh` ran in a container of Ubuntu 26.04 on arm64, with stand-ins for systemd and Docker. Not tested: `nvm use` in a session that the Orca server starts |
+| `provision`: several Node versions with `nvm`, with pnpm and yarn for each | Ran on the second environment, with two Node versions and yarn, and worked. Before that, the whole `provision.sh` ran in a container of Ubuntu 26.04 on arm64, with stand-ins for systemd and Docker. On 2026-11-28, `nvm use` worked in a session that the Orca server starts: the default was 22, and it was 18 after `nvm use` in a repository with a `.nvmrc` |
 | `provision`: the AWS CLI | Ran on the second environment and worked. No report yet of a login to a real cluster |
 | `provision`: the session variables | Ran on the second environment and worked. The line `Restart needed` ran only in the container, with a stand-in for `systemctl` |
 | `provision`: the settings layers and the MCP file on a new VM | Ran on the second environment and worked |
-| `provision` and `check`: a definition with no Go version prints `go none` | New. The fault showed on the second environment: an error line and an empty version. The fix is tested with stand-ins, and the whole `provision.sh` ran in a container with no optional tool: no line on stderr |
+| `provision` and `check`: a definition with no Go version prints `go none` | New. The fault showed on the second environment: an error line and an empty version. The fix is tested with stand-ins, and the whole `provision.sh` ran in a container with no optional tool: no line on stderr. On 2026-11-28 the real VM of the second environment showed `go none` |
 | `provision`: `python_extra` on a new VM | New. In a container, the first run for a new user stopped with exit status 127: `pipx` had installed `uv`, but `~/.local/bin` was not on the `PATH` yet. The step now adds that folder to its `PATH`. The fix ran in the container only |
-| `restart` | New. Tested with stand-ins only. No restart of a real server |
+| `restart` | Ran on the second environment on 2026-11-28 and worked |
 | `admin`: the placement command of each credential, and the restart hint | New. Tested with stand-ins only |
 | `check`: the `node` line | New. Tested with stand-ins only |
-| `ops`: an empty `ops.repositories` | New. The role file is rendered with stand-ins only. No ops session has read it |
-| `ops`: the role file by effect, with cloud reads and the three cases of a reserved action | New. Rendered with stand-ins only. No ops session has read it |
-| `ops` and `check`: reserved credentials as `login/reserved-<name>` | New. Tested with stand-ins only |
-| `ops`: the variables of `ops.session_env` | New. Tested with stand-ins only. Not tested: a cloud CLI in a real ops session |
+| `ops` on a second environment, with a company layer and an empty `ops.repositories` | Ran on the second environment on 2026-11-28 and worked |
+| `ops`: the role file by effect, with cloud reads and the three cases of a reserved action | An ops session ran on the second environment on 2026-11-28. A cloud read and cluster reads ran with no approval. A plan for a read of a secret value: the developer rejected it, and nothing ran. A plan for a cloud write: the developer approved it in the terminal, and it ran with the default identity. A coder question went through a coordinator. Not tested there: the case with a reserved credential |
+| `ops` and `check`: reserved credentials as `login/reserved-<name>` | New. Tested with stand-ins only. Not tested on the second environment |
+| `ops`: the variables of `ops.session_env` | New. Tested with stand-ins only. Not tested on the second environment |
 | `vm`: the creation of a new VM and its data disk | Ran on the second environment and worked |
 | `orca`: the first pairing | Ran on the second environment and worked |
-| `repos` on a new VM | Written from the recipe. Not yet run as a command |
+| `repos` on a new VM | Ran on the second environment on 2026-11-28. The first run showed two faults: a failed clone hid its reason, and it stopped the step before the trust and the Orca projects of the repositories that did clone. The second run, after the token was corrected, worked |
+| `repos`: the reason of a failed clone, and a step that continues after it | New. The fixes of the two faults are tested with stand-ins only: a local bare repository and a local HTTP server as the forge. Not tested: a real forge, and a real Orca server |
+| `provision`: the default of the key `tui` | New. Tested with temporary files only. On the second environment, the first session of Claude Code 2.1.332 stopped at the notice "Try the new fullscreen renderer?". After the developer chose yes, the settings file had `"tui": "fullscreen"`, and no later session showed the notice. Not tested: a first session on a new VM where the step set the key |
+| Orca sessions: a worker that stops at a prompt of its agent CLI | Seen on the second environment on 2026-11-28. After the answer in the terminal, `worker-stop` and a new `worker-start` with the same spec worked |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single
 `recinto` command with `up` and `down`.
