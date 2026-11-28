@@ -84,5 +84,11 @@ ops:
   # The path prefixes inside the forge group that the ops agent may change, with a merge request.
   # An empty list is valid: the ops agent then reads CI and the cluster, and changes no repository.
   repositories: ["infrastructure/"]
+  # Optional. Variables for the ops session only, with the same rules as environment.session_env.
+  # A value that starts with login/ is a file in the login folder of the ops agent. The admin
+  # places that file. Use: a cloud identity that only the ops agent gets.
+  # session_env:
+  #   AWS_PROFILE: ops-read-only
+  #   AWS_SHARED_CREDENTIALS_FILE: login/aws-credentials
 
 approvers: [developer]
