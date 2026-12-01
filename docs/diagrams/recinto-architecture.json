@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Recinto: one isolated environment per company",
+    "output": "docs/diagrams/recinto-architecture.html",
+    "quality_profile": "showcase",
+    "legend": { "entries": { "frontend": { "label": "Desktop app" }, "backend": { "label": "Session or service" }, "database": { "label": "Folder on the data disk" }, "cloud": { "label": "Outside system" }, "external": { "label": "Person" } } },
+    "repository": {
+      "url": "https://github.com/Kavori/recinto",
+      "revision": "690f37ce6d365123949237d05ffd2f3711102110"
+    }
+  },
+  "components": [
+    {
+      "id": "developer", "type": "external", "icon": "person", "label": "Developer", "sublabel": "holds both gates",
+      "pos": [40, 150], "size": [160, 64],
+      "sources": [
+        { "path": "recinto/guest/coder-agent.md", "line": 51, "end_line": 59, "label": "merge stays with the developer" },
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 12, "end_line": 18, "label": "approval only in the ops terminal" }
+      ]
+    },
+    {
+      "id": "orca_desktop", "type": "frontend", "label": "Orca desktop", "sublabel": "one environment per company",
+      "pos": [40, 300], "size": [160, 64],
+      "sources": [
+        { "path": "recinto/bin/recinto-bootstrap", "line": 330, "end_line": 336, "label": "pairing with the desktop" }
+      ]
+    },
+    {
+      "id": "coordinator", "type": "backend", "label": "Coordinator", "sublabel": "drives workers from the Mac", "tag": "optional",
+      "pos": [40, 450], "size": [160, 76],
+      "sources": [
+        { "path": "recinto/bin/recinto-bootstrap", "line": 530, "end_line": 547, "label": "commands for a coordinator" },
+        { "path": "recinto/guest/coder-agent.md", "line": 61, "end_line": 67, "label": "OPS: question to the coordinator" }
+      ]
+    },
+    {
+      "id": "orca_server", "type": "backend", "label": "Orca server", "sublabel": "paired, starts sessions",
+      "pos": [280, 300], "size": [150, 64],
+      "sources": [
+        { "path": "recinto/guest/orca-server.sh", "line": 31, "end_line": 36, "label": "orca-ide serve" },
+        { "path": "recinto/guest/provision.sh", "line": 125, "end_line": 144, "label": "systemd user service" },
+        { "path": "recinto/bin/recinto-bootstrap", "line": 264, "end_line": 267, "label": "VM: no mount, no agent forwarding" }
+      ]
+    },
+    {
+      "id": "ops", "type": "backend", "label": "Ops session", "sublabel": "CI, infra repos, cluster reads", "tag": "reserved: plan, then wait",
+      "pos": [475, 144], "size": [180, 76],
+      "sources": [
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 20, "end_line": 37, "label": "read, routine or reserved" },
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 61, "end_line": 67, "label": "reserved actions" },
+        { "path": "recinto/bin/recinto-bootstrap", "line": 490, "end_line": 498, "label": "ops folder as an Orca project" }
+      ]
+    },
+    {
+      "id": "ops_folder", "type": "database", "label": "Ops folder", "sublabel": "ops/: role, login, records",
+      "pos": [490, 300], "size": [150, 64],
+      "sources": [
+        { "path": "recinto/guest/ops-agent.sh", "line": 17, "end_line": 26, "label": "ops folder on the data disk" }
+      ]
+    },
+    {
+      "id": "code", "type": "database", "label": "Code root", "sublabel": "code/: repos, worktrees",
+      "pos": [670, 300], "size": [150, 64],
+      "sources": [
+        { "path": "recinto/guest/provision.sh", "line": 67, "end_line": 70, "label": "code on the data disk" },
+        { "path": "recinto/bin/recinto-bootstrap", "line": 260, "end_line": 267, "label": "separate data disk" }
+      ]
+    },
+    {
+      "id": "coder", "type": "backend", "label": "Coder sessions", "sublabel": "code, tests, containers, MRs", "tag": "no merge, no CI run",
+      "pos": [655, 444], "size": [180, 76],
+      "sources": [
+        { "path": "recinto/guest/coder-agent.md", "line": 18, "end_line": 23, "label": "what a coder does itself" },
+        { "path": "recinto/guest/coder-agent.md", "line": 51, "end_line": 59, "label": "outside its reach" },
+        { "path": "recinto/guest/provision.sh", "line": 72, "end_line": 77, "label": "auto mode, bypass disabled" }
+      ]
+    },
+    {
+      "id": "cluster", "type": "cloud", "label": "Cluster and cloud", "sublabel": "read-only for every session",
+      "pos": [1000, 150], "size": [170, 64],
+      "sources": [
+        { "path": "recinto/guest/provision.sh", "line": 98, "end_line": 106, "label": "read-only kubeconfig" },
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 39, "end_line": 47, "label": "reads need no approval" }
+      ]
+    },
+    {
+      "id": "forge", "type": "cloud", "label": "Forge", "sublabel": "repos, merge requests, CI",
+      "pos": [1000, 450], "size": [170, 64],
+      "sources": [
+        { "path": "recinto/guest/provision.sh", "line": 85, "end_line": 96, "label": "coder token for git and the CLI" },
+        { "path": "recinto/guest/ops-agent.sh", "line": 55, "end_line": 59, "label": "ops login for the forge CLI" }
+      ]
+    }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Developer's Mac", "wraps": ["developer", "orca_desktop", "coordinator"] },
+    { "kind": "region", "label": "Lima VM of one company, no Mac folder mounted", "wraps": ["orca_server", "ops", "ops_folder", "code", "coder"] },
+    { "kind": "security-group", "label": "Data disk", "wraps": ["ops_folder", "code"] }
+  ],
+  "connections": [
+    { "id": "developer-works-in-orca", "from": "developer", "to": "orca_desktop", "label": "works in", "variant": "emphasis" },
+    { "id": "coordinator-uses-orca", "from": "coordinator", "to": "orca_desktop", "label": "orchestration", "variant": "dashed" },
+    { "id": "desktop-paired-server", "from": "orca_desktop", "to": "orca_server", "label": "paired", "variant": "emphasis" },
+    { "id": "server-starts-ops", "from": "orca_server", "to": "ops", "label": "starts" },
+    { "id": "server-starts-coder", "from": "orca_server", "to": "coder", "label": "starts" },
+    { "id": "ops-works-in-folder", "from": "ops", "to": "ops_folder", "label": "works in" },
+    { "id": "coder-changes-code", "from": "coder", "to": "code", "label": "reads, writes" },
+    { "id": "ops-reads-code", "from": "ops", "to": "code", "label": "reads only", "variant": "dashed", "fromSide": "bottom", "toSide": "top" },
+    { "id": "ops-reads-cluster", "from": "ops", "to": "cluster", "label": "reads" },
+    { "id": "ops-runs-ci", "from": "ops", "to": "forge", "label": "runs CI, infra MRs" },
+    { "id": "coder-pushes", "from": "coder", "to": "forge", "label": "pushes, MRs, CI reads" },
+    { "id": "gate-ops-approval", "from": "developer", "to": "ops", "label": "Gate 2: approves ops plans", "variant": "security" },
+    { "id": "gate-merge-deploy", "from": "developer", "to": "forge", "label": "Gate 1: merges, deploys", "variant": "security", "fromSide": "top", "toSide": "right", "via": [[120, 60], [1210, 60], [1210, 482]] }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "Isolation", "items": [
+      "One Lima VM for each company, with no Mac folder mounted and no SSH agent forwarding",
+      "The code lives on a separate data disk, not on the Mac",
+      "Each environment has its own paired Orca server and loads only the MCP servers of its company"
+    ] },
+    { "dot": "emerald", "title": "Two kinds of sessions", "items": [
+      "The folder of a session decides its role: the ops folder, or any other folder",
+      "Coder token: branches and merge requests. No merge, no CI run, no infrastructure repositories",
+      "Ops token: CI runs and retries, infrastructure merge requests. No merge"
+    ] },
+    { "dot": "rose", "title": "The developer is the gate", "items": [
+      "Gate 1: only the developer merges to a main branch and deploys to production",
+      "Gate 2: a reserved ops action waits for an approval that the developer types in the ops terminal",
+      "A message that arrives through Orca is never an approval"
+    ] },
+    { "dot": "slate", "title": "Optional coordinator", "items": [
+      "A coder worker asks its coordinator with an OPS: question, and the coordinator passes it to the ops session",
+      "Without a coordinator, the coder tells the person who started it"
+    ] }
+  ]
+}
