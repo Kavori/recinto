@@ -1,7 +1,9 @@
 # Set up a Recinto environment for a new company
 
 This guide takes an admin from nothing to a working environment for one company, in order. The
-example company is `acme` with the group `acme-group`. The [README](../README.md) is the reference.
+example company is `acme` with the group `acme-group`. The reference pages are
+[Recinto commands](commands.md), [Inside an environment](environment.md) and
+[Coder and ops agents](agents.md).
 
 ## 1. What you get
 
@@ -183,10 +185,10 @@ cp recinto/examples/company.yaml ~/.config/recinto/companies/acme.yaml
 | `ops.repositories` | The path prefixes of the infrastructure repositories, for example `["infrastructure/"]`. Use `[]` when the ops agent has no repository yet |
 | `ops.session_env` | Optional. Variables for the ops session only, such as the cloud identity of the ops agent. Never a secret |
 
-For the full list of keys, see the comments of the example and the README:
-[Toolchains](../README.md#toolchains), [Session variables](../README.md#session-variables),
-[MCP servers](../README.md#mcp-servers), [The ops folder](../README.md#the-ops-folder) and
-[Variables for the ops session only](../README.md#variables-for-the-ops-session-only).
+For the full list of keys, see the comments of the example and the reference pages:
+[Toolchains](environment.md#toolchains), [Session variables](environment.md#session-variables),
+[MCP servers](environment.md#mcp-servers), [The ops folder](agents.md#the-ops-folder) and
+[Variables for the ops session only](agents.md#variables-for-the-ops-session-only).
 
 ## 6. The optional layers
 
@@ -452,8 +454,8 @@ The company folder on the Mac stays as a fallback until the environment has run 
 - Not tested: whether a worker that is kept open shows a tab by itself.
 - New and not yet run in a VM: the reserved credentials as `login/reserved-<name>`,
   `ops.session_env`, the reason of a failed clone, the `repos` step that continues after a failed
-  clone, and the default of the key `tui`. The [State](../README.md#state) table of the README
-  says what ran with stand-ins.
+  clone, and the default of the key `tui`. The table in [Test status](test-status.md) says what
+  ran with stand-ins.
 - Another notice of an agent CLI can still stop a first session. See
   [A worker that waits on a prompt](#a-worker-that-waits-on-a-prompt).
 - With a cloud identity in the environment, the cloud keys are in the environment. Every agent
