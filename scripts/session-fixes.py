@@ -336,7 +336,7 @@ def ops_check(co, cfg, env_dir):
             die(f"--ops-config {co}.kube.kubeconfig: a file name in {tilde(os.path.join(env_dir, co))}")
         if kc == "kubeconfig" and kube.get("accept_full") is not True:
             die(f"--ops-config {co}.kube: the full company kubeconfig is not a read-only identity "
-                "(build kubeconfig-readonly from the read-only ServiceAccount; see docs/ops-role.md)")
+                "(build kubeconfig-readonly from the read-only ServiceAccount; see docs/legacy/ops-role.md)")
         if not re.fullmatch(OPS_SAFE, kube.get("context", "")):
             die(f"--ops-config {co}.kube.context missing or unsafe")
         hosts = kube.get("api_hosts", [])
@@ -1680,7 +1680,7 @@ def main():
                 plan.stage(os.path.join(obin, "kubectl-ro"), kt, 0o555)
                 if not os.path.isfile(vals["@KUBECONFIG@"]):
                     warn.append(f"{co}: ops kubeconfig {tilde(vals['@KUBECONFIG@'])} does not exist yet; ops-claude starts with "
-                                "Kubernetes off until it is built from the read-only ServiceAccount (docs/ops-role.md)")
+                                "Kubernetes off until it is built from the read-only ServiceAccount (docs/legacy/ops-role.md)")
             if aws and not os.path.isfile(vals["@AWS_CONFIG@"]):
                 warn.append(f"{co}: ops AWS config {tilde(vals['@AWS_CONFIG@'])} does not exist yet; AWS stays off")
             ops_report.append(f"  {co}: {tilde(h)}; settings {tilde(osp)}; kubernetes "

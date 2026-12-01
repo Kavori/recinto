@@ -11,7 +11,7 @@ file=kubeconfig-readonly; probe=0
 for a in "$@"; do case "$a" in --probe) probe=1 ;; *) file="$a" ;; esac; done
 command -v kubectl >/dev/null || { echo "kubectl not found"; exit 1; }
 KF="$HOME/.company-env/$co/$file"
-[ -f "$KF" ] || { echo "no kubeconfig at ~/.company-env/$co/$file (docs/kubectl-read-only.md)"; exit 1; }
+[ -f "$KF" ] || { echo "no kubeconfig at ~/.company-env/$co/$file (docs/legacy/kubectl-read-only.md)"; exit 1; }
 kc() { kubectl --kubeconfig "$KF" "$@"; }
 ctxs="$(kc config get-contexts -o name)"
 n="$(printf '%s\n' "$ctxs" | grep -c .)"
@@ -50,5 +50,5 @@ cat <<J
     "aws_files": $aws$( [ "$file" = kubeconfig ] && printf ',\n    "accept_full_kubeconfig": true' )
   }
 J
-[ "$file" = kubeconfig ] && echo "WARNING: the full kubeconfig; kubectl-ro is then only a guard rail (docs/kubectl-read-only.md)"
+[ "$file" = kubeconfig ] && echo "WARNING: the full kubeconfig; kubectl-ro is then only a guard rail (docs/legacy/kubectl-read-only.md)"
 exit 0

@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Recinto architecture",
+    "output": "docs/diagrams/recinto-architecture.html",
+    "quality_profile": "showcase",
+    "legend": { "mode": "hidden" },
+    "repository": {
+      "url": "https://github.com/Kavori/recinto",
+      "revision": "690f37ce6d365123949237d05ffd2f3711102110"
+    }
+  },
+  "components": [
+    {
+      "id": "engineer", "type": "external", "icon": "person", "label": "Engineer",
+      "pos": [40, 150], "size": [150, 60],
+      "sources": [
+        { "path": "recinto/guest/coder-agent.md", "line": 51, "end_line": 59, "label": "the merge stays with a person" },
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 12, "end_line": 18, "label": "approval only in the ops terminal" }
+      ]
+    },
+    {
+      "id": "orca_desktop", "type": "frontend", "label": "Orca desktop",
+      "pos": [40, 300], "size": [150, 60],
+      "sources": [
+        { "path": "recinto/bin/recinto-bootstrap", "line": 330, "end_line": 336, "label": "pairing with the desktop" }
+      ]
+    },
+    {
+      "id": "orca_server", "type": "backend", "label": "Orca server",
+      "pos": [270, 300], "size": [150, 60],
+      "sources": [
+        { "path": "recinto/guest/orca-server.sh", "line": 31, "end_line": 36, "label": "orca-ide serve" },
+        { "path": "recinto/bin/recinto-bootstrap", "line": 264, "end_line": 267, "label": "VM: no mount, no agent forwarding" }
+      ]
+    },
+    {
+      "id": "ops", "type": "backend", "label": "Ops agent",
+      "pos": [500, 150], "size": [150, 60],
+      "sources": [
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 20, "end_line": 37, "label": "read, routine or reserved" },
+        { "path": "recinto/ops/ops-agent.md.tmpl", "line": 61, "end_line": 67, "label": "reserved actions" }
+      ]
+    },
+    {
+      "id": "disk", "type": "database", "label": "Data disk",
+      "pos": [500, 300], "size": [150, 60],
+      "sources": [
+        { "path": "recinto/guest/provision.sh", "line": 67, "end_line": 70, "label": "code on the data disk" },
+        { "path": "recinto/guest/ops-agent.sh", "line": 17, "end_line": 26, "label": "ops folder on the data disk" }
+      ]
+    },
+    {
+      "id": "coder", "type": "backend", "label": "Coder agents",
+      "pos": [500, 450], "size": [150, 60],
+      "sources": [
+        { "path": "recinto/guest/coder-agent.md", "line": 18, "end_line": 23, "label": "what a coder does itself" },
+        { "path": "recinto/guest/provision.sh", "line": 72, "end_line": 77, "label": "auto mode, bypass disabled" }
+      ]
+    },
+    {
+      "id": "cluster", "type": "cloud", "label": "Prod logs, metrics",
+      "pos": [790, 150], "size": [190, 60],
+      "sources": [
+        { "path": "recinto/guest/provision.sh", "line": 98, "end_line": 106, "label": "read-only kubeconfig" }
+      ]
+    },
+    {
+      "id": "forge", "type": "cloud", "label": "GitHub / GitLab",
+      "pos": [790, 450], "size": [190, 60],
+      "sources": [
+        { "path": "recinto/guest/provision.sh", "line": 85, "end_line": 96, "label": "coder token for git and the CLI" },
+        { "path": "recinto/guest/ops-agent.sh", "line": 55, "end_line": 59, "label": "ops login for the forge CLI" }
+      ]
+    }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Engineer's computer", "wraps": ["engineer", "orca_desktop"] },
+    { "kind": "region", "label": "Company VM", "wraps": ["orca_server", "ops", "disk", "coder"] }
+  ],
+  "connections": [
+    { "id": "engineer-orca", "from": "engineer", "to": "orca_desktop", "variant": "emphasis" },
+    { "id": "desktop-server", "from": "orca_desktop", "to": "orca_server", "label": "paired", "variant": "emphasis" },
+    { "id": "server-ops", "from": "orca_server", "to": "ops" },
+    { "id": "server-coder", "from": "orca_server", "to": "coder" },
+    { "id": "ops-disk", "from": "ops", "to": "disk", "label": "ops folder" },
+    { "id": "coder-disk", "from": "coder", "to": "disk", "label": "code" },
+    { "id": "ops-cluster", "from": "ops", "to": "cluster", "label": "reads" },
+    { "id": "ops-forge", "from": "ops", "to": "forge", "label": "runs CI" },
+    { "id": "coder-forge", "from": "coder", "to": "forge", "label": "branches, MRs" },
+    { "id": "gate-approval", "from": "engineer", "to": "ops", "label": "approves plans", "variant": "security" },
+    { "id": "gate-merge", "from": "engineer", "to": "forge", "label": "merges, deploys", "variant": "security", "fromSide": "top", "toSide": "right", "via": [[115, 60], [1040, 60], [1040, 480]] }
+  ]
+}

@@ -131,7 +131,7 @@ cmd_install() {
     fi
     kf="$(jq -r --arg c "$co" '.companies[$c].kubectl_readonly.kubeconfig // empty' "$out/.config/company-isolation/manifest.json")"
     if [ -n "$kf" ] && [ ! -f "$HOME/.company-env/$co/$kf" ]; then
-      warn "$co: kubectl-ro needs ~/.company-env/$co/$kf (docs/kubectl-read-only.md)"
+      warn "$co: kubectl-ro needs ~/.company-env/$co/$kf (docs/legacy/kubectl-read-only.md)"
     fi
   done
   if [ "$APPLY" != 1 ]; then

@@ -1,0 +1,51 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "Recinto: the engineer flow",
+    "output": "docs/diagrams/recinto-engineer-flow.html",
+    "quality_profile": "showcase",
+    "legend": { "entries": { "backend": { "label": "Agent" }, "security": { "label": "Gate" }, "external": { "label": "Engineer" } } },
+    "repository": {
+      "url": "https://github.com/Kavori/recinto",
+      "revision": "690f37ce6d365123949237d05ffd2f3711102110"
+    }
+  },
+  "lanes": [
+    { "id": "coder", "label": "Coder agent" },
+    { "id": "engineer", "label": "Engineer" },
+    { "id": "ops", "label": "Ops agent" }
+  ],
+  "mainPath": ["task", "code", "mr", "merge"],
+  "nodes": [
+    { "id": "code", "lane": "coder", "col": 1, "type": "backend", "label": "Code, test", "width": 140,
+      "sources": [ { "path": "recinto/guest/coder-agent.md", "line": 13, "end_line": 23, "label": "no approval inside the environment" } ] },
+    { "id": "mr", "lane": "coder", "col": 2, "type": "backend", "label": "Open MR", "width": 140,
+      "sources": [ { "path": "recinto/guest/coder-agent.md", "line": 18, "end_line": 23, "label": "branches and merge requests" } ] },
+    { "id": "task", "lane": "engineer", "col": 0, "type": "external", "icon": "person", "label": "Give task", "width": 140,
+      "sources": [ { "path": "recinto/guest/coder-agent.md", "line": 61, "end_line": 67, "label": "a person starts the coder" } ] },
+    { "id": "ask", "lane": "engineer", "col": 2, "type": "external", "icon": "person", "label": "Ask ops", "width": 140,
+      "sources": [ { "path": "recinto/guest/coder-agent.md", "line": 67, "end_line": 67, "label": "the coder tells the person" } ] },
+    { "id": "approve", "lane": "engineer", "col": 3, "type": "security", "label": "Approve plan", "width": 140,
+      "sources": [ { "path": "recinto/ops/ops-agent.md.tmpl", "line": 12, "end_line": 18, "label": "only the terminal is an approval" } ] },
+    { "id": "merge", "lane": "engineer", "col": 5, "type": "security", "label": "Merge, deploy", "width": 140,
+      "sources": [ { "path": "recinto/guest/coder-agent.md", "line": 51, "end_line": 54, "label": "the merge stays with a person" } ] },
+    { "id": "classify", "lane": "ops", "col": 2, "type": "backend", "label": "Classify", "width": 140,
+      "sources": [ { "path": "recinto/ops/ops-agent.md.tmpl", "line": 20, "end_line": 29, "label": "read, routine or reserved" } ] },
+    { "id": "plan", "lane": "ops", "col": 3, "type": "backend", "label": "Write plan", "width": 140,
+      "sources": [ { "path": "recinto/ops/ops-agent.md.tmpl", "line": 26, "end_line": 28, "label": "plan and wait" } ] },
+    { "id": "act", "lane": "ops", "col": 4, "type": "backend", "label": "Act", "width": 140,
+      "sources": [ { "path": "recinto/ops/ops-agent.md.tmpl", "line": 24, "end_line": 28, "label": "routine at once, reserved after approval" } ] }
+  ],
+  "edges": [
+    { "id": "task-code", "from": "task", "to": "code" },
+    { "id": "code-mr", "from": "code", "to": "mr" },
+    { "id": "mr-merge", "from": "mr", "to": "merge", "label": "review", "variant": "emphasis" },
+    { "id": "mr-ask", "from": "mr", "to": "ask", "label": "needs ops", "variant": "dashed", "role": "branch" },
+    { "id": "ask-classify", "from": "ask", "to": "classify" },
+    { "id": "classify-plan", "from": "classify", "to": "plan", "label": "reserved", "variant": "security" },
+    { "id": "plan-approve", "from": "plan", "to": "approve", "label": "waits", "variant": "security" },
+    { "id": "approve-act", "from": "approve", "to": "act", "label": "approved", "variant": "security" },
+    { "id": "classify-act", "from": "classify", "to": "act", "label": "routine", "role": "branch", "fromSide": "bottom", "toSide": "bottom", "route": "bottom-channel" }
+  ]
+}

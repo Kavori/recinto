@@ -11,9 +11,9 @@ Usage:
     --scan           list sibling folders of parent companies on this machine
                      (so nested companies can deny their parent's other children)
 
-Optional per company: "kubectl_readonly" (docs/kubectl-read-only.md) generates
+Optional per company: "kubectl_readonly" (docs/legacy/kubectl-read-only.md) generates
 <co>/bin/kubectl-ro, a pinned read-only kubectl wrapper put on PATH by the launcher.
-"allowed_commands" and "repo_git_write" (docs/git-in-sessions.md) add explicit Bash allow
+"allowed_commands" and "repo_git_write" (docs/legacy/git-in-sessions.md) add explicit Bash allow
 rules and sandbox write access to the company's own repositories' .git folders. "ci_jobs"
 lists the repositories where ci-guard.py lets an agent play a manual CI job without a prompt.
 Merges (glab mr merge, gh pr merge) are denied for every session.
@@ -183,7 +183,7 @@ def load(path):
 
 
 def check_kubectl_ro(c):
-    """Validate the opt-in read-only kubectl block (see docs/kubectl-read-only.md)."""
+    """Validate the opt-in read-only kubectl block (see docs/legacy/kubectl-read-only.md)."""
     k, co = c["kubectl_readonly"], c["id"]
     k.setdefault("kubeconfig", "kubeconfig-readonly")
     k.setdefault("extra_hosts", [])
@@ -199,7 +199,7 @@ def check_kubectl_ro(c):
             sys.exit(f"{co}: kubectl_readonly host {h!r} must be a bare host name (no scheme or port)")
     if k["kubeconfig"] == "kubeconfig" and not k.get("accept_full_kubeconfig"):
         sys.exit(f"{co}: kubectl_readonly uses the full kubeconfig; create a read-only identity "
-                 "(docs/kubectl-read-only.md) or set accept_full_kubeconfig: true")
+                 "(docs/legacy/kubectl-read-only.md) or set accept_full_kubeconfig: true")
     if k.get("kubectl") and not (k["kubectl"].startswith("/") and SAFE_VALUE.fullmatch(k["kubectl"])):
         sys.exit(f"{co}: kubectl_readonly.kubectl must be an absolute path")
     if "kubectl" not in c["denied_tools"]:

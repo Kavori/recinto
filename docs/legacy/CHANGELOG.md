@@ -1,4 +1,8 @@
-# Changelog
+# Changelog of the legacy isolation layer
+
+> **Legacy.** These rounds belong to the Mac-folder isolation layer that [Recinto](../../README.md)
+> replaces. See the [README of that layer](README.md). The history of Recinto is in the pull
+> requests of this repository.
 
 Rounds of `scripts/session-fixes.py` (hand-built installs) and the template. Each round is a dry run by
 default; `APPLY=1` applies with backups and prints `rollback <ts>`. Restart company sessions after
@@ -10,7 +14,7 @@ applying.
   as a pod named `exec`, so it answered `no` and the script refused to write any token (and the
   attach, port-forward and other-namespace checks proved nothing). It now uses
   `create pods --subresource=exec` (and `--subresource=attach`, `portforward`, `ephemeralcontainers`),
-  and also checks `create pods`. Test added. Same fix in docs/ops-exec.md.
+  and also checks `create pods`. Test added. Same fix in docs/legacy/ops-exec.md.
 - **AWS files like renew-ro-token.sh:** `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` default to
   `aws-config` and `aws-credentials` in `~/.company-env/cryptospace` when unset.
 
@@ -18,7 +22,7 @@ applying.
 
 Enrique, 2026-11-25 17:00 Madrid (Cryptospace chat, via Jarvis): "Well, it should be allowed to use
 exec under explicit permission but it should be able to do that". First use: one prod flag change
-for one member (`wallet_recovery_enabled` off, Rocio's request). Details: docs/ops-exec.md.
+for one member (`wallet_recovery_enabled` off, Rocio's request). Details: docs/legacy/ops-exec.md.
 
 - **`exec` block in `--ops-config` (Cryptospace only):** `{"kubeconfig": "kubeconfig-exec",
   "context": "cryptospace-exec", "namespace": "cryptospace"}`. Refused for any other company or
@@ -93,7 +97,7 @@ ops overlay copies them.
 ## Round 15 (2026-11-24): ops role (session-fixes --ops-role)
 
 * `--ops-role --ops-config FILE`: per company, `ops-claude` (555), `ops/ops-guard.py`, `ops/ops.md`,
-  optional pinned `kubectl-ro`, and `<company>/.claude/ops-settings.json` (444). See docs/ops-role.md.
+  optional pinned `kubectl-ro`, and `<company>/.claude/ops-settings.json` (444). See docs/legacy/ops-role.md.
 * `lib/ops-guard.py`: PreToolUse hook for ops sessions; `tests/test-ops-guard.sh` (112 checks).
 * Overlay file rules are Read/Edit only (no Write rules, which never match).
 * Config pointers are validated: no full kubeconfig, no admin AWS role, file names only.
@@ -194,4 +198,4 @@ is the only writer).
 
 ## Rounds 1 to 10
 
-See the numbered list at the top of `scripts/session-fixes.py` and docs/git-in-sessions.md.
+See the numbered list at the top of `scripts/session-fixes.py` and docs/legacy/git-in-sessions.md.
