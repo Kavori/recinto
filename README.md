@@ -39,29 +39,30 @@ no secrets.
 Recinto sets up two roles for the agents of a company. The folder where an agent runs decides its
 role.
 
-- **Coder.** It works in the application repositories. It writes code, runs tests and containers,
-  pushes branches and opens merge requests. It cannot merge.
-- **Ops.** It works on CI, infrastructure and production data, from the ops folder. It reads
+- **Coder agent.** It works in the application repositories. It writes code, runs tests and
+  containers, pushes branches and opens merge requests. It cannot merge.
+- **Ops agent.** It works on CI, infrastructure and production data, from the ops folder. It reads
   freely and does routine CI work. For a write to production, a job on a main branch or a read of
   a secret, it writes a plan, and the engineer approves it.
 
-When a coder needs ops, it asks the engineer, and the engineer asks the ops agent.
+The coder agent does not talk to the ops agent. When it needs something from ops, it tells the
+engineer, and the engineer brings it to the ops agent.
 
 ### Tokens and scopes
 
-A role can do what its tokens and identities allow. Recinto gives the structure of the two roles.
-It does not fix their permissions: each company sets its own scopes. The table shows the
-recommended scopes.
+An agent can do what its tokens allow. Recinto gives the structure of the two roles. It does not
+fix their permissions: each company sets its own scopes. The table shows the recommended scopes.
 
-| Token or identity | Coder | Ops |
+| Token or access | Coder agent | Ops agent |
 |---|---|---|
 | GitHub or GitLab token | The application repositories only. Push branches, open merge requests, read CI. No merge, no run of a CI job | The whole group. The same permissions, and run or retry of a CI job. No merge |
-| Cluster identity | Read-only | The same read-only identity. For a write, a short-lived credential that the engineer places for one approved plan |
-| Cloud identity, optional | Only the call that gets a cluster token | Read-only: describe, list and get. No access to a secret store |
-| Memory and task board tokens | One token for each MCP server, shared by both roles | The same tokens |
+| Production tools, for example a cloud account, logs or an error tracker such as Sentry | Little access, or read-only | Read-only. A write goes through a plan that the engineer approves |
+| MCP servers, for example a memory and a task board | The servers of the company | The same servers |
 
-For the exact permissions, see [the tokens](docs/setup-a-company.md#3-the-forge) and
-[the cluster and cloud identities](docs/setup-a-company.md#4-the-cluster-and-the-cloud-account).
+A company can add its own memory, MCP servers, task boards and other tools.
+
+For the exact permissions, see [the tokens](docs/setup-a-company.md#3-github-or-gitlab) and
+[the production identities](docs/setup-a-company.md#4-the-cluster-and-the-cloud-account).
 
 ## The engineer is the gate
 
