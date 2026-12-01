@@ -6,7 +6,7 @@ has four files in this folder.
 | Diagram | Source | Interactive version | Images for the README |
 |---|---|---|---|
 | Architecture | [recinto-architecture.json](recinto-architecture.json) | [recinto-architecture.html](recinto-architecture.html) | [light](recinto-architecture-light.svg), [dark](recinto-architecture-dark.svg) |
-| Developer flow | [recinto-developer-flow.json](recinto-developer-flow.json) | [recinto-developer-flow.html](recinto-developer-flow.html) | [light](recinto-developer-flow-light.svg), [dark](recinto-developer-flow-dark.svg) |
+| Engineer flow | [recinto-engineer-flow.json](recinto-engineer-flow.json) | [recinto-engineer-flow.html](recinto-engineer-flow.html) | [light](recinto-engineer-flow-light.svg), [dark](recinto-engineer-flow-dark.svg) |
 
 - The JSON file is the source. Change the diagram there.
 - The HTML file is the output of Archify. It is one file with no external resource. GitHub shows
@@ -26,7 +26,7 @@ has four files in this folder.
 
    ```sh
    node <archify>/bin/archify.mjs finalize architecture docs/diagrams/recinto-architecture.json docs/diagrams/recinto-architecture.html --repo-root . --quality showcase --json --out-dir .archify/architecture
-   node <archify>/bin/archify.mjs finalize workflow docs/diagrams/recinto-developer-flow.json docs/diagrams/recinto-developer-flow.html --repo-root . --quality showcase --json --out-dir .archify/workflow
+   node <archify>/bin/archify.mjs finalize workflow docs/diagrams/recinto-engineer-flow.json docs/diagrams/recinto-engineer-flow.html --repo-root . --quality showcase --json --out-dir .archify/workflow
    ```
 
 3. Export the images. Open the HTML file in a browser, open the **Export** menu and download the
