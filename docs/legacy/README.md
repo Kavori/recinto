@@ -1,5 +1,11 @@
 # company-isolation for Claude Code
 
+> **Legacy.** This document describes the first generation of this repository: an isolation layer
+> for company folders on the Mac. [Recinto](../../README.md) replaces it with one environment for
+> each company. The layer stays in the repository as a fallback, and its code is in `install.sh`,
+> `lib/`, `scripts/`, `tests/`, `ops/` and `examples/` at the root of the repository. The commands
+> and the file paths in this document are relative to that root.
+
 Keep each client's or company's code, tokens and AI tools apart when Claude Code works on
 one Mac for several companies. One config file says what belongs to each company; the
 installer generates and installs the Claude Code settings, git config and shell wrapper.
@@ -107,19 +113,19 @@ and `~/.zshrc` sit between `# >>> company-isolation` markers. Token files are ne
   `shared_mcp_allow`, `shared_mcp_args {server: [extra args]}`, `claudeai_connectors`,
   `chrome`, `plugins_disable`, and the opt-in `kubectl_readonly {kubeconfig, context, api_hosts,
   extra_hosts, aws_files, kubectl?, accept_full_kubeconfig?}` (see
-  [docs/kubectl-read-only.md](docs/kubectl-read-only.md)), `ci_jobs {no_prompt_repos,
+  [docs/legacy/kubectl-read-only.md](kubectl-read-only.md)), `ci_jobs {no_prompt_repos,
   prompt_repos}` (where an agent may play a manual CI job without a prompt; everywhere else the
   ci-guard hook asks), and the opt-ins `allowed_commands` (explicit Bash allows; merges and CI
   commands refused) and `repo_git_write` (sandbox write access to the company's own
   repositories' `.git`, hooks and config still denied); see
-  [docs/git-in-sessions.md](docs/git-in-sessions.md). Every session denies `glab mr merge*` and
+  [docs/legacy/git-in-sessions.md](git-in-sessions.md). Every session denies `glab mr merge*` and
   `gh pr merge*`, and every company session gets its own git config through `GIT_CONFIG_*`, so
   clones into the scratchpad use the company token.
 
 ## Adding a company
 
 1. Add an entry under `companies` (roots, git host + orgs, memory server, hosts, denied tools).
-2. Create the token: see scopes below (GitLab: [docs/gitlab-tokens.md](docs/gitlab-tokens.md)); save it to `~/.company-env/<id>/<token_file>`, `chmod 600`.
+2. Create the token: see scopes below (GitLab: [docs/legacy/gitlab-tokens.md](gitlab-tokens.md)); save it to `~/.company-env/<id>/<token_file>`, `chmod 600`.
 3. `./install.sh` (read the plan), then `APPLY=1 ./install.sh`.
 4. If the new company is nested inside another one, re-run the installer whenever folders are
    added next to it: the nested company's deny list is computed from the sibling folders that
@@ -134,7 +140,7 @@ All tokens: 90-day expiry, named `agent-<company>-<machine>`, one per company.
   Read and write on Contents, Pull requests, Issues, Workflows; Read on Actions, Metadata.
   (Workflows write only if agents edit `.github/workflows`.)
 * **GitLab**, fine-grained PAT limited to the company group (full steps:
-  [docs/gitlab-tokens.md](docs/gitlab-tokens.md)): under **Group and project permissions**,
+  [docs/legacy/gitlab-tokens.md](gitlab-tokens.md)): under **Group and project permissions**,
   scope that group and grant Project: Read; Repository: Read; Code: Download and Push;
   Commit: Read; Branch: Create, Read, Delete; Merge Request: Create, Read, Update (no Merge,
   no Approve: sessions never merge); Pipeline: Read
@@ -180,7 +186,7 @@ From a repo in company A, in a fresh terminal:
 
 ## Known gaps
 
-Round 11 (see [CHANGELOG.md](CHANGELOG.md) and docs/git-in-sessions.md): secret-file Read/Edit denies
+Round 11 (see [CHANGELOG.md](CHANGELOG.md) and docs/legacy/git-in-sessions.md): secret-file Read/Edit denies
 are in the company settings, so repositories need no `.claude/settings.json` permission rules; packages
 that ship `.vscode/`, `.idea/` or `.claude/settings*.json` still can't be installed inside a session
 (Claude Code's built-in protected paths), so run those installs outside it.
@@ -227,7 +233,7 @@ that ship `.vscode/`, `.idea/` or `.claude/settings*.json` still can't be instal
 
 Cloud CLIs (kubectl, aws, helm, terraform/tofu) are denied in company sessions. A company can
 opt in to **read-only kubectl** through the pinned `kubectl-ro` wrapper (`kubectl_readonly`, see
-[docs/kubectl-read-only.md](docs/kubectl-read-only.md)); pair it with a read-only cluster
+[docs/legacy/kubectl-read-only.md](kubectl-read-only.md)); pair it with a read-only cluster
 identity, because the wrapper alone is not a boundary. The planned
 alternative is a separate **ops session** per company: `claude-ops <co>` starts in a dedicated
 folder, loads only that company's cloud profile (read-only role by default, short-lived SSO
@@ -235,7 +241,7 @@ credentials), allows those CLIs through `excludedCommands` with every call in `p
 has no code-write access and no git token, and keeps an audit log via a PostToolUse hook.
 Project sessions ask it for actions in writing; you approve each one.
 
-Current rules for coder, ops and investigation tabs, and for mail between agents, are in [docs/orca-agent-environment.md](docs/orca-agent-environment.md).
+Current rules for coder, ops and investigation tabs, and for mail between agents, are in [docs/legacy/orca-agent-environment.md](orca-agent-environment.md).
 
 ## Files
 
@@ -252,18 +258,18 @@ tests/test-core-just.sh    Cryptospace core-just wrapper and Crisol capture (stu
 tests/claude-edit-deny-probe.sh  .git Edit denies checked with Claude Code itself (one headless session)
 scripts/verify.sh          the checklist above (--deep runs a short headless session)
 scripts/session-fixes.py   git and CI rules for hand-built installs under ~/.claude (dry run, rollback)
-docs/gitlab-tokens.md      create, install and verify a per-company GitLab token
-docs/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
-docs/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
-docs/orca-agent-environment.md  role tabs, orchestration mail, and outside unblocking (pointer to the full decision)
+docs/legacy/gitlab-tokens.md      create, install and verify a per-company GitLab token
+docs/legacy/kubectl-read-only.md  opt-in read-only kubectl (kubectl-ro) and the read-only cluster identity
+docs/legacy/git-in-sessions.md    session git config, merge denies, ci_jobs/ci-guard, allowed_commands, repo_git_write
+docs/legacy/orca-agent-environment.md  role tabs, orchestration mail, and outside unblocking (pointer to the full decision)
 lib/kubectl-ro.in          kubectl-ro wrapper template
 lib/bb-pipelines           read-only Bitbucket Pipelines viewer for sessions (GET only)
 lib/orca-session.in        Orca worktrees and Claude sessions for a company's own repositories (session-fixes --orca-helper)
                            (create/hooks also copy the main checkout's husky .husky/_ into worktrees)
 scripts/kube-readonly-info.sh  print a company's kubectl_readonly block from its kubeconfig
 tests/test-kubectl-ro.sh   wrapper tests with a stub kubectl (allowed / refused commands)
-tests/test-ops-guard.sh    ops-role guard hook tests (docs/ops-role.md)
-docs/ops-exec.md           round 18: kubectl exec into cryptospace as an ask (ops role only), exec identity design
+tests/test-ops-guard.sh    ops-role guard hook tests (docs/legacy/ops-role.md)
+docs/legacy/ops-exec.md           round 18: kubectl exec into cryptospace as an ask (ops role only), exec identity design
 lib/kubectl-exec.in        ops-role exec wrapper template (Cryptospace only)
 ops/cryptospace/exec-serviceaccount.yaml  exec ServiceAccount, Role, RoleBinding (NOT applied; needs Enrique's yes)
 ops/cryptospace/renew-exec-token.sh       short-lived exec token from the admin SSO session (never prints it)

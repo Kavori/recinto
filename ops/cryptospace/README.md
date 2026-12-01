@@ -48,4 +48,4 @@ APPLY=1 bash ~/agent-isolation-kubectl-ro/rollback-sa-20261124-151513.sh   # kub
 by the ops role's `kubectl-exec` wrapper, with `~/.company-env/cryptospace/kubeconfig-exec` (600)
 minted by `renew-exec-token.sh` (admin SSO profile cs-prod, 1h tokens by default, never printed).
 Creating these objects is a cluster change that needs Enrique's own explicit yes. Until then
-`kubectl-exec` fails closed. Details, apply and rollback commands: `docs/ops-exec.md`.
+`kubectl-exec` fails closed. Details, apply and rollback commands: `docs/legacy/ops-exec.md`.
