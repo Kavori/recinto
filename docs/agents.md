@@ -134,8 +134,9 @@ ops:
     AWS_SHARED_CREDENTIALS_FILE: login/aws-credentials
 ```
 
-- The rules for a name and a value are those of [Session
-  variables](environment.md#session-variables). A name that looks like a secret stops the step.
+- The rules for a name and a value are those of
+  [Session variables](environment.md#session-variables). A name that looks like a secret stops the
+  step.
 - The `ops` step merges the map into `env` of `.claude/settings.json` of the ops folder. The four
   variables of the ops identity stay with the step: `ops.session_env` cannot name
   `GLAB_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` or `KUBECONFIG`, and the rule for secrets refuses the
