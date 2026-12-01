@@ -9,7 +9,7 @@ mixed packages, dependencies or company data.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/recinto-architecture-dark.svg">
-  <img alt="Architecture of Recinto. The engineer works in the Orca desktop on the computer. The Orca desktop is paired with the Orca server in the VM of one company. The server starts the coder sessions and the ops session, which share a data disk. The sessions work with GitHub or GitLab, and the ops session reads production logs and metrics. The engineer approves ops plans, and the engineer merges and deploys." src="docs/diagrams/recinto-architecture-light.svg">
+  <img alt="Architecture of Recinto. The engineer works in the Orca desktop on the computer. The Orca desktop is paired with the Orca server in the VM of one company. The server starts the coder agents and the ops agent, which share a data disk. The agents work with GitHub or GitLab, and the ops agent reads production logs and metrics. The engineer approves ops plans, and the engineer merges and deploys." src="docs/diagrams/recinto-architecture-light.svg">
 </picture>
 
 ## Why
@@ -17,6 +17,9 @@ mixed packages, dependencies or company data.
 - **Agents make mistakes.** While an agent tries to solve a problem, it can wander through the
   rest of the computer. Recinto keeps it inside one environment.
 - **Do not mix concerns.** Each company stays separate, with its own code, keys and tools.
+- **Hard limits only where they matter.** Permissions and tokens set the limits, so they do not
+  block the work of an agent. Inside them, the agent works freely, and that gives better results
+  than many constraints.
 
 ## How it works
 
@@ -65,11 +68,11 @@ For the exact permissions, see [the tokens](docs/setup-a-company.md#3-the-forge)
 1. **Merge and deploy.** The engineer merges in GitHub or GitLab and deploys to production. No
    agent token can merge.
 2. **Ops approval.** A reserved ops action runs only after the engineer reads the plan and types
-   the approval in the terminal of the ops session.
+   the approval in the terminal of the ops agent.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/recinto-engineer-flow-dark.svg">
-  <img alt="The engineer flow of Recinto. The engineer gives a task. The coder session codes, tests and opens a merge request. The engineer reviews, merges and deploys. When the coder needs ops, the engineer asks the ops session. The ops session classes the request. A routine action runs at once. A reserved action becomes a plan that waits for the approval of the engineer." src="docs/diagrams/recinto-engineer-flow-light.svg">
+  <img alt="The engineer flow of Recinto. The engineer gives a task. The coder agent codes, tests and opens a merge request. The engineer reviews, merges and deploys. When the coder needs ops, the engineer asks the ops agent. The ops agent classes the request. A routine action runs at once. A reserved action becomes a plan that waits for the approval of the engineer." src="docs/diagrams/recinto-engineer-flow-light.svg">
 </picture>
 
 ## A day with Recinto
@@ -78,8 +81,8 @@ The example company is `acme`.
 
 1. Start the environment: `recinto-bootstrap acme start`.
 2. In the Orca desktop, open a terminal in a repository of the environment and run `claude`.
-3. Give the session its task. It codes, tests, pushes a branch and opens a merge request.
-4. If the session needs ops, it tells you. Open a terminal in the project `ops`, run `claude` and
+3. Give the agent its task. It codes, tests, pushes a branch and opens a merge request.
+4. If the agent needs ops, it tells you. Open a terminal in the project `ops`, run `claude` and
    ask there.
 5. Review and merge in GitHub or GitLab. Deploy when you decide to.
 6. Stop the VM: `limactl stop acme`. The data disk keeps the code.
@@ -140,15 +143,15 @@ example Remote-SSH to the VM.
 
 | Limit | Kind | What it does |
 |---|---|---|
-| The VM of the company | Hard | A session sees only the code, the keys and the tools of one company |
+| The VM of the company | Hard | An agent sees only the code, the keys and the tools of one company |
 | The tokens | Hard | No agent token can merge. The coder token cannot run or retry CI, and it cannot reach the infrastructure repositories |
 | The role files | Instruction | They tell each agent what to do, what to ask for and what to never do |
-| The ops approval | Instruction | The ops session waits for the approval of the engineer |
+| The ops approval | Instruction | The ops agent waits for the approval of the engineer |
 
 Know these limits:
 
 - The ops token can start any CI job. That includes the deploy job. Only the role file stops it.
-- The ops session works with GitLab only in this version.
+- The ops agent works with GitLab only in this version.
 - Both roles run as the same Linux user. The separation between them is against accidents, not
   against intent.
 - This is a first version. It has run on two environments. See [Test status](docs/test-status.md).

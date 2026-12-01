@@ -36,7 +36,7 @@
       ]
     },
     {
-      "id": "ops", "type": "backend", "label": "Ops session",
+      "id": "ops", "type": "backend", "label": "Ops agent",
       "pos": [500, 150], "size": [150, 60],
       "sources": [
         { "path": "recinto/ops/ops-agent.md.tmpl", "line": 20, "end_line": 37, "label": "read, routine or reserved" },
@@ -52,7 +52,7 @@
       ]
     },
     {
-      "id": "coder", "type": "backend", "label": "Coder sessions",
+      "id": "coder", "type": "backend", "label": "Coder agents",
       "pos": [500, 450], "size": [150, 60],
       "sources": [
         { "path": "recinto/guest/coder-agent.md", "line": 18, "end_line": 23, "label": "what a coder does itself" },

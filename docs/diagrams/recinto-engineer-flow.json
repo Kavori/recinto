@@ -12,9 +12,9 @@
     }
   },
   "lanes": [
-    { "id": "coder", "label": "Coder session" },
+    { "id": "coder", "label": "Coder agent" },
     { "id": "engineer", "label": "Engineer" },
-    { "id": "ops", "label": "Ops session" }
+    { "id": "ops", "label": "Ops agent" }
   ],
   "mainPath": ["task", "code", "mr", "merge"],
   "nodes": [

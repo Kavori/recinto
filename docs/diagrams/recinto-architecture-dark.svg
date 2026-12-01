@@ -510,14 +510,14 @@ svg[data-preset="editorial"][data-animation="trace"] [data-animate="node"] { ani
           <text data-node-label="" x="345" y="334" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Orca server</text>
         </g>
 
-        <g id="node-ops" data-node-id="ops" data-node-label="Ops session" tabindex="0" role="button" aria-label="Focus Ops session, Company VM" aria-pressed="false" data-node-kind="backend" data-node-context="Company VM">
-          <title>Ops session · Company VM</title>
+        <g id="node-ops" data-node-id="ops" data-node-label="Ops agent" tabindex="0" role="button" aria-label="Focus Ops agent, Company VM" aria-pressed="false" data-node-kind="backend" data-node-context="Company VM">
+          <title>Ops agent · Company VM</title>
           <rect x="500" y="150" width="150" height="60" rx="6" class="c-mask"/>
           <rect x="500" y="150" width="150" height="60" rx="6" class="c-backend" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(506 156) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" x="575" y="184" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Ops session</text>
+          <text data-node-label="" x="575" y="184" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Ops agent</text>
         </g>
 
         <g id="node-disk" data-node-id="disk" data-node-label="Data disk" tabindex="0" role="button" aria-label="Focus Data disk, Company VM" aria-pressed="false" data-node-kind="database" data-node-context="Company VM">
@@ -531,14 +531,14 @@ svg[data-preset="editorial"][data-animation="trace"] [data-animate="node"] { ani
           <text data-node-label="" x="575" y="334" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Data disk</text>
         </g>
 
-        <g id="node-coder" data-node-id="coder" data-node-label="Coder sessions" tabindex="0" role="button" aria-label="Focus Coder sessions, Company VM" aria-pressed="false" data-node-kind="backend" data-node-context="Company VM">
-          <title>Coder sessions · Company VM</title>
+        <g id="node-coder" data-node-id="coder" data-node-label="Coder agents" tabindex="0" role="button" aria-label="Focus Coder agents, Company VM" aria-pressed="false" data-node-kind="backend" data-node-context="Company VM">
+          <title>Coder agents · Company VM</title>
           <rect x="500" y="450" width="150" height="60" rx="6" class="c-mask"/>
           <rect x="500" y="450" width="150" height="60" rx="6" class="c-backend" stroke-width="1.5"/>
           <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(506 456) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" x="575" y="484" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Coder sessions</text>
+          <text data-node-label="" x="575" y="484" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Coder agents</text>
         </g>
 
         <g id="node-cluster" data-node-id="cluster" data-node-label="Prod logs, metrics" tabindex="0" role="button" aria-label="Focus Prod logs, metrics, Architecture component" aria-pressed="false" data-node-kind="cloud" data-node-context="Architecture component">
