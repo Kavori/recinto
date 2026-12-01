@@ -4,9 +4,9 @@ This folder holds the source of Recinto: the commands that run on the computer, 
 inside the VM of a company, and the templates of the agent instructions. For what Recinto is and
 how an engineer works with it, see the [README of the repository](../README.md).
 
-The computer never runs the commands from a checkout. It runs an installed copy in `~/.config/recinto`.
-To install or update the copy, run `recinto/install.sh` from the root of the repository. See
-[Install](../docs/commands.md#install).
+The computer never runs the commands from a checkout. It runs an installed copy in
+`~/.config/recinto`. To install or update the copy, run `recinto/install.sh` from the root of the
+repository. See [Install](../docs/commands.md#install).
 
 ## Layout
 

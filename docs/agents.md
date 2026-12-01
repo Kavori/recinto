@@ -18,8 +18,8 @@ in any other folder is a coder agent. Both roles run as the same Linux user.
 - The ops agent works on another layer: CI and infrastructure. It is a plain Claude Code session
   in the ops folder, `<data disk>/ops`, next to the code root. It reads the code root, and it
   never changes a file there. It clones the repositories that it changes into its own folder.
-- The tools of the ops agent are the forge CLI, `kubectl`, the cloud CLI when the company has
-  one, and the other ops tools that the company layer of its role file names. It reads with all
+- The tools of the ops agent are the GitHub or GitLab CLI, `kubectl`, the cloud CLI when the company
+  has one, and the other ops tools that the company layer of its role file names. It reads with all
   of them, and under approval it acts with them.
 - Think of the ops agent as a junior engineer next to a senior one. It judges each request: read,
   routine or reserved. It does a routine thing by itself: it runs or retries a job of a pipeline
@@ -30,7 +30,7 @@ in any other folder is a coder agent. Both roles run as the same Linux user.
 - The hard limit of each agent is its credentials. The token of the ops agent can read everything
   of the forge group, run and retry jobs, push branches and open merge requests. It cannot merge.
 - The separation between the two roles is against accidents, not against intent. Both roles are
-  the same Linux user, so a shell command of a coder session can open the files of the ops folder.
+  the same Linux user, so a shell command of a coder agent can open the files of the ops folder.
   The instructions tell a coder agent not to do that. A dedicated Linux user for the ops agent is
   a later hardening step.
 - No role uses the auto memory of Claude Code. The role file of the ops agent has no memory
@@ -134,8 +134,8 @@ ops:
     AWS_SHARED_CREDENTIALS_FILE: login/aws-credentials
 ```
 
-- The rules for a name and a value are those of [Session variables](environment.md#session-variables). A name
-  that looks like a secret stops the step.
+- The rules for a name and a value are those of [Session
+  variables](environment.md#session-variables). A name that looks like a secret stops the step.
 - The `ops` step merges the map into `env` of `.claude/settings.json` of the ops folder. The four
   variables of the ops identity stay with the step: `ops.session_env` cannot name
   `GLAB_CONFIG_DIR`, `GIT_CONFIG_GLOBAL` or `KUBECONFIG`, and the rule for secrets refuses the
@@ -155,11 +155,11 @@ ops:
 
 ## Reserved actions and reserved credentials
 
-The ops agent classes a request by its effect, not by its tool. A call that describes, lists or
-gets state is a read, with the forge CLI, `kubectl`, the cloud CLI or another ops tool. A write
-in the cluster or in the cloud account is reserved. A read of a secret value is reserved too,
-wherever the value lives. That an identity can do something is not an approval. A reserved
-action has three cases:
+The ops agent classes a request by its effect, not by its tool. A call that describes, lists or gets
+state is a read, with the GitHub or GitLab CLI, `kubectl`, the cloud CLI or another ops tool. A
+write in the cluster or in the cloud account is reserved. A read of a secret value is reserved too,
+wherever the value lives. That an identity can do something is not an approval. A reserved action
+has three cases:
 
 1. The default identity can do it. The ops agent still writes a plan and waits. After your
    approval it runs the plan with that identity. So give the default identity a small reach: the
@@ -205,7 +205,7 @@ settings file.
 - What the rules do: they stop the file tools of every session in the environment for everything
   under `login/` of the ops folder. Those are the tools that read, search, write and edit a file.
   Claude Code reads the deny rules first, so an allow rule cannot open the folder again.
-- The rules stop the ops session too. It does not need the file tools there: `glab`, `git` and
+- The rules stop the ops agent too. It does not need the file tools there: `glab`, `git` and
   `kubectl` read their files themselves. It cannot create, change or delete a file there, so you
   place and remove each reserved credential.
 - What the rules do not do: they do not stop a shell command. A program that a shell command

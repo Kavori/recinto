@@ -21,7 +21,7 @@ and what to do. The example company is `acme`. Each row links to the page that h
 | `repos` | `FAILED <repository>` | A clone failed. The reason of git is below the line | See [A failed clone](commands.md#a-failed-clone) |
 | `ops` | `glab is not installed in the environment` | `glab` is not in `toolchains.apt` | Add it to the definition and run the `provision` step |
 | `ops` | `glab did not accept the token` | The ops token or the forge host is wrong | Place the ops token again. See [The ops login](agents.md#the-ops-login) |
-| `ops` | `the ops step supports the forge kind gitlab only` | The forge of the definition is not GitLab | No ops agent for this forge in this version |
+| `ops` | `the ops step supports the forge kind gitlab only` | The definition names GitHub | The ops agent works with GitLab only in this version |
 
 ## Lines of the `check` step
 

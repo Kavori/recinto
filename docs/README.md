@@ -7,7 +7,7 @@ works with it and where its limits are.
 
 | Page | Contents |
 |---|---|
-| [Set up a Recinto environment for a new company](setup-a-company.md) | Every step in order: the forge tokens, the cluster and cloud identities, the definition, the build, the tests that prove the limits, the daily use and the known limits |
+| [Set up a Recinto environment for a new company](setup-a-company.md) | Every step in order: the GitHub or GitLab tokens, the cluster and cloud identities, the definition, the build, the tests that prove the limits, the daily use and the known limits |
 
 ## Reference
 

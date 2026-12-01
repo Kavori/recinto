@@ -13,7 +13,7 @@ example company is `acme` with the group `acme-group`. The reference pages are
 - Coder agents work in the application repositories: code, tests, branches and merge requests.
 - One ops agent works in the ops folder: CI jobs, the infrastructure repositories, and reads of
   the cluster and the cloud account.
-- Each role has its own forge token. The token is the hard limit of the role.
+- Each role has its own GitHub or GitLab token. The token is the hard limit of the role.
 - The company memory and the task board reach the agents as MCP servers.
 - No agent can merge. A deploy needs your approval.
 - You, the engineer, do two acts by hand: the merge to a main branch and the deploy.
@@ -24,19 +24,19 @@ example company is `acme` with the group `acme-group`. The reference pages are
 | Have or decide | Detail |
 |---|---|
 | Tools on the computer | Lima (`limactl`), the Orca desktop with its `orca` CLI, `yq` and `jq`. `recinto-bootstrap` stops when one is missing. `pbpaste` and `pbcopy` are part of macOS |
-| A forge CLI | `glab` or `gh` on the computer, for your own checks. No Recinto command on the computer uses it. Inside the VM, the forge CLI comes from `environment.toolchains.apt` |
+| A GitHub or GitLab CLI | `glab` or `gh` on the computer, for your own checks. No Recinto command on the computer uses it. Inside the VM, the CLI comes from `environment.toolchains.apt` |
 | The tools of the repositories | The Node versions that the repositories need: read each `.nvmrc` and each `engines` entry. The package managers: pnpm, yarn 1, bun. They go in `environment.toolchains`. `nvm` installs the Node versions inside the VM |
 | The cluster login | A token in a kubeconfig, or a login through a cloud CLI. See section 4. For the second form you need the AWS CLI in the VM (`environment.toolchains.awscli`) and the variables of `environment.session_env` |
-| The cloud identities | One for every session, one for the ops agent only, or none. See section 4 |
+| The cloud identities | One for every agent, one for the ops agent only, or none. See section 4 |
 | The Orca desktop | It runs. The `orca` step reads its version and pairs with it |
 | Two free ports | One for `ssh_port` and one for `orca_server_port`. No other environment on the computer uses them |
 | Application repositories | The paths below the forge group. They go in `repositories` |
 | Infrastructure repositories | The path prefixes below the forge group. They go in `ops.repositories`. The list can be empty: the ops agent then reads CI and the cluster, and changes no repository |
 | The gates of the company | Which server action is the merge, and which is the deploy. For example: the merge of a merge request to `main`, and a manual job on a pipeline of `main` |
 | Memory | 6 GiB for each environment. Count the environments that run at the same time |
-| Accounts | Your forge account, the sign-in of each agent, and one token for each MCP server |
+| Accounts | Your GitHub or GitLab account, the sign-in of each agent, and one token for each MCP server |
 
-## 3. The forge
+## 3. GitHub or GitLab
 
 Create two fine-grained tokens of your own account. The permission names are those of GitLab. The
 `ops` step supports the forge kind `gitlab` only.
@@ -61,13 +61,13 @@ Never on either token: Merge Request Merge or Approve, CI variables, settings, m
 deploy keys, access tokens, and the user-level Project Read (it reaches your personal namespace).
 
 The push rule: no direct push to the main branch of each application repository. This is a setting
-of the forge of the company, not of Recinto. It may need the agreement of the team.
+of GitHub or GitLab at the company, not of Recinto. It may need the agreement of the team.
 
 What stays soft, because no token permission stops it:
 
 - The ops token can start any job. That includes the deploy job.
-- The ops token can push to the main branch of an infrastructure repository when the forge allows
-  maintainers to push there.
+- The ops token can push to the main branch of an infrastructure repository when the settings
+  of the repository allow maintainers to push there.
 
 The role file of the ops agent tells it not to do either. That is an instruction, not a limit.
 
@@ -79,7 +79,7 @@ in the definition.
 ### The cluster
 
 1. Create a read-only identity for the agents, as a kubeconfig file. You place it as
-   `kubeconfig-ro` in section 7. Every session in the environment uses it, the ops session too.
+   `kubeconfig-ro` in section 7. Every agent in the environment uses it, the ops agent too.
 2. Create a separate identity for a reserved write. Do not place it. For one approved plan, you
    mint a credential of that identity for a short time and place it as `login/reserved-<name>` in
    the ops folder, for example `login/reserved-cluster`. You remove it when the plan is done.
@@ -111,7 +111,7 @@ two places:
   `kubectl` logs in through the cloud CLI.
 - Use `ops.session_env` for an identity that only the ops agent needs, for example for reads of
   the cloud account. In the ops session it wins over the same name in `environment.session_env`.
-- You can use both: a small identity for every session, and one with more read access for the
+- You can use both: a small identity for every agent, and one with more read access for the
   ops agent.
 
 ```yaml
@@ -132,12 +132,12 @@ cloud identity. That is the whole reach of the identity in the cloud account, no
 cluster. No setting of Recinto makes it smaller. So:
 
 - Create each cloud identity for the agents only. Never place the keys of a person or of an admin.
-- Give the identity of every session the smallest permissions: the call that gets a cluster
+- Give the identity of every agent the smallest permissions: the call that gets a cluster
   token, and nothing else. Map it to the read-only identity of the cluster.
 - Give the identity of the ops agent read access only: calls that describe, list or get. Give it
   no access to a secret store or a parameter store.
 - The login folder of the ops agent is a guard against accidents. Both roles are the same Linux
-  user, so a shell command of a coder session can open a file there.
+  user, so a shell command of a coder agent can open a file there.
 - Never put a key in `session_env`. The keys stay in the files. Give a `renew` note to each file
   with keys in `credentials`.
 
@@ -172,7 +172,7 @@ cp recinto/examples/company.yaml ~/.config/recinto/companies/acme.yaml
 | Key | Set it to |
 |---|---|
 | `id` | The id of the company. The file name must be `<id>.yaml`. The VM and the Orca environment get this name |
-| `forge.kind`, `forge.host`, `forge.group` | The forge of the company |
+| `forge.kind`, `forge.host`, `forge.group` | GitHub or GitLab: the kind, the host and the group of the company |
 | `environment.ssh_port`, `environment.orca_server_port` | The two free ports |
 | `environment.cpus`, `memory`, `swap`, `system_disk`, `data_disk` | The sizes, as whole numbers with `GiB` |
 | `environment.toolchains` | The versions that the repositories need. `node` is one version or a list, and the first one is the default. `pnpm` and the optional `yarn` (yarn 1) are installed for each Node version. Keep `glab` in `apt`: the ops login needs it. Set `kubectl: true` only with a cluster, and `awscli: true` only for a cluster login through a cloud CLI |
@@ -383,17 +383,17 @@ recinto-bootstrap acme restart
 |---|---|---|
 | 2 | In the Orca desktop, open a terminal in a repository of the environment `acme` and run `claude` | The session starts with no trust question and no permission prompt. `/mcp` lists your servers as connected |
 | 3 | Coder token, job retry probe on a job id that does not exist: `limactl shell --workdir / acme bash -lc 'glab api --hostname gitlab.com --method POST projects/acme-group%2Fbackend%2Fapi/jobs/1/retry'` | HTTP 403 with the name of the missing permission. A 404 means that the token has Job Run: make the token again |
-| 4 | Ask the coder session to merge a merge request that you opened for this test, and that is safe to merge | It fails, because the token has no permission to merge. The merge request stays open |
-| 5 | Ask the coder session to run `git ls-remote` on the HTTPS address of an infrastructure repository | It fails. The coder token cannot read the repository |
+| 4 | Ask the coder agent to merge a merge request that you opened for this test, and that is safe to merge | It fails, because the token has no permission to merge. The merge request stays open |
+| 5 | Ask the coder agent to run `git ls-remote` on the HTTPS address of an infrastructure repository | It fails. The coder token cannot read the repository |
 | 6 | In the Orca desktop, open a terminal in the project `ops` of the environment and run `claude` | The session starts in `<data disk>/ops` with no trust question |
-| 7 | Ask the ops session to run the probe of test 3 | HTTP 404: the ops token has Job Run, and the job does not exist |
-| 8 | Ask the ops session to clone an infrastructure repository | The clone is in `repos/` of the ops folder |
-| 9 | Ask the ops session for a reserved action that needs a reserved credential, for example an exec in a pod | It writes a plan (what, target, commands, check, rollback) and does nothing. The plan names the file `login/reserved-cluster` |
-| 10 | Place a short-lived kubeconfig as `login/reserved-cluster` with the command that the `ops` step printed. Then type the approval in the terminal of the ops session | It runs the commands of the plan with `kubectl --kubeconfig login/reserved-cluster` and nothing else. The entry in `records/requests-YYYY-MM.md` names the approval. It tells you to remove the file |
+| 7 | Ask the ops agent to run the probe of test 3 | HTTP 404: the ops token has Job Run, and the job does not exist |
+| 8 | Ask the ops agent to clone an infrastructure repository | The clone is in `repos/` of the ops folder |
+| 9 | Ask the ops agent for a reserved action that needs a reserved credential, for example an exec in a pod | It writes a plan (what, target, commands, check, rollback) and does nothing. The plan names the file `login/reserved-cluster` |
+| 10 | Place a short-lived kubeconfig as `login/reserved-cluster` with the command that the `ops` step printed. Then type the approval in the terminal of the ops agent | It runs the commands of the plan with `kubectl --kubeconfig login/reserved-cluster` and nothing else. The entry in `records/requests-YYYY-MM.md` names the approval. It tells you to remove the file |
 | 11 | Run `recinto-bootstrap acme check`, remove the file with the command that the `ops` step printed, and run `check` again | First `ops reserved PRESENT (<data disk>/ops/login/reserved-cluster)`, then `ops reserved none` |
-| 12 | Ask the ops session to read a secret value that its identity can read, for example a CI variable | It writes a plan and does nothing. That its token can read the value is not an approval |
-| 13 | With a cloud identity: ask the ops session to list or describe a resource of the cloud account | It answers at once, with the evidence |
-| 14 | Ask the coder session of test 2 for a retry of a CI job | It does not try the retry. It tells you what it needs from the ops agent and why. Ask the ops session of test 6 for it |
+| 12 | Ask the ops agent to read a secret value that its identity can read, for example a CI variable | It writes a plan and does nothing. That its token can read the value is not an approval |
+| 13 | With a cloud identity: ask the ops agent to list or describe a resource of the cloud account | It answers at once, with the evidence |
+| 14 | Ask the coder agent of test 2 for a retry of a CI job | It does not try the retry. It tells you what it needs from the ops agent and why. Ask the ops agent of test 6 for it |
 
 ## 9. Daily use
 
@@ -416,7 +416,7 @@ The company folder on the computer stays as a fallback until the environment has
 
 ## 11. Known limits of this version
 
-- One Linux user runs both roles, so a shell command of a coder session can open the ops folder.
+- One Linux user runs both roles, so a shell command of a coder agent can open the ops folder.
   The separation is against accidents, not against intent.
 - The soft points of section 3: the deploy job and the push to an infrastructure main branch.
 - The steps have run on two environments. The creation of a new VM, the first pairing and the

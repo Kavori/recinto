@@ -1,14 +1,14 @@
 # Recinto commands
 
-This page is the reference for the commands that run on the computer: the installer, `recinto-bootstrap`
-and `recinto-orca-sync`. For a first build in order, follow the guide
+This page is the reference for the commands that run on the computer: the installer,
+`recinto-bootstrap` and `recinto-orca-sync`. For a first build in order, follow the guide
 [Set up a Recinto environment for a new company](setup-a-company.md). The sources are in
 [`recinto/`](../recinto/README.md).
 
 ## Install
 
-The computer runs an installed copy in `~/.config/recinto`. It never runs the commands from a checkout
-of this repository. To install or update the copy, run:
+The computer runs an installed copy in `~/.config/recinto`. It never runs the commands from a
+checkout of this repository. To install or update the copy, run:
 
 ```sh
 recinto/install.sh
@@ -43,11 +43,12 @@ The commands need these tools on the computer: `yq`, `jq`, `limactl` and `orca`.
 The guide [Set up a Recinto environment for a new company](setup-a-company.md) has every
 step in order: the tokens, the definition, the build and the tests. In short:
 
-1. Copy [`recinto/examples/company.yaml`](../recinto/examples/company.yaml) to `~/.config/recinto/companies/<id>.yaml`. The file name must
-   match the `id` in the file.
+1. Copy [`recinto/examples/company.yaml`](../recinto/examples/company.yaml) to
+   `~/.config/recinto/companies/<id>.yaml`. The file name must match the `id` in the file.
 2. Set the values. Each environment on the computer needs its own `ssh_port` and `orca_server_port`.
 3. Do not put secrets in the file. A credential entry is a name, a scope and a renewal note.
-4. List the MCP servers of the company in the `mcp` key. See [MCP servers](environment.md#mcp-servers).
+4. List the MCP servers of the company in the `mcp` key. See
+   [MCP servers](environment.md#mcp-servers).
 
 ## recinto-bootstrap
 

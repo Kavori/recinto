@@ -220,9 +220,9 @@ The `provision` step merges up to two optional JSON files from the computer into
 - A layer must be one JSON object, and it must not have the key `hooks`, because Orca owns the
   hooks of that file. Otherwise the step stops with a message before it writes anything.
 - After the merge, the step applies the keys that Recinto owns: the code root in
-  `permissions.additionalDirectories`, and the two rules of
-  [the deny rule on the login folder](agents.md#the-deny-rule-on-the-login-folder) in `permissions.deny`.
-  A layer cannot remove them.
+  `permissions.additionalDirectories`, and the two rules of [the deny rule on the login
+  folder](agents.md#the-deny-rule-on-the-login-folder) in `permissions.deny`. A layer cannot remove
+  them.
 - The key `tui` names the terminal renderer of Claude Code: `fullscreen` or `default`, which is
   the classic renderer. When the file and the layers have no `tui` key, the step sets
   `"tui": "fullscreen"`. Without the key, the first session on a new environment can stop at the
