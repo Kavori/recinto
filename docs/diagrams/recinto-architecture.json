@@ -60,15 +60,15 @@
       ]
     },
     {
-      "id": "cluster", "type": "cloud", "label": "Cluster",
-      "pos": [790, 150], "size": [150, 60],
+      "id": "cluster", "type": "cloud", "label": "Prod logs, metrics",
+      "pos": [790, 150], "size": [190, 60],
       "sources": [
         { "path": "recinto/guest/provision.sh", "line": 98, "end_line": 106, "label": "read-only kubeconfig" }
       ]
     },
     {
-      "id": "forge", "type": "cloud", "label": "Forge",
-      "pos": [790, 450], "size": [150, 60],
+      "id": "forge", "type": "cloud", "label": "GitHub / GitLab",
+      "pos": [790, 450], "size": [190, 60],
       "sources": [
         { "path": "recinto/guest/provision.sh", "line": 85, "end_line": 96, "label": "coder token for git and the CLI" },
         { "path": "recinto/guest/ops-agent.sh", "line": 55, "end_line": 59, "label": "ops login for the forge CLI" }
@@ -90,6 +90,6 @@
     { "id": "ops-forge", "from": "ops", "to": "forge", "label": "runs CI" },
     { "id": "coder-forge", "from": "coder", "to": "forge", "label": "branches, MRs" },
     { "id": "gate-approval", "from": "engineer", "to": "ops", "label": "approves plans", "variant": "security" },
-    { "id": "gate-merge", "from": "engineer", "to": "forge", "label": "merges, deploys", "variant": "security", "fromSide": "top", "toSide": "right", "via": [[115, 60], [1000, 60], [1000, 480]] }
+    { "id": "gate-merge", "from": "engineer", "to": "forge", "label": "merges, deploys", "variant": "security", "fromSide": "top", "toSide": "right", "via": [[115, 60], [1040, 60], [1040, 480]] }
   ]
 }

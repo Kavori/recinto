@@ -4,9 +4,12 @@ Recinto runs AI coding agents securely and in isolation. Each company gets its o
 with its own code, keys and tools, and the agents work freely inside it. The engineer keeps the
 decisions that matter: merges, deploys and ops approvals.
 
+It is for engineers who want to drive AI agents securely and build software without a worry about
+mixed packages, dependencies or company data.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/recinto-architecture-dark.svg">
-  <img alt="Architecture of Recinto. The engineer works in the Orca desktop on the computer. The Orca desktop is paired with the Orca server in the VM of one company. The server starts the coder sessions and the ops session, which share a data disk. The sessions reach the forge and the cluster. The engineer approves ops plans, and the engineer merges and deploys." src="docs/diagrams/recinto-architecture-light.svg">
+  <img alt="Architecture of Recinto. The engineer works in the Orca desktop on the computer. The Orca desktop is paired with the Orca server in the VM of one company. The server starts the coder sessions and the ops session, which share a data disk. The sessions work with GitHub or GitLab, and the ops session reads production logs and metrics. The engineer approves ops plans, and the engineer merges and deploys." src="docs/diagrams/recinto-architecture-light.svg">
 </picture>
 
 ## Why
@@ -35,18 +38,18 @@ The folder of a session decides its role.
 | | Coder session | Ops session |
 |---|---|---|
 | Where | A repository | The ops folder |
-| Does | Code, tests, containers, branches, merge requests, CI reads | CI jobs, infrastructure repositories, cluster reads |
+| Does | Code, tests, containers, branches, merge requests, CI reads | CI jobs, infrastructure repositories, reads of production logs, metrics and state |
 | Its token cannot | Merge. Run or retry CI | Merge |
 
 - The ops session does a read or a routine action at once.
 - For a reserved action, it writes a plan and waits. A reserved action is a job on a main branch,
-  a write to the cluster or the cloud account, or a read of a secret.
+  a write to production, or a read of a secret.
 - When a coder session needs ops, it asks the engineer, and the engineer asks the ops session.
 
 ## The engineer is the gate
 
-1. **Merge and deploy.** The engineer merges in the forge and deploys to production. No agent
-   token can merge.
+1. **Merge and deploy.** The engineer merges in GitHub or GitLab and deploys to production. No
+   agent token can merge.
 2. **Ops approval.** A reserved ops action runs only after the engineer reads the plan and types
    the approval in the terminal of the ops session.
 
@@ -64,7 +67,7 @@ The example company is `acme`.
 3. Give the session its task. It codes, tests, pushes a branch and opens a merge request.
 4. If the session needs ops, it tells you. Open a terminal in the project `ops`, run `claude` and
    ask there.
-5. Review and merge in the forge. Deploy when you decide to.
+5. Review and merge in GitHub or GitLab. Deploy when you decide to.
 6. Stop the VM: `limactl stop acme`. The data disk keeps the code.
 
 ## Quick start
@@ -128,6 +131,7 @@ step in order, with the tokens and the tests that prove the limits.
 Know these limits:
 
 - The ops token can start any CI job. That includes the deploy job. Only the role file stops it.
+- The ops session works with GitLab only in this version.
 - Both roles run as the same Linux user. The separation between them is against accidents, not
   against intent.
 - This is a first version. It has run on two environments. See [Test status](docs/test-status.md).
