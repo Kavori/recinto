@@ -1,6 +1,6 @@
 # Recinto documentation
 
-Start with the [README of the repository](../README.md). It says what Recinto is, how a developer
+Start with the [README of the repository](../README.md). It says what Recinto is, how an engineer
 works with it and where its limits are.
 
 ## Guide
@@ -30,14 +30,14 @@ branch `review/isolation-allow-vs-deny`.
 | Diagram | Image | Interactive version | Source |
 |---|---|---|---|
 | Architecture | [light](diagrams/recinto-architecture-light.svg), [dark](diagrams/recinto-architecture-dark.svg) | [HTML](diagrams/recinto-architecture.html) | [JSON](diagrams/recinto-architecture.json) |
-| Developer flow | [light](diagrams/recinto-developer-flow-light.svg), [dark](diagrams/recinto-developer-flow-dark.svg) | [HTML](diagrams/recinto-developer-flow.html) | [JSON](diagrams/recinto-developer-flow.json) |
+| Engineer flow | [light](diagrams/recinto-engineer-flow-light.svg), [dark](diagrams/recinto-engineer-flow-dark.svg) | [HTML](diagrams/recinto-engineer-flow.html) | [JSON](diagrams/recinto-engineer-flow.json) |
 
 To change a diagram, see [diagrams/README.md](diagrams/README.md).
 
 ## Legacy
 
 The pages in [legacy/](legacy/README.md) describe the first generation of this repository: the
-isolation layer for company folders on the Mac. Recinto replaces it. The layer stays as a
+isolation layer for company folders on the computer. Recinto replaces it. The layer stays as a
 fallback, so its pages stay too.
 
 | Page | Contents |

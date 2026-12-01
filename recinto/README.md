@@ -1,10 +1,10 @@
 # The `recinto/` folder
 
-This folder holds the source of Recinto: the commands that run on the Mac, the scripts that run
+This folder holds the source of Recinto: the commands that run on the computer, the scripts that run
 inside the VM of a company, and the templates of the agent instructions. For what Recinto is and
-how a developer works with it, see the [README of the repository](../README.md).
+how an engineer works with it, see the [README of the repository](../README.md).
 
-The Mac never runs the commands from a checkout. It runs an installed copy in `~/.config/recinto`.
+The computer never runs the commands from a checkout. It runs an installed copy in `~/.config/recinto`.
 To install or update the copy, run `recinto/install.sh` from the root of the repository. See
 [Install](../docs/commands.md#install).
 
@@ -12,8 +12,8 @@ To install or update the copy, run `recinto/install.sh` from the root of the rep
 
 | Path | Contents |
 |---|---|
-| `bin/recinto-bootstrap` | Builds and maintains the environment of one company. Runs on the Mac |
-| `bin/recinto-orca-sync` | Brings the Orca server of every running environment to the desktop version. Runs on the Mac |
+| `bin/recinto-bootstrap` | Builds and maintains the environment of one company. Runs on the computer |
+| `bin/recinto-orca-sync` | Brings the Orca server of every running environment to the desktop version. Runs on the computer |
 | `guest/*.sh` | Scripts that the provision step copies into the VM. They run inside the VM |
 | `guest/coder-agent.md` | The generic instructions of every session in an environment. The provision step builds `~/.claude/CLAUDE.md` in the VM from them and from two optional layers |
 | `ops/ops-agent.md.tmpl` | The template of the role file of an ops agent. The `ops` step renders it for one company |

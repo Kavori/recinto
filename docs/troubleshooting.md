@@ -29,7 +29,7 @@ and what to do. The example company is `acme`. Each row links to the page that h
 |---|---|---|
 | `provisioned  no` | The `provision` step did not run in this VM | Run `recinto-bootstrap acme provision` |
 | `credentials  ... missing` | A credential file is not in the VM | Run the `admin` step and place the file. `placed` says that the file is there. It does not test the token |
-| `terminals    <number> open: ...` | Sessions are open on the Orca server, for example a worker that nobody released | Close them or release the worker before a restart or a stop. See [Daily use](setup-a-company.md#9-daily-use) |
+| `terminals    <number> open: ...` | Sessions are open on the Orca server | Close them before a restart or a stop. See [Daily use](setup-a-company.md#9-daily-use) |
 | `ops settings NOT right` | The settings file of the ops folder does not have the four variables | Run `recinto-bootstrap acme ops` |
 | `ops login    missing` | The ops token is not placed | See [The ops login](agents.md#the-ops-login) |
 | `ops reserved PRESENT (...)` | A reserved credential is in the login folder of the ops agent | Remove it when the approved plan is done. See [Reserved actions and reserved credentials](agents.md#reserved-actions-and-reserved-credentials) |
@@ -43,7 +43,6 @@ and what to do. The example company is `acme`. Each row links to the page that h
 |---|---|---|
 | A session does not have a new git token, a new session variable or a new default Node version | The Orca server reads `~/.profile` once, when it starts | Run `recinto-bootstrap acme restart`. See [When a change reaches the sessions](environment.md#when-a-change-reaches-the-sessions) |
 | `kubectl` fails in every session | A short-lived cluster token expired | Place `kubeconfig-ro` again. See [Place the secrets](setup-a-company.md#place-the-secrets) |
-| A coordinator gets the escalation `Worker is waiting on a prompt` | The worker stopped at a prompt of its agent CLI. A message does not answer it | Answer in the terminal of the worker, then start the task again. See [A worker that waits on a prompt](setup-a-company.md#a-worker-that-waits-on-a-prompt) |
 | The first session on a new VM stops at the notice "Try the new fullscreen renderer?" | The settings file had no `tui` key | Answer in the terminal. The `provision` step sets a default for new environments. See [Claude Code settings in layers](environment.md#claude-code-settings-in-layers) |
 | An MCP server does not connect in a session | The token is missing or wrong, or the server is down | Run `recinto-bootstrap acme check` and read the `mcp` lines |
 

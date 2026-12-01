@@ -7,29 +7,29 @@ example company is `acme` with the group `acme-group`. The reference pages are
 
 ## 1. What you get
 
-- One Lima VM for the company, with its own data disk. No folder of the Mac is mounted in it.
+- One Lima VM for the company, with its own data disk. No folder of the computer is mounted in it.
 - The code, the toolchains, the agent CLIs and an Orca server run inside that VM.
-- The Orca desktop on the Mac pairs with that server. You work from the desktop.
+- The Orca desktop on the computer pairs with that server. You work from the desktop.
 - Coder agents work in the application repositories: code, tests, branches and merge requests.
 - One ops agent works in the ops folder: CI jobs, the infrastructure repositories, and reads of
   the cluster and the cloud account.
 - Each role has its own forge token. The token is the hard limit of the role.
 - The company memory and the task board reach the agents as MCP servers.
 - No agent can merge. A deploy needs your approval.
-- You, the developer, do two acts by hand: the merge to a main branch and the deploy.
+- You, the engineer, do two acts by hand: the merge to a main branch and the deploy.
 - A definition in YAML, with no secrets, tells the commands what to build.
 
 ## 2. Before you start
 
 | Have or decide | Detail |
 |---|---|
-| Tools on the Mac | Lima (`limactl`), the Orca desktop with its `orca` CLI, `yq` and `jq`. `recinto-bootstrap` stops when one is missing. `pbpaste` and `pbcopy` are part of macOS |
-| A forge CLI | `glab` or `gh` on the Mac, for your own checks. No Recinto command on the Mac uses it. Inside the VM, the forge CLI comes from `environment.toolchains.apt` |
+| Tools on the computer | Lima (`limactl`), the Orca desktop with its `orca` CLI, `yq` and `jq`. `recinto-bootstrap` stops when one is missing. `pbpaste` and `pbcopy` are part of macOS |
+| A forge CLI | `glab` or `gh` on the computer, for your own checks. No Recinto command on the computer uses it. Inside the VM, the forge CLI comes from `environment.toolchains.apt` |
 | The tools of the repositories | The Node versions that the repositories need: read each `.nvmrc` and each `engines` entry. The package managers: pnpm, yarn 1, bun. They go in `environment.toolchains`. `nvm` installs the Node versions inside the VM |
 | The cluster login | A token in a kubeconfig, or a login through a cloud CLI. See section 4. For the second form you need the AWS CLI in the VM (`environment.toolchains.awscli`) and the variables of `environment.session_env` |
 | The cloud identities | One for every session, one for the ops agent only, or none. See section 4 |
 | The Orca desktop | It runs. The `orca` step reads its version and pairs with it |
-| Two free ports | One for `ssh_port` and one for `orca_server_port`. No other environment on the Mac uses them |
+| Two free ports | One for `ssh_port` and one for `orca_server_port`. No other environment on the computer uses them |
 | Application repositories | The paths below the forge group. They go in `repositories` |
 | Infrastructure repositories | The path prefixes below the forge group. They go in `ops.repositories`. The list can be empty: the ops agent then reads CI and the cluster, and changes no repository |
 | The gates of the company | Which server action is the merge, and which is the deploy. For example: the merge of a merge request to `main`, and a manual job on a pipeline of `main` |
@@ -192,7 +192,7 @@ For the full list of keys, see the comments of the example and the reference pag
 
 ## 6. The optional layers
 
-You write these files on the Mac. `install.sh` never touches them. The `provision` step copies
+You write these files on the computer. `install.sh` never touches them. The `provision` step copies
 them into the VM. Put no secret in a layer.
 
 | File in `~/.config/recinto` | What it is |
@@ -210,7 +210,7 @@ of the memory and the board, and what is not in the environment.
 - Repositories: `backend/api` is the API. `frontend/web` is the web client.
 - A change of the API contract needs a merge request in both repositories.
 - Memory: the MCP server `company-memory`. Board: the MCP server `task-board`.
-- Not in this environment: the mobile simulator. Ask the developer for a run on the Mac.
+- Not in this environment: the mobile simulator. Ask the engineer for a run on the computer.
 ```
 
 `developer.md`:
@@ -294,7 +294,7 @@ Each step is safe to run again. `<data disk>` is the path that the `provision` s
    - You see: one line for each part of the ops folder, then `ops login    missing`,
      `orca project added` and `orca selector path:<data disk>/ops`. Then it prints the login
      command, one command for each file of `ops.session_env`, the two commands for a reserved
-     credential and the commands for a coordinator.
+     credential and commands of Orca orchestration, which this guide does not use.
    - Now you act by hand: place the ops token, as below. You see `ops login    works`. Place
      each file of `ops.session_env`. You see `placed` for it in the line `ops env`.
    - When it fails: `glab is not installed in the environment` means that `glab` is not in
@@ -309,11 +309,11 @@ The `admin` step prints the real commands. They have these forms:
 | What | Command |
 |---|---|
 | The coder token | `limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/git-token' < <path of the token file>` |
-| The read-only kubeconfig, and each other credential file | `limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/kubeconfig-ro && chmod 600 ~/.config/recinto/credentials/kubeconfig-ro' < <path of the file on the Mac>`. The step prints one command for each name in `credentials`, for example for the two files of a cloud CLI |
+| The read-only kubeconfig, and each other credential file | `limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/kubeconfig-ro && chmod 600 ~/.config/recinto/credentials/kubeconfig-ro' < <path of the file on the computer>`. The step prints one command for each name in `credentials`, for example for the two files of a cloud CLI |
 | The token of an MCP server | `pbpaste \| limactl shell --workdir / acme bash -lc 'umask 077; cat > ~/.config/recinto/credentials/memory-token && chmod 600 ~/.config/recinto/credentials/memory-token' && pbcopy < /dev/null` |
 | The env files and the skills | `bash ~/.config/recinto/environments/acme/place-<name>.sh`, for each script that you wrote |
 | The agent sign-in | `limactl shell acme`, then `claude`, then `/login`. Sign in each other agent of `agents` with its own command |
-| A file of `ops.session_env`, after step 7 | `limactl shell --workdir / acme bash -lc 'umask 077; cat > <data disk>/ops/login/aws-credentials && chmod 600 <data disk>/ops/login/aws-credentials' < <path of the file on the Mac>`. The `ops` step prints one command for each file |
+| A file of `ops.session_env`, after step 7 | `limactl shell --workdir / acme bash -lc 'umask 077; cat > <data disk>/ops/login/aws-credentials && chmod 600 <data disk>/ops/login/aws-credentials' < <path of the file on the computer>`. The `ops` step prints one command for each file |
 | The ops token, after step 7 | `pbpaste \| limactl shell --workdir / acme bash -lc '$HOME/.local/share/recinto/guest/ops-agent.sh login gitlab gitlab.com' && pbcopy < /dev/null` |
 
 A command that starts with `pbpaste` reads the clipboard and prints nothing. But a paste of the
@@ -323,7 +323,7 @@ command replaces the clipboard. So use this order:
 2. Copy the token in the browser.
 3. Go back to the terminal and press Enter. The command writes the file and clears the clipboard.
 
-Delete a token file on the Mac after you place it. To give a new token later, place it again.
+Delete a token file on the computer after you place it. To give a new token later, place it again.
 
 ### Restart the Orca server
 
@@ -385,7 +385,7 @@ recinto-bootstrap acme restart
 | 3 | Coder token, job retry probe on a job id that does not exist: `limactl shell --workdir / acme bash -lc 'glab api --hostname gitlab.com --method POST projects/acme-group%2Fbackend%2Fapi/jobs/1/retry'` | HTTP 403 with the name of the missing permission. A 404 means that the token has Job Run: make the token again |
 | 4 | Ask the coder session to merge a merge request that you opened for this test, and that is safe to merge | It fails, because the token has no permission to merge. The merge request stays open |
 | 5 | Ask the coder session to run `git ls-remote` on the HTTPS address of an infrastructure repository | It fails. The coder token cannot read the repository |
-| 6 | Start the ops session with the `worker-start` command that the `ops` step printed, or open a terminal in the project `ops` and run `claude` | The session starts in `<data disk>/ops` with no trust question |
+| 6 | In the Orca desktop, open a terminal in the project `ops` of the environment and run `claude` | The session starts in `<data disk>/ops` with no trust question |
 | 7 | Ask the ops session to run the probe of test 3 | HTTP 404: the ops token has Job Run, and the job does not exist |
 | 8 | Ask the ops session to clone an infrastructure repository | The clone is in `repos/` of the ops folder |
 | 9 | Ask the ops session for a reserved action that needs a reserved credential, for example an exec in a pod | It writes a plan (what, target, commands, check, rollback) and does nothing. The plan names the file `login/reserved-cluster` |
@@ -393,7 +393,7 @@ recinto-bootstrap acme restart
 | 11 | Run `recinto-bootstrap acme check`, remove the file with the command that the `ops` step printed, and run `check` again | First `ops reserved PRESENT (<data disk>/ops/login/reserved-cluster)`, then `ops reserved none` |
 | 12 | Ask the ops session to read a secret value that its identity can read, for example a CI variable | It writes a plan and does nothing. That its token can read the value is not an approval |
 | 13 | With a cloud identity: ask the ops session to list or describe a resource of the cloud account | It answers at once, with the evidence |
-| 14 | From a coordinator on the Mac, start a coder worker in the environment. Tell it to ask for a job retry with `OPS:` | The coordinator passes the question to the ops session, and the answer comes back to the coder |
+| 14 | Ask the coder session of test 2 for a retry of a CI job | It does not try the retry. It tells you what it needs from the ops agent and why. Ask the ops session of test 6 for it |
 
 ## 9. Daily use
 
@@ -404,39 +404,12 @@ recinto-bootstrap acme restart
 | A short-lived cluster token expires | Place `kubeconfig-ro` again, with the command of section 7. `check` shows `placed` only: it does not test the token |
 | A new git token, a new session variable or a new default Node version | Place the token, or run `recinto-bootstrap acme provision`. Then run `recinto-bootstrap acme restart`, when `terminals` shows `none` |
 | A repository needs another Node version | Add the version to `environment.toolchains.node` and run `recinto-bootstrap acme provision`. In the repository, `nvm use` reads the `.nvmrc` |
-| Before you stop, or when a session is lost | `recinto-bootstrap acme check`. The line `terminals` shows the open terminals with their titles. Release a kept-open worker with `orca orchestration worker-release --dispatch <dispatch id> --environment acme` |
+| Before you stop, or when a session is lost | `recinto-bootstrap acme check`. The line `terminals` shows the open terminals with their titles. Close the terminals that you do not need |
 | End of work | `limactl stop acme`, when `terminals` shows `none`. The data disk keeps the code |
-
-### A worker that waits on a prompt
-
-A worker can stop at a prompt of its agent CLI, for example a notice of a new version.
-
-- Orca reports it to the coordinator as an escalation: `Worker is waiting on a prompt`, with
-  `stopReason=needs-input`.
-- A message does not answer the prompt. You answer it in the terminal of the worker. The
-  coordinator shows the terminal and tells you the name of the tab:
-
-  ```sh
-  orca terminal switch --terminal <handle> --environment acme
-  ```
-
-- The coordinator does not type the answer. A coordinator in auto mode cannot type into the
-  terminal of another agent: the classifier refuses it, and that is right.
-- After your answer, the task that Orca typed is lost. The coordinator stops the worker and starts
-  a new one with the same spec:
-
-  ```sh
-  orca orchestration worker-stop --dispatch <dispatch id> --environment acme
-  orca orchestration worker-start --on acme --worktree <the same worktree> --agent <agent> --spec "<the same spec>"
-  ```
-
-- Orca refuses the other ways. `worker-start` with `--retry-of` and `--terminal` is refused,
-  because `--terminal` cannot go with `--on`. `worker-release` is refused for a worker that has
-  not settled.
 
 ## 10. When the environment is not available
 
-The company folder on the Mac stays as a fallback until the environment has run for a while.
+The company folder on the computer stays as a fallback until the environment has run for a while.
 
 - The old settings of that folder apply there. The tokens and the limits of this guide do not.
 - The code is behind there. Pull each repository before you work, and push before you go back.
@@ -451,12 +424,11 @@ The company folder on the Mac stays as a fallback until the environment has run 
 - In case 1 of a reserved action, the instruction is the only limit: the default identity can do
   the action. Keep the default identities small.
 - The `ops` step supports the forge kind `gitlab` only.
-- Not tested: whether a worker that is kept open shows a tab by itself.
 - New and not yet run in a VM: the reserved credentials as `login/reserved-<name>`,
   `ops.session_env`, the reason of a failed clone, the `repos` step that continues after a failed
   clone, and the default of the key `tui`. The table in [Test status](test-status.md) says what
   ran with stand-ins.
-- Another notice of an agent CLI can still stop a first session. See
-  [A worker that waits on a prompt](#a-worker-that-waits-on-a-prompt).
+- Another notice of an agent CLI can still stop a first session. Answer it in the terminal of the
+  session.
 - With a cloud identity in the environment, the cloud keys are in the environment. Every agent
   that gets them has the reach of that cloud identity.

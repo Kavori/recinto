@@ -4,7 +4,7 @@ This is a first version. It has run on two environments. The table gives the fac
 2026-11-28. "Ran in a real VM" means the VM of the first environment. "The second environment" is
 a new environment. Its build started on 2026-11-27. A row that names 2026-11-28 gives a run of
 that day on the second environment, as the session of its owner reported it. "Stand-ins" means
-temporary folders on the Mac, with a stand-in for `limactl` and for `orca`.
+temporary folders on the computer, with a stand-in for `limactl` and for `orca`.
 
 | Part | State |
 |---|---|
@@ -31,14 +31,14 @@ temporary folders on the Mac, with a stand-in for `limactl` and for `orca`.
 | `admin`: the placement command of each credential, and the restart hint | New. Tested with stand-ins only |
 | `check`: the `node` line | New. Tested with stand-ins only |
 | `ops` on a second environment, with a company layer and an empty `ops.repositories` | Ran on the second environment on 2026-11-28 and worked |
-| `ops`: the role file by effect, with cloud reads and the three cases of a reserved action | An ops session ran on the second environment on 2026-11-28. A cloud read and cluster reads ran with no approval. A plan for a read of a secret value: the developer rejected it, and nothing ran. A plan for a cloud write: the developer approved it in the terminal, and it ran with the default identity. A coder question went through a coordinator. Not tested there: the case with a reserved credential |
+| `ops`: the role file by effect, with cloud reads and the three cases of a reserved action | An ops session ran on the second environment on 2026-11-28. A cloud read and cluster reads ran with no approval. A plan for a read of a secret value: the engineer rejected it, and nothing ran. A plan for a cloud write: the engineer approved it in the terminal, and it ran with the default identity. A coder question went through a coordinator. Not tested there: the case with a reserved credential |
 | `ops` and `check`: reserved credentials as `login/reserved-<name>` | New. Tested with stand-ins only. Not tested on the second environment |
 | `ops`: the variables of `ops.session_env` | New. Tested with stand-ins only. Not tested on the second environment |
 | `vm`: the creation of a new VM and its data disk | Ran on the second environment and worked |
 | `orca`: the first pairing | Ran on the second environment and worked |
 | `repos` on a new VM | Ran on the second environment on 2026-11-28. The first run showed two faults: a failed clone hid its reason, and it stopped the step before the trust and the Orca projects of the repositories that did clone. The second run, after the token was corrected, worked |
 | `repos`: the reason of a failed clone, and a step that continues after it | New. The fixes of the two faults are tested with stand-ins only: a local bare repository and a local HTTP server as the forge. Not tested: a real forge, and a real Orca server |
-| `provision`: the default of the key `tui` | New. Tested with temporary files only. On the second environment, the first session of Claude Code 2.1.332 stopped at the notice "Try the new fullscreen renderer?". After the developer chose yes, the settings file had `"tui": "fullscreen"`, and no later session showed the notice. Not tested: a first session on a new VM where the step set the key |
+| `provision`: the default of the key `tui` | New. Tested with temporary files only. On the second environment, the first session of Claude Code 2.1.332 stopped at the notice "Try the new fullscreen renderer?". After the engineer chose yes, the settings file had `"tui": "fullscreen"`, and no later session showed the notice. Not tested: a first session on a new VM where the step set the key |
 | Orca sessions: a worker that stops at a prompt of its agent CLI | Seen on the second environment on 2026-11-28. After the answer in the terminal, `worker-stop` and a new `worker-start` with the same spec worked |
 
 The commands of the plan that do not exist yet: `recinto-scaffold`, `recinto-doctor`, and a single

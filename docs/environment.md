@@ -4,8 +4,8 @@ This page is the reference for what the `provision` step of
 [`recinto-bootstrap`](commands.md#recinto-bootstrap) builds inside the VM of a company: the
 toolchains, the session variables, the MCP servers, and the layers of the instructions and of the
 Claude Code settings. Each part comes from the company definition or from an optional file on the
-Mac. A path such as `guest/provision.sh` is relative to [`recinto/`](../recinto/README.md) in this
-repository, and to `~/.config/recinto` in the installed copy.
+computer. A path such as `guest/provision.sh` is relative to [`recinto/`](../recinto/README.md) in
+this repository, and to `~/.config/recinto` in the installed copy.
 
 ## Toolchains
 
@@ -160,7 +160,7 @@ No token is in the definition, in this repository or in a file that every user c
   server: copy the token to the clipboard, then run the command. It writes the clipboard into the
   token file inside the environment and clears the clipboard. The step reads and prints no token.
 - For each other name in `credentials`, such as a kubeconfig, the `admin` step prints a command
-  that copies one file of the Mac to `~/.config/recinto/credentials/<name>` with mode 600.
+  that copies one file of the computer to `~/.config/recinto/credentials/<name>` with mode 600.
 - A new token needs no `provision` run: place the file again. The next connection uses it.
 
 On each run, the `provision` step makes the managed file equal to the list of the definition.
@@ -190,7 +190,7 @@ mcp          company-memory: token present (memory-token), managed file yes, ini
 The `provision` step builds `~/.claude/CLAUDE.md` in the VM from up to three parts, in this order.
 It replaces the file on each run.
 
-| Part | Source on the Mac | Comment line before the part |
+| Part | Source on the computer | Comment line before the part |
 |---|---|---|
 | Generic | `guest/coder-agent.md` in the installed copy | `<!-- recinto: generic -->` |
 | Company layer, optional | `environments/<id>/coder.md` | `<!-- recinto: company -->` |
@@ -206,10 +206,10 @@ with the section "Your role", which names the ops folder. The step replaces the 
 
 ## Claude Code settings in layers
 
-The `provision` step merges up to two optional JSON files from the Mac into
+The `provision` step merges up to two optional JSON files from the computer into
 `~/.claude/settings.json` of the VM, in this order, so the personal file wins:
 
-| Layer | Source on the Mac |
+| Layer | Source on the computer |
 |---|---|
 | Company layer, optional | `environments/<id>/claude-settings.json` |
 | Personal layer, optional | `claude-settings.json` |
@@ -226,9 +226,9 @@ The `provision` step merges up to two optional JSON files from the Mac into
 - The key `tui` names the terminal renderer of Claude Code: `fullscreen` or `default`, which is
   the classic renderer. When the file and the layers have no `tui` key, the step sets
   `"tui": "fullscreen"`. Without the key, the first session on a new environment can stop at the
-  notice "Try the new fullscreen renderer?". A worker that Orca starts cannot answer it, and its
-  task is lost. A value in the file or in a layer always wins. For the other renderer, set
-  `"tui": "default"` in your personal layer. The step prints one line, such as
+  notice "Try the new fullscreen renderer?". A session that runs in the background cannot answer
+  it, and its task is lost. A value in the file or in a layer always wins. For the other renderer,
+  set `"tui": "default"` in your personal layer. The step prints one line, such as
   `tui: fullscreen (default of Recinto, set now)`.
 - A second run with the same files changes nothing.
 - A key that you remove from a layer stays in the VM. To remove it there, edit

@@ -1,13 +1,13 @@
 # Recinto commands
 
-This page is the reference for the commands that run on the Mac: the installer, `recinto-bootstrap`
+This page is the reference for the commands that run on the computer: the installer, `recinto-bootstrap`
 and `recinto-orca-sync`. For a first build in order, follow the guide
 [Set up a Recinto environment for a new company](setup-a-company.md). The sources are in
 [`recinto/`](../recinto/README.md).
 
 ## Install
 
-The Mac runs an installed copy in `~/.config/recinto`. It never runs the commands from a checkout
+The computer runs an installed copy in `~/.config/recinto`. It never runs the commands from a checkout
 of this repository. To install or update the copy, run:
 
 ```sh
@@ -34,9 +34,9 @@ The installed copy has this layout:
 | `environments/<id>/claude-settings.json` | Optional. The company layer of the Claude Code user settings | You |
 | `developer.md` | Optional. The personal layer of the coder instructions, for every company | You |
 | `claude-settings.json` | Optional. The personal layer of the Claude Code user settings, for every company | You |
-| `ops/<id>/glab/` | Only on a Mac that had the old setup: the `glab` login of the ops bot. Nothing uses it. See [The ops login](agents.md#the-ops-login) | The old `ops` step |
+| `ops/<id>/glab/` | Only on a computer that had the old setup: the `glab` login of the ops bot. Nothing uses it. See [The ops login](agents.md#the-ops-login) | The old `ops` step |
 
-The commands need these tools on the Mac: `yq`, `jq`, `limactl` and `orca`.
+The commands need these tools on the computer: `yq`, `jq`, `limactl` and `orca`.
 
 ## Add a company
 
@@ -45,7 +45,7 @@ step in order: the tokens, the definition, the build and the tests. In short:
 
 1. Copy [`recinto/examples/company.yaml`](../recinto/examples/company.yaml) to `~/.config/recinto/companies/<id>.yaml`. The file name must
    match the `id` in the file.
-2. Set the values. Each environment on the Mac needs its own `ssh_port` and `orca_server_port`.
+2. Set the values. Each environment on the computer needs its own `ssh_port` and `orca_server_port`.
 3. Do not put secrets in the file. A credential entry is a name, a scope and a renewal note.
 4. List the MCP servers of the company in the `mcp` key. See [MCP servers](environment.md#mcp-servers).
 
@@ -61,12 +61,12 @@ safe to run again. For a first build, run the steps in this order:
 | # | Step | What it does |
 |---|---|---|
 | 1 | `check` | Shows the state of the environment: VM, data disk, pairing, Orca versions, memory, credentials, repositories, the Node versions, the open terminals on the Orca server, the lines of the ops agent, and one line for each MCP server. It changes nothing. This is the default step |
-| 2 | `vm` | Creates the data disk and the VM, and starts the VM. The VM has no mount of the Mac and no SSH agent forwarding. On a VM that exists, it applies the CPU count and the memory size of the definition |
+| 2 | `vm` | Creates the data disk and the VM, and starts the VM. The VM has no mount of the computer and no SSH agent forwarding. On a VM that exists, it applies the CPU count and the memory size of the definition |
 | 3 | `provision` | Copies the values of the definition, the guest scripts, the instructions and the optional settings layers into the VM. Then it runs `provision.sh` there, which also writes the user settings of Claude Code and the MCP servers of the definition |
 | 4 | `orca` | Installs the Orca server in the version of the desktop app, starts it and pairs it with the desktop |
 | 5 | `admin` | Prints the steps that the admin does by hand: place the credentials, the token of each MCP server and the env files, sign in the agents. It prints the placement command of each credential, and it ends with the restart hint. It changes nothing |
 | 6 | `repos` | Clones the repositories, marks them as trusted and adds them to the Orca server. It needs the git token of step 5. A failed clone does not stop the step. See [A failed clone](#a-failed-clone) |
-| 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins and the commands that a coordinator uses for the ops session. It needs a running VM and a paired Orca server |
+| 7 | `ops` | Sets up the ops agent of the company, which is a Claude Code session in the ops folder of the data disk. It writes the role file, the folders, the git config and the settings of that folder, marks the folder as trusted and adds it to the Orca server. It prints the commands for the logins and for a reserved credential. It needs a running VM and a paired Orca server |
 | 8 | `start` | Starts the VM, brings the Orca server to the desktop version and waits for it. Use this step for daily work |
 
 One more step is not part of a first build:

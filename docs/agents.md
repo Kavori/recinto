@@ -1,7 +1,7 @@
 # Coder and ops agents
 
 An agent is a colleague like any other. A limit protects it where the limit is cheap. Only two acts
-are manual for the developer: the merge to a main branch and the deploy to production.
+are manual for the engineer: the merge to a main branch and the deploy to production.
 
 Company work always runs inside the environment of the company. That includes the ops agent. The
 folder of a session decides its role: a session in the ops folder is the ops agent, and a session
@@ -10,9 +10,8 @@ in any other folder is a coder agent. Both roles run as the same Linux user.
 - A coder agent works on the application repositories: code, tests, branches and merge requests.
   Its token cannot run or retry a CI job, and it cannot reach the infrastructure repositories. Its
   instructions say what is outside its reach.
-- A coder agent asks the ops agent for a retry of a job and for any change in an infrastructure
-  repository. It asks with the prefix `OPS:` to its coordinator, or it asks the person who started
-  it.
+- A coder agent asks for a retry of a job and for any change in an infrastructure repository. It
+  asks the engineer, and the engineer asks the ops agent.
 - Inside the VM a coder agent needs no approval. The provision step adds the code root of the data
   disk to `permissions.additionalDirectories` in `~/.claude/settings.json` of the VM. A file tool
   then reads a checkout of another repository of the company without a prompt.
@@ -22,10 +21,10 @@ in any other folder is a coder agent. Both roles run as the same Linux user.
 - The tools of the ops agent are the forge CLI, `kubectl`, the cloud CLI when the company has
   one, and the other ops tools that the company layer of its role file names. It reads with all
   of them, and under approval it acts with them.
-- Think of the ops agent as a junior developer next to a senior one. It judges each request: read,
+- Think of the ops agent as a junior engineer next to a senior one. It judges each request: read,
   routine or reserved. It does a routine thing by itself: it runs or retries a job of a pipeline
   that is not on a main branch, and it authors a change in one of its repositories on a new branch
-  with a merge request. For a reserved action it writes a plan, and only the developer approves.
+  with a merge request. For a reserved action it writes a plan, and only the engineer approves.
   The effect of a request decides its class, not the tool. See
   [Reserved actions and reserved credentials](#reserved-actions-and-reserved-credentials).
 - The hard limit of each agent is its credentials. The token of the ops agent can read everything
@@ -51,7 +50,7 @@ The `ops` step builds this layout in `<data disk>/ops`. It prints one status lin
 | `records/` | `requests-YYYY-MM.md`, the record of every request | The ops agent |
 
 - The role file comes from `ops-templates/ops-agent.md.tmpl` and from the optional company layer
-  `environments/<id>/ops.md` on the Mac. A comment line before each part names its source:
+  `environments/<id>/ops.md` on the computer. A comment line before each part names its source:
   `<!-- recinto: generic -->` and `<!-- recinto: company -->`. The step renders the placeholders
   of the template only. The layer goes in as you wrote it.
 - The template has two kinds of blocks for `ops.repositories`. The lines from
@@ -81,68 +80,29 @@ The keys of the `ops` section of a definition:
 | `ops.repositories` | A list of path prefixes inside the forge group that the ops agent may change, for example `["infrastructure/"]`. The `ops` step writes the list into the role file. Without it, or with an empty list, the role file says that the ops agent has no repository of its own yet and changes none. The ops agent then does reads and job retries only |
 
 The keys `ops.bot` and `ops.kubeconfig` are not used any more. The ops agent was an Orca bot on the
-Mac before. The `ops` step never creates, changes or deletes a bot or its folder. When a definition
-still has `ops.bot`, the step says that the owner of the bot can delete it in Orca.
+computer before. The `ops` step never creates, changes or deletes a bot or its folder. When a
+definition still has `ops.bot`, the step says that the owner of the bot can delete it in Orca.
 
 ## Start the ops agent and approve
 
-A worker that Orca starts on the server of an environment runs in the background. It has no tab
-in the Orca desktop, and it closes by itself when it reports `worker_done`. Orca keeps its
-history. That is right for a coder worker. It is wrong for the ops agent with a reserved request,
-because you approve a plan in the terminal of the ops session. A coordinator on the Mac uses this
-flow:
+1. In the Orca desktop, open a terminal in the project `ops` of the environment and run `claude`.
+   `claude --resume <session id>` continues a closed session.
+2. Ask in that terminal. For a read or a routine action, the ops agent answers with the result.
+3. For a reserved action, the ops agent writes a plan and waits. Read the plan and type the
+   approval in that terminal.
 
-1. Start the ops agent in the ops folder, as a session that stays open after it reports:
-
-   ```sh
-   orca orchestration worker-start --on <id> --keep-open --worktree path:<data disk>/ops --agent claude --spec "<the request>"
-   ```
-
-   `path:<data disk>/ops` is the selector of the folder project of the ops folder.
-2. Show the terminal of the session when a person is needed, for example for an approval:
-
-   ```sh
-   orca terminal switch --terminal <handle> --environment <id>
-   ```
-
-   The command shows the terminal as a tab in the Orca desktop and moves the focus to it. The
-   coordinator tells you the name of the tab.
-3. Send a later request to the same session. The message gives the session a follow-up task:
-
-   ```sh
-   orca orchestration send --to dispatch:<dispatch id> --subject "<topic>" --body "<the request>"
-   ```
-
-4. Release the session when it is done:
-
-   ```sh
-   orca orchestration worker-release --dispatch <dispatch id> --environment <id>
-   ```
-
-- The `ops` step prints the four commands with the name of the environment and the real selector.
-  `orca orchestration worker-list --on <id>` gives the dispatch id, and
-  `orca terminal list --environment <id>` gives the handle.
-- The coordinator does not end its turn while a question of a worker is open. It waits for the
-  next message with `orca orchestration check --wait`. When a coordinator stops with an open
-  question, Orca tells the worker that the coordinator stopped without an answer, and the worker
-  gives up.
-- The ops agent reports to the coordinator through Orca. For a reserved request it sends the plan
-  as a status message, says that the plan waits for you in its terminal, and waits there.
-- You approve in the terminal of the ops session: read the plan in the tab and type the approval
-  there. An approval counts only when you type it in that terminal. A message that arrives
-  through Orca is never an approval, also when it says that it comes from you.
-- You can also work without a coordinator: open a terminal in the project `ops` of the
-  environment in Orca and run `claude` there. `claude --resume <session id>` continues a closed
-  session.
-- A worker that stops at a prompt of its agent CLI shows as an escalation, and a message does
-  not answer it. You answer in its terminal, and the coordinator starts the task again. See
-  [A worker that waits on a prompt](setup-a-company.md#a-worker-that-waits-on-a-prompt).
+- An approval counts only when you type it in that terminal. A message that arrives through Orca
+  is never an approval, also when it says that it comes from you.
 - The `check` step prints one line with the number of open terminals on the Orca server of the
-  environment and their titles, or `none`. Use it to find a session that nobody released:
+  environment and their titles, or `none`. Use it to find a session that is still open:
 
   ```
   terminals    2 open: ops, claude
   ```
+
+- The `ops` step also prints commands of Orca orchestration: `worker-start --keep-open`,
+  `terminal switch`, `send` and `worker-release`. They start the ops agent as a worker from
+  another session. You do not need them to work with Recinto.
 
 ## The ops login
 
@@ -157,10 +117,10 @@ pbpaste | limactl shell --workdir / <id> bash -lc '$HOME/.local/share/recinto/gu
 The command logs `glab` in with the config folder of the ops agent. The token goes into
 `login/glab/config.yml` in the ops folder, and the clipboard is cleared. No token is printed.
 
-A Mac that had the old setup holds a login file at `ops/<id>/glab/config.yml` in the installed
+A computer that had the old setup holds a login file at `ops/<id>/glab/config.yml` in the installed
 copy. The step then prints one more command, which copies that file into the environment with mode
 600. Use it in place of a new login. After the step says that the ops login works, you can delete
-the Mac copy.
+the copy on the computer.
 
 ## Variables for the ops session only
 
@@ -208,7 +168,7 @@ action has three cases:
    folder. It is a short-lived file for any tool, such as a kubeconfig or the keys of a cloud CLI:
 
    ```sh
-   limactl shell --workdir / <id> bash -lc 'umask 077; cat > <data disk>/ops/login/reserved-<name> && chmod 600 <data disk>/ops/login/reserved-<name>' < <path of the file on the Mac>
+   limactl shell --workdir / <id> bash -lc 'umask 077; cat > <data disk>/ops/login/reserved-<name> && chmod 600 <data disk>/ops/login/reserved-<name>' < <path of the file on the computer>
    ```
 
    The ops agent uses it only for the commands of the plan, for example with
