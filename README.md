@@ -98,6 +98,9 @@ recinto-bootstrap acme ops        # set up the ops folder and its role file
 The guide [Set up a Recinto environment for a new company](docs/setup-a-company.md) has every
 step in order, with the tokens and the tests that prove the limits.
 
+You can also use VS Code or any other IDE inside the environment over a remote connection, for
+example Remote-SSH to the VM.
+
 ## Repository structure
 
 ```text
@@ -134,6 +137,8 @@ Know these limits:
 - The ops session works with GitLab only in this version.
 - Both roles run as the same Linux user. The separation between them is against accidents, not
   against intent.
+- An IDE that connects to the VM is a path from the VM back to the computer. Recinto does not
+  control it.
 - This is a first version. It has run on two environments. See [Test status](docs/test-status.md).
 
 For the full list, see
