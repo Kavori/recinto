@@ -31,20 +31,34 @@ no secrets.
 | Agents | Claude Code in auto mode. Inside the environment, an agent needs no approval |
 | Keys and tools | Each environment has its own tokens, toolchains and MCP servers. You place each token as a file inside the VM |
 
-## Two kinds of sessions
+## Agents and roles
 
-The folder of a session decides its role.
+Recinto sets up two roles for the agents of a company. The folder where an agent runs decides its
+role.
 
-| | Coder session | Ops session |
+- **Coder.** It works in the application repositories. It writes code, runs tests and containers,
+  pushes branches and opens merge requests. It cannot merge.
+- **Ops.** It works on CI, infrastructure and production data, from the ops folder. It reads
+  freely and does routine CI work. For a write to production, a job on a main branch or a read of
+  a secret, it writes a plan, and the engineer approves it.
+
+When a coder needs ops, it asks the engineer, and the engineer asks the ops agent.
+
+### Tokens and scopes
+
+A role can do what its tokens and identities allow. Recinto gives the structure of the two roles.
+It does not fix their permissions: each company sets its own scopes. The table shows the
+recommended scopes.
+
+| Token or identity | Coder | Ops |
 |---|---|---|
-| Where | A repository | The ops folder |
-| Does | Code, tests, containers, branches, merge requests, CI reads | CI jobs, infrastructure repositories, reads of production logs, metrics and state |
-| Its token cannot | Merge. Run or retry CI | Merge |
+| GitHub or GitLab token | The application repositories only. Push branches, open merge requests, read CI. No merge, no run of a CI job | The whole group. The same permissions, and run or retry of a CI job. No merge |
+| Cluster identity | Read-only | The same read-only identity. For a write, a short-lived credential that the engineer places for one approved plan |
+| Cloud identity, optional | Only the call that gets a cluster token | Read-only: describe, list and get. No access to a secret store |
+| Memory and task board tokens | One token for each MCP server, shared by both roles | The same tokens |
 
-- The ops session does a read or a routine action at once.
-- For a reserved action, it writes a plan and waits. A reserved action is a job on a main branch,
-  a write to production, or a read of a secret.
-- When a coder session needs ops, it asks the engineer, and the engineer asks the ops session.
+For the exact permissions, see [the tokens](docs/setup-a-company.md#3-the-forge) and
+[the cluster and cloud identities](docs/setup-a-company.md#4-the-cluster-and-the-cloud-account).
 
 ## The engineer is the gate
 
