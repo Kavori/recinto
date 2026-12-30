@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Recinto architecture",
+    "output": "docs/diagrams/recinto-architecture.html",
+    "quality_profile": "showcase",
+    "legend": { "mode": "hidden" }
+  },
+  "components": [
+    {
+      "id": "engineer", "type": "external", "icon": "person", "label": "Engineer",
+      "pos": [40, 150], "size": [150, 60]
+    },
+    {
+      "id": "orca_desktop", "type": "frontend", "label": "Orca desktop",
+      "pos": [40, 300], "size": [150, 60]
+    },
+    {
+      "id": "orca_server", "type": "backend", "label": "Orca server",
+      "pos": [270, 300], "size": [150, 60]
+    },
+    {
+      "id": "ops", "type": "backend", "label": "Ops agent",
+      "pos": [500, 150], "size": [150, 60]
+    },
+    {
+      "id": "disk", "type": "database", "label": "Data disk",
+      "pos": [500, 300], "size": [150, 60]
+    },
+    {
+      "id": "coder", "type": "backend", "label": "Coder agents",
+      "pos": [500, 450], "size": [150, 60]
+    },
+    {
+      "id": "cluster", "type": "cloud", "label": "Prod logs, metrics",
+      "pos": [790, 150], "size": [190, 60]
+    },
+    {
+      "id": "forge", "type": "cloud", "label": "GitHub / GitLab",
+      "pos": [790, 450], "size": [190, 60]
+    }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Engineer's computer", "wraps": ["engineer", "orca_desktop"] },
+    { "kind": "region", "label": "Company VM", "wraps": ["orca_server", "ops", "disk", "coder"] }
+  ],
+  "connections": [
+    { "id": "engineer-orca", "from": "engineer", "to": "orca_desktop", "variant": "emphasis" },
+    { "id": "desktop-server", "from": "orca_desktop", "to": "orca_server", "label": "paired", "variant": "emphasis" },
+    { "id": "server-ops", "from": "orca_server", "to": "ops" },
+    { "id": "server-coder", "from": "orca_server", "to": "coder" },
+    { "id": "ops-disk", "from": "ops", "to": "disk", "label": "ops folder" },
+    { "id": "coder-disk", "from": "coder", "to": "disk", "label": "code" },
+    { "id": "ops-cluster", "from": "ops", "to": "cluster", "label": "reads" },
+    { "id": "ops-forge", "from": "ops", "to": "forge", "label": "runs CI" },
+    { "id": "coder-forge", "from": "coder", "to": "forge", "label": "branches, MRs" },
+    { "id": "gate-approval", "from": "engineer", "to": "ops", "label": "approves plans", "variant": "security" },
+    { "id": "gate-merge", "from": "engineer", "to": "forge", "label": "merges, deploys", "variant": "security", "fromSide": "top", "toSide": "right", "via": [[115, 60], [1040, 60], [1040, 480]] }
+  ]
+}

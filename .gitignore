@@ -1,0 +1,10 @@
+# Leftovers of patch and merge tools
+*.orig
+*.rej
+
+# macOS
+.DS_Store
+
+# Archify working files. The diagram sources and exports in docs/diagrams/ are tracked.
+.archify/
+docs/diagrams/*.delivery.json

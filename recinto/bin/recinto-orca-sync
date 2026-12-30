@@ -1,0 +1,20 @@
+#!/bin/bash
+# recinto-orca-sync brings the Orca server of every running environment to the version of the
+# desktop app on this Mac. Run it by hand on the Mac after the desktop app updates, at the start
+# or the end of work. Nothing schedules it. When an environment has open agent terminals, it does
+# not restart that server and reports it.
+set -uo pipefail
+export PATH="/opt/homebrew/bin:/Applications/Orca.app/Contents/Resources/bin:/usr/bin:/bin:$PATH"
+RECINTO_HOME="${RECINTO_HOME:-$HOME/.config/recinto}"
+RC=0
+for def in "$RECINTO_HOME"/companies/*.yaml; do
+  co=$(basename "$def" .yaml)
+  [ "$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk -v n="$co" '$1 == n { print $2 }')" = Running ] || continue
+  if out=$("$RECINTO_HOME/bin/recinto-bootstrap" "$co" orca 2>&1); then
+    echo "$(date '+%F %T') $co: $out"
+  else
+    echo "$(date '+%F %T') $co: NOT UPDATED: $out"
+    RC=1
+  fi
+done
+exit $RC
